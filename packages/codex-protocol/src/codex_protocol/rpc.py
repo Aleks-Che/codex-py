@@ -1,0 +1,159 @@
+"""JSON-RPC 2.0 wire envelope, ID namespacing, and handshake models for codex-py."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from codex_protocol.items import InputItem, Thread, Turn, WorkMode
+
+PROTOCOL_VERSION = "2.0.0"
+ROLLOUT_SCHEMA_VERSION = 1
+
+RequestId = int | str
+
+
+def make_client_request_id(counter: int) -> str:
+    """Create a client-initiated JSON-RPC request ID (`c_<n>`)."""
+    return f"c_{counter}"
+
+
+def make_server_request_id(counter: int) -> str:
+    """Create a server-initiated JSON-RPC request ID (`s_<n>`)."""
+    return f"s_{counter}"
+
+
+class RpcError(BaseModel):
+    """Structured JSON-RPC error object."""
+
+    code: int
+    message: str
+    data: Any = None
+
+
+class RpcRequest(BaseModel):
+    """Bidirectional JSON-RPC request (matches Codex app-server wire style)."""
+
+    id: RequestId
+    method: str
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class RpcNotification(BaseModel):
+    """One-way JSON-RPC notification (no id)."""
+
+    method: str
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class RpcResponse(BaseModel):
+    """JSON-RPC response matching a prior RpcRequest."""
+
+    id: RequestId
+    result: Any = None
+    error: RpcError | None = None
+
+    @property
+    def is_error(self) -> bool:
+        return self.error is not None
+
+
+class ClientCapabilities(BaseModel):
+    """Capabilities advertised by a client during initialize."""
+
+    experimental_api: bool = False
+    supports_approvals: bool = True
+    supports_user_input: bool = True
+    opt_out_notification_methods: list[str] = Field(default_factory=list)
+
+
+class ClientInfo(BaseModel):
+    """Identity of the connecting client (CLI, Desktop, SDK, IDE)."""
+
+    name: str
+    version: str
+
+
+class InitializeParams(BaseModel):
+    """Handshake parameters sent by client on connection."""
+
+    client_info: ClientInfo
+    capabilities: ClientCapabilities = Field(default_factory=ClientCapabilities)
+
+
+class ServerCapabilities(BaseModel):
+    """Capabilities advertised by codex-server."""
+
+    supports_worktrees: bool = False
+    supports_pty: bool = False
+    supports_mcp: bool = False
+    supports_subagents: bool = False
+    supports_os_sandbox: bool = False
+
+
+class ServerInfo(BaseModel):
+    """Identity of codex-server."""
+
+    name: str = "codex-py-server"
+    version: str = "0.1.0"
+
+
+class InitializeResult(BaseModel):
+    """Server handshake response."""
+
+    protocol_version: str = PROTOCOL_VERSION
+    rollout_schema_version: int = ROLLOUT_SCHEMA_VERSION
+    server_info: ServerInfo = Field(default_factory=ServerInfo)
+    capabilities: ServerCapabilities = Field(default_factory=ServerCapabilities)
+
+
+class ThreadStartParams(BaseModel):
+    """Parameters for `thread/start`."""
+
+    cwd: str
+    model: str | None = None
+    provider: str | None = None
+    title: str = "New thread"
+    ephemeral: bool = False
+
+
+class ThreadStartResult(BaseModel):
+    """Response for `thread/start`."""
+
+    thread: Thread
+
+
+class TurnStartParams(BaseModel):
+    """Parameters for `turn/start`."""
+
+    thread_id: str
+    input: list[InputItem]
+    mode: WorkMode = WorkMode.DEFAULT
+    idempotency_key: str | None = None
+
+
+class TurnStartResult(BaseModel):
+    """Response for `turn/start` (returns immediately once queued/running)."""
+
+    turn: Turn
+
+
+class TurnInterruptParams(BaseModel):
+    """Parameters for `turn/interrupt`."""
+
+    thread_id: str
+    turn_id: str
+
+
+class TurnInterruptResult(BaseModel):
+    """Response for `turn/interrupt`."""
+
+    interrupted: bool
+
+
+class ThreadSubscribeParams(BaseModel):
+    """Subscribe to ordered thread events starting strictly after `after_seq`."""
+
+    thread_id: str
+    after_seq: int = 0

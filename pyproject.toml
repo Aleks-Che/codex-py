@@ -1,0 +1,74 @@
+[project]
+name = "codex-py-workspace"
+version = "0.1.0"
+description = "Cross-platform Python clone of OpenAI Codex (Core, App Server, SDK, CLI, Desktop)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "codex-protocol",
+    "codex-core",
+    "codex-server",
+    "codex-sdk",
+    "codex-cli",
+]
+
+[project.optional-dependencies]
+desktop = [
+    "codex-desktop",
+]
+
+[dependency-groups]
+dev = [
+    "mypy>=1.13.0",
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.8.0",
+]
+
+[tool.uv.workspace]
+members = ["packages/*"]
+
+[tool.uv.sources]
+codex-protocol = { workspace = true }
+codex-core = { workspace = true }
+codex-server = { workspace = true }
+codex-sdk = { workspace = true }
+codex-cli = { workspace = true }
+codex-desktop = { workspace = true }
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = [
+    "packages/codex-protocol/src",
+    "packages/codex-core/src",
+    "packages/codex-server/src",
+    "packages/codex-sdk/src",
+    "packages/codex-cli/src",
+    "packages/codex-desktop/src",
+    "tests",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = "-q --basetemp=.pytest_cache/tmp"
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unused_ignores = true
+namespace_packages = true
+explicit_package_bases = true
+mypy_path = [
+    "packages/codex-protocol/src",
+    "packages/codex-core/src",
+    "packages/codex-server/src",
+    "packages/codex-sdk/src",
+    "packages/codex-cli/src",
+    "packages/codex-desktop/src",
+]

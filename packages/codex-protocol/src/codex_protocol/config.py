@@ -1,0 +1,149 @@
+"""Layered configuration schema and Provider Capabilities for codex-py."""
+
+from __future__ import annotations
+
+from enum import StrEnum
+
+from pydantic import BaseModel, Field
+
+from codex_protocol.items import ReasoningEffort
+from codex_protocol.security import (
+    ApprovalPolicy,
+    ApprovalsReviewer,
+    ClientDisconnectPolicy,
+    ExecutionTrustMode,
+    PermissionProfile,
+    ProjectTrustLevel,
+    SandboxMode,
+    ShellEnvironmentPolicy,
+)
+
+# Security-critical keys that project-level .codex/config.toml must never override.
+PROTECTED_PROJECT_CONFIG_KEYS: frozenset[str] = frozenset(
+    {
+        "model_provider",
+        "model_providers",
+        "openai_base_url",
+        "notify",
+        "otel",
+    }
+)
+
+
+class WireApi(StrEnum):
+    """Supported model wire protocols."""
+
+    RESPONSES = "responses"
+    CHAT_COMPLETIONS = "chat_completions"
+
+
+class ProviderCapabilities(BaseModel):
+    """Explicit capability matrix per LLM provider / endpoint."""
+
+    streaming_tools: bool = True
+    images: bool = False
+    structured_outputs: bool = False
+    reasoning: bool = False
+    usage: bool = True
+    cache_usage: bool = False
+    cancellation: bool = True
+
+
+class ModelProviderConfig(BaseModel):
+    """Configuration for a model provider (Ollama, LM Studio, vLLM, OpenAI, OpenRouter)."""
+
+    name: str
+    base_url: str
+    wire_api: WireApi = WireApi.CHAT_COMPLETIONS
+    api_key_env: str = "OPENAI_API_KEY"
+    require_api_key: bool = True
+    capabilities: ProviderCapabilities = Field(default_factory=ProviderCapabilities)
+    default_headers: dict[str, str] = Field(default_factory=dict)
+    timeout_seconds: float = 120.0
+
+
+class ProjectConfigEntry(BaseModel):
+    """Per-project trust metadata."""
+
+    trust_level: ProjectTrustLevel = ProjectTrustLevel.UNTRUSTED
+
+
+class CodexConfig(BaseModel):
+    """Resolved runtime configuration after merging all config layers."""
+
+    model: str = "qwen2.5-coder:14b"
+    model_provider: str = "ollama"
+    model_reasoning_effort: ReasoningEffort = ReasoningEffort.MEDIUM
+    model_context_window: int = 128_000
+    compact_threshold_ratio: float = 0.70
+
+    execution_trust_mode: ExecutionTrustMode = ExecutionTrustMode.TRUSTED_LOCAL_DEV
+    approval_policy: ApprovalPolicy = ApprovalPolicy.ON_REQUEST
+    approvals_reviewer: ApprovalsReviewer = ApprovalsReviewer.USER
+    client_disconnect_policy: ClientDisconnectPolicy = ClientDisconnectPolicy.CANCEL
+    sandbox_mode: SandboxMode = SandboxMode.WORKSPACE_WRITE
+    default_permissions: str | None = None
+    permissions: dict[str, PermissionProfile] = Field(default_factory=dict)
+
+    max_command_output_bytes: int = 1_048_576  # 1 MiB per stream
+    max_event_queue_size: int = 1_024
+    project_doc_max_bytes: int = 32_768
+    project_root_markers: list[str] = Field(default_factory=lambda: [".git"])
+    shell_environment_policy: ShellEnvironmentPolicy = Field(
+        default_factory=ShellEnvironmentPolicy
+    )
+
+    model_providers: dict[str, ModelProviderConfig] = Field(
+        default_factory=lambda: {
+            "openai": ModelProviderConfig(
+                name="OpenAI",
+                base_url="https://api.openai.com/v1",
+                wire_api=WireApi.RESPONSES,
+                api_key_env="OPENAI_API_KEY",
+                require_api_key=True,
+                capabilities=ProviderCapabilities(
+                    streaming_tools=True,
+                    images=True,
+                    structured_outputs=True,
+                    reasoning=True,
+                    usage=True,
+                    cache_usage=True,
+                    cancellation=True,
+                ),
+            ),
+            "ollama": ModelProviderConfig(
+                name="Ollama (local)",
+                base_url="http://127.0.0.1:11434/v1",
+                wire_api=WireApi.CHAT_COMPLETIONS,
+                api_key_env="OLLAMA_API_KEY",
+                require_api_key=False,
+                capabilities=ProviderCapabilities(
+                    streaming_tools=True,
+                    images=False,
+                    structured_outputs=True,
+                    reasoning=False,
+                    usage=True,
+                    cache_usage=False,
+                    cancellation=True,
+                ),
+            ),
+            "lmstudio": ModelProviderConfig(
+                name="LM Studio (local)",
+                base_url="http://127.0.0.1:1234/v1",
+                wire_api=WireApi.CHAT_COMPLETIONS,
+                api_key_env="LMSTUDIO_API_KEY",
+                require_api_key=False,
+                capabilities=ProviderCapabilities(
+                    streaming_tools=True,
+                    images=False,
+                    structured_outputs=True,
+                    reasoning=False,
+                    usage=True,
+                    cache_usage=False,
+                    cancellation=True,
+                ),
+            ),
+        }
+    )
+
+    projects: dict[str, ProjectConfigEntry] = Field(default_factory=dict)

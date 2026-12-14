@@ -1,0 +1,15 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "codex-protocol"
+version = "0.1.0"
+description = "Shared JSON-RPC 2.0 protocol, events, thread/turn/item models, and config schemas for codex-py"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.10.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/codex_protocol"]

@@ -1,0 +1,21 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "codex-cli"
+version = "0.1.0"
+description = "Standalone CLI and TUI client for codex-py"
+requires-python = ">=3.11"
+dependencies = [
+    "codex-sdk",
+    "codex-server",
+    "rich>=13.9.0",
+    "typer>=0.15.0",
+]
+
+[project.scripts]
+codex-py = "codex_cli.main:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/codex_cli"]

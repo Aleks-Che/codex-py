@@ -1,0 +1,21 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "codex-desktop"
+version = "0.1.0"
+description = "Cross-platform PySide6 desktop application for codex-py"
+requires-python = ">=3.11"
+dependencies = [
+    "codex-sdk",
+    "codex-server",
+    "PySide6>=6.8.0",
+    "qasync>=0.27.1",
+]
+
+[project.gui-scripts]
+codex-py-desktop = "codex_desktop.main:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/codex_desktop"]

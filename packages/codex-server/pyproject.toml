@@ -1,0 +1,17 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "codex-server"
+version = "0.1.0"
+description = "Headless JSON-RPC 2.0 app-server daemon for codex-py"
+requires-python = ">=3.11"
+dependencies = [
+    "codex-core",
+    "codex-protocol",
+    "websockets>=14.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/codex_server"]

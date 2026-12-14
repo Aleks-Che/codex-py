@@ -1,0 +1,136 @@
+# План разработки `codex-py` (Core-First Dependencies, Vertical-Slice Delivery)
+
+Принцип поставки: **зависимости растут от ядра к UI, но каждый этап даёт проверяемый сквозной результат**, а самые рискованные зоны (CI на 3 ОС, crash recovery, OS sandbox spike, упаковка PySide6) проверяются на ранних этапах.
+
+---
+
+## Этап 0. Каркас монорепозитория и контракт протокола *(выполнено)*
+- [x] `uv` workspace с 6 пакетами (`protocol`, `core`, `server`, `sdk`, `cli`, `desktop`) и `.python-version` (`3.12`).
+- [x] Настроены `ruff`, `mypy --strict`, `pytest`, `pytest-asyncio`.
+- [x] `codex-protocol` с базовыми моделями + полями надёжности (`seq`, `schema_version`, `idempotency_key`, `tool_call_id`, `ToolExecutionStatus`, `ProviderCapabilities`, разделение `c_*`/`s_*` RPC ID).
+- [x] GitHub Actions CI на `ubuntu-latest`, `macos-latest`, `windows-latest`.
+- **DoD**: зелёный CI на 3 ОС (`ruff`, `mypy --strict`, `pytest`, `codex-py doctor`).
+
+---
+
+## Этап 0.5. Walking Skeleton (сквозной вертикальный срез) *(выполнено)*
+**Цель**: до написания «глубокого» ядра замкнуть полный путь `CLI → SDK → Server → Core → FakeProvider → Tool → JSONL`.
+- [x] Минимальный `AgentLoop` (`CodexEngine`) в `codex-core` + `FakeModelProvider` + `ReadFileTool` для детерминированных тестов.
+- [x] `JsonlRolloutStore` (atomic append, `flush/fsync`, `schema_version`, advisory lock).
+- [x] `StdioTransport` (JSONL поверх stdin/stdout) в `codex-server` и `codex-sdk` (в дополнение к `InProcessTransport`).
+- [x] Минимальный `codex-py exec --json` и `codex-py app-server` в `codex-cli` (одна сессия, один активный `turn`).
+- **Измеримый DoD**:
+  - [x] E2E-тест прогоняет `codex-py exec --json` через `stdio` с `FakeProvider` и валидирует строгую монотонность `seq`, завершение `turn.completed` и валидный JSONL-файл на диске.
+
+---
+
+## Этап 1. Headless MVP (локальные модели + OpenAI Responses API)
+**Цель**: первый реально полезный headless-агент (`Trusted Local Development Mode`).
+1. **Конфигурация и инструкции**:
+   - Многослойный `config.toml` + `AGENTS.md` / `AGENTS.override.md` (обход от корня проекта к `cwd`, лимит 32 KiB) + `Project Trust` с блокировкой `PROTECTED_PROJECT_CONFIG_KEYS`.
+2. **Провайдеры и `ProviderCapabilities`**:
+   - **OpenAI-compatible адаптер** (`/v1/chat/completions`, стриминг + tool calls для Ollama, LM Studio, vLLM, OpenRouter) — приоритет для локальной разработки и тестов.
+   - **OpenAI Responses API адаптер** (`/v1/responses`, SSE-стриминг, reasoning summaries, usage/cache).
+   - Нормализация событий в `ModelChunk`; retry строго до первого side-effecting tool call.
+3. **5 базовых tools и безопасность локального режима**:
+   - `read_file`, `list_dir`, `grep_search` (read-only, допускают параллельность).
+   - `write_file` / `apply_patch`, `run_command` (мутирующие — строго последовательно под workspace lock).
+   - Каноникализация путей (symlinks, Windows junctions, UNC, case-insensitivity, защита `.git`/`.codex`/`.agents`/`.aws`/`.env`).
+   - Очистка env (`*KEY*`, `*SECRET*`, `*TOKEN*`).
+   - Кроссплатформенная отмена всего дерева процессов (Win32 Job Objects / POSIX `-pgid`) + жёсткие лимиты байт/строк и binary-safe truncation для `stdout`/`stderr`.
+4. **Approvals и Interrupt**:
+   - `on-request` по умолчанию для `run_command` и записи файлов; строго `fail-closed` (`cancel`) при обрыве клиента.
+   - `turn/interrupt` без `steer`, `fork`, `compaction` и `SQLite`.
+5. **Параллельный технический spike #1 (OS Sandbox)**:
+   - Прототип/исследование нативного **Rust/Win32 sandbox helper** (Windows Restricted Token/AppContainer + Job Objects), `bwrap` (Linux) и `sandbox-exec` (macOS) → фиксация capability matrix и ограничений до Этапа 4.
+
+- **Измеримый DoD**:
+  - Фиксированный набор fixture-задач проходит на локальной модели (Ollama/LM Studio) и mock Responses API.
+  - Тест отмены `run_command` (spawn дочерних процессов) подтверждает **0 orphaned processes** на Windows/Linux/macOS.
+  - Тест на 50 МБ `stdout` + бинарный вывод подтверждает bounded memory и корректное truncation.
+  - Тест обрыва клиента во время approval подтверждает `cancel` (fail-closed) без выполнения команды.
+
+---
+
+## Этап 2. Надёжность, Crash Recovery и ежедневный CLI + SDK
+**Цель**: промышленная устойчивость ядра и удобный ежедневный инструмент в терминале.
+1. **Crash Recovery и Персистентность**:
+   - Полная машина состояний `ToolExecutionStatus` (`planned → awaiting_approval → running → completed | failed | declined | unknown`).
+   - Восстановление после падения процесса посреди `run_command`: переход в `unknown` без молчаливого перезапуска.
+   - Перестраиваемый **SQLite-индекс** (FTS5-поиск, быстрый `thread/list`) поверх JSONL (команда rebuild из JSONL).
+   - `thread/resume`, `thread/fork` (по зафиксированной матрице копирования), `thread/revert` (только история), `--ephemeral`.
+2. **Контекст и управление диалогом**:
+   - `Context Compactor` (ручной `/compact` + порог ~70%) и стабильный префикс для prompt caching.
+   - `turn/steer` (строго на границе итерации).
+   - Bounded event queues + delta coalescing (истинный backpressure).
+3. **Полный SDK, WebSocket и TUI**:
+   - Синхронный фасад `Codex` + полный `AsyncCodex` (`TurnHandle`, `ExternalMessage`, `output_schema`).
+   - `WebSocketTransport` (`ws://127.0.0.1:<port>`, capability token, `thread/subscribe(after_seq=...)`).
+   - Интерактивный TUI (`Textual` + `Rich`): слэш-команды (`/model`, `/permissions`, `/plan`, `/diff`, `/review`, `/compact`, `/resume`, `/fork`, `/status`, `/init`), `@file`, вставка изображений, `codex-py review`.
+   - Smoke-сборка и установка CLI wheel (`uv build` / `uv tool install`) в CI на 3 ОС.
+
+- **Измеримый DoD**:
+  - Crash-recovery тест (принудительный `SIGKILL`/terminate посреди `run_command`) подтверждает статус `unknown` и **0 повторных side-effect вызовов** при `resume`.
+  - Удаление `state.sqlite` и пересборка из JSONL восстанавливает 100% индекса.
+  - Reconnect по WebSocket с `after_seq` не теряет и не дублирует события.
+
+---
+
+## Этап 3. Desktop MVP (нативный `PySide6`) + ранний Packaging Spike
+**Цель**: быстрое, отзывчивое кроссплатформенное десктопное приложение без перегруза WebEngine.
+1. **Packaging Spike (в начале этапа!)**:
+   - Сборка минимального `PySide6 + qasync` бинарника (`PyInstaller` / `Nuitka`) в CI на Windows, macOS и Linux, проверка запуска и автоподключения к `codex-server`.
+2. **Нативный Qt UI (без `QWebEngineView` на MVP)**:
+   - Левый сайдбар: проекты (папки и multi-folder workspaces), параллельные треды со статусами (`idle` / `running` / `needs approval`), поиск.
+   - Центральный чат: Markdown, сворачиваемые `reasoning` и `commandExecution`, интерактивные карточки approval (`Allow once` / `Allow for session` / `Decline` / `Redirect`), вставка скриншотов и `@file` / `@thread`.
+   - Правая панель: список изменённых файлов + **нативный Diff Viewer** (`QPlainTextEdit` + подсветка диффа и выбор строк для комментариев).
+   - Нижний статус-бар: модель, провайдер, режим (`Default` / `Plan` / `Goal`), заполнение контекста (%), токены.
+   - Render throttling (30–60 FPS) поверх bounded queues SDK.
+
+- **Измеримый DoD**:
+  - Приложение собирается и запускается на Windows, macOS и Linux.
+  - Параллельный стрим в 3 тредах с интенсивным выводом команд не роняет FPS ниже плавного отклика UI.
+
+---
+
+## Этап 4. Изоляция (OS Sandbox) и параллельная разработка
+**Цель**: превратить локальный режим в реальную security boundary и добавить мощные git-инструменты.
+1. **Hardened OS Sandbox & Execpolicy** *(до подключения Hooks/Plugins!)*:
+   - Именованные профили (`[permissions.<name>]`, `extends`, `:read-only`, `:workspace`, `:danger-full-access`).
+   - `.rules` execpolicy парсер (`tree-sitter` для shell-цепочек `&&`, `|`, `;`).
+   - Нативный **Rust/Win32 sandbox helper** на Windows (интегрируется как вспомогательный бинарник/модуль, fail-closed), `bwrap` + `seccomp` на Linux, верифицированный бэкенд на macOS.
+   - Локальный HTTP/SOCKS5 network proxy (allow/deny домены + блокировка private IP / DNS rebinding).
+   - `auto_review` (fail-closed LLM guardian).
+2. **Git Worktrees и Checkpoints**:
+   - `/fork --worktree` в `~/.codex-py/worktrees/`, Handoff обратно в основную ветку, политика очистки.
+   - Checkpoints (Undo/Redo): отдельный от `conversation revert` механизм `filesystem restore` с dirty-check защитой от перезаписи ручных правок пользователя и лимитами на untracked-файлы.
+3. **Режимы `Plan Mode` (read-only) и `Goal Mode` (цикл верификации)**.
+4. **Безопасный встроенный PTY-терминал** (`pywinpty` на Windows, `ptyprocess` на POSIX).
+
+- **Измеримый DoD**:
+  - Набор security-тестов на 3 ОС подтверждает блокировку чтения/записи вне workspace (включая symlinks/junctions) и блокировку сети/private IP в sandbox-режиме.
+  - Dirty-check тест подтверждает отказ `filesystem restore` перезаписать ручную правку без явного `--force`.
+
+---
+
+## Этап 5. Экосистема расширений (поверх верифицированной безопасности)
+1. **MCP Client**: STDIO и Streamable HTTP (`mcp` SDK), allow/deny списки, per-tool approval.
+2. **Skills (`SKILL.md`)**: прогрессивная загрузка (индекс метаданных в префиксе, тело по `/<skill>` или авто-матчу).
+3. **Hooks**: `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PermissionRequest`, `PostToolUse`, `PreCompact`, `Stop` + SHA-256 trust pinning (запуск внутри политики доверия/изоляции).
+4. **Subagents**: `.codex/agents/*.toml`, `spawn_agent` / `wait_agent` / `close_agent` со строгим наследованием ограничений безопасности родителя.
+5. **Plugins**: бандлы `Skills + MCP + Hooks + Subagents`.
+
+- **Измеримый DoD**:
+  - Изменение файла хука инвалидирует SHA-256 trust и блокирует выполнение до повторного подтверждения.
+  - Тест subagent подтверждает невозможность повысить права относительно родительского треда.
+
+---
+
+## Этап 6. Продвинутые функции, изолированный WebEngine и дистрибуция
+1. **Automations (Scheduled Tasks)**: cron/RRULE в `codex-server`, запуск в изолированном worktree (**разрешён только при активном OS Sandbox из Этапа 4**), Triage-инбокс в Desktop App.
+2. **Memories (opt-in)**: локальная фоновая экстракция и консолидация с redaction секретов.
+3. **Опциональные WebEngine-компоненты в Desktop**:
+   - Monaco Diff Editor + inline-комментарии (`QWebEngineView` + `QWebChannel` только для локального бандла редактора).
+   - `xterm.js` терминал (опционально поверх нативного PTY).
+   - **Изолированный Preview Browser**: отдельный `QWebEngineProfile` с полным запретом `QWebChannel`.
+4. **Финальные подписанные дистрибутивы**: `.exe`/MSIX (Windows), `.app`/`.dmg` (macOS), AppImage/`.deb` (Linux).

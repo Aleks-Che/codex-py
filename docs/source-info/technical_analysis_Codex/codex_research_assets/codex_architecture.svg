@@ -1,0 +1,145 @@
+<svg width="1400" height="1100" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" version="1.1" baseProfile="full" viewBox="0 0 1400 1100">
+<rect width="1400" height="1100" x="0" y="0" fill="#FFFFFF"></rect>
+<path d="M150 140L350.5 251" fill="none" pointer-events="visible" stroke="#94A3B8" stroke-width="2" class="zr0-cls-0"></path>
+<polygon points="350.5 251 336.2 250 342 239.5" fill="#94A3B8" class="zr0-cls-1"></polygon>
+<path d="M480 140L444.2 251" fill="none" pointer-events="visible" stroke="#94A3B8" stroke-width="2" class="zr0-cls-0"></path>
+<polygon points="444.2 251 442.5 236.8 453.9 240.5" fill="#94A3B8" class="zr0-cls-1"></polygon>
+<path d="M820 140L540.7 251" fill="none" pointer-events="visible" stroke="#94A3B8" stroke-width="2" class="zr0-cls-0"></path>
+<polygon points="540.7 251 550.6 240.6 555 251.8" fill="#94A3B8" class="zr0-cls-1"></polygon>
+<path d="M820 140L927.4 251" fill="none" pointer-events="visible" stroke="#94A3B8" stroke-width="2" class="zr0-cls-0"></path>
+<polygon points="927.4 251 914.1 245.8 922.7 237.5" fill="#94A3B8" class="zr0-cls-1"></polygon>
+<path d="M1170 140L555 268.8" fill="none" pointer-events="visible" stroke="#94A3B8" stroke-width="2" class="zr0-cls-0"></path>
+<polygon points="555 268.8 566.5 260.3 569 272" fill="#94A3B8" class="zr0-cls-1"></polygon>
+<path d="M430 295L628 416" fill="none" pointer-events="visible" stroke="#94A3B8" stroke-width="2" class="zr0-cls-0"></path>
+<polygon points="628 416 613.8 414.3 620 404.1" fill="#94A3B8" class="zr0-cls-1"></polygon>
+<path d="M970 295L772 416" fill="none" pointer-events="visible" stroke="#94A3B8" stroke-width="2" class="zr0-cls-0"></path>
+<polygon points="772 416 780 404.1 786.2 414.3" fill="#94A3B8" class="zr0-cls-1"></polygon>
+<path d="M150 460L575 460" fill="none" pointer-events="visible" stroke="#94A3B8" stroke-width="2" class="zr0-cls-0"></path>
+<polygon points="575 460 562 466 562 454" fill="#94A3B8" class="zr0-cls-1"></polygon>
+<path d="M150 640L575 500.9" fill="none" pointer-events="visible" stroke="#94A3B8" stroke-width="2" class="zr0-cls-0"></path>
+<polygon points="575 500.9 564.5 510.7 560.8 499.3" fill="#94A3B8" class="zr0-cls-1"></polygon>
+<path d="M1240 460L825 460" fill="none" pointer-events="visible" stroke="#94A3B8" stroke-width="2" class="zr0-cls-0"></path>
+<polygon points="825 460 838 454 838 466" fill="#94A3B8" class="zr0-cls-1"></polygon>
+<path d="M1240 640L825 501.7" fill="none" pointer-events="visible" stroke="#94A3B8" stroke-width="2" class="zr0-cls-0"></path>
+<polygon points="825 501.7 839.2 500.1 835.4 511.5" fill="#94A3B8" class="zr0-cls-1"></polygon>
+<path d="M700 460L700 606" fill="none" pointer-events="visible" stroke="#94A3B8" stroke-width="2" class="zr0-cls-0"></path>
+<polygon points="700 606 694 593 706 593" fill="#94A3B8" class="zr0-cls-1"></polygon>
+<path d="M700 650L700 776" fill="none" pointer-events="visible" stroke="#94A3B8" stroke-width="2" class="zr0-cls-0"></path>
+<polygon points="700 776 694 763 706 763" fill="#94A3B8" class="zr0-cls-1"></polygon>
+<path d="M700 820L700 941" fill="none" pointer-events="visible" stroke="#94A3B8" stroke-width="2" class="zr0-cls-0"></path>
+<polygon points="700 941 694 928 706 928" fill="#94A3B8" class="zr0-cls-1"></polygon>
+<path d="M43 96L257 96A18 18 0 0 1 275 114L275 166A18 18 0 0 1 257 184L43 184A18 18 0 0 1 25 166L25 114A18 18 0 0 1 43 96Z" fill="#2563EB" class="zr0-cls-2"></path>
+<path d="M-68.2 -20l136.4 0l0 40l-136.4 0Z" transform="translate(150 140)" fill="none" pointer-events="visible" class="zr0-cls-0"></path>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" xml:space="preserve" y="-10" transform="translate(150 140)" fill="#FFFFFF">Codex CLI</text>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" xml:space="preserve" y="10" transform="translate(150 140)" fill="#FFFFFF">TUI · exec · review</text>
+<path d="M373 96L587 96A18 18 0 0 1 605 114L605 166A18 18 0 0 1 587 184L373 184A18 18 0 0 1 355 166L355 114A18 18 0 0 1 373 96Z" fill="#2563EB" class="zr0-cls-2"></path>
+<path d="M-99.2 -20l198.4 0l0 40l-198.4 0Z" transform="translate(480 140)" fill="none" pointer-events="visible" class="zr0-cls-0"></path>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" xml:space="preserve" y="-10" transform="translate(480 140)" fill="#FFFFFF">IDE extension</text>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" xml:space="preserve" y="10" transform="translate(480 140)" fill="#FFFFFF">VS Code · JetBrains · Xcode</text>
+<path d="M713 96L927 96A18 18 0 0 1 945 114L945 166A18 18 0 0 1 927 184L713 184A18 18 0 0 1 695 166L695 114A18 18 0 0 1 713 96Z" fill="#2563EB" class="zr0-cls-2"></path>
+<path d="M-110 -20l220.1 0l0 40l-220.1 0Z" transform="translate(820 140)" fill="none" pointer-events="visible" class="zr0-cls-0"></path>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" xml:space="preserve" y="-10" transform="translate(820 140)" fill="#FFFFFF">Desktop / Mobile</text>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" xml:space="preserve" y="10" transform="translate(820 140)" fill="#FFFFFF">worktrees · Remote · Scheduled</text>
+<path d="M1063 96L1277 96A18 18 0 0 1 1295 114L1295 166A18 18 0 0 1 1277 184L1063 184A18 18 0 0 1 1045 166L1045 114A18 18 0 0 1 1063 96Z" fill="#2563EB" class="zr0-cls-2"></path>
+<path d="M-96.8 -20l193.6 0l0 40l-193.6 0Z" transform="translate(1170 140)" fill="none" pointer-events="visible" class="zr0-cls-0"></path>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" xml:space="preserve" y="-10" transform="translate(1170 140)" fill="#FFFFFF">SDK / CI</text>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" xml:space="preserve" y="10" transform="translate(1170 140)" fill="#FFFFFF">TypeScript · Python · Action</text>
+<path d="M323 251L537 251A18 18 0 0 1 555 269L555 321A18 18 0 0 1 537 339L323 339A18 18 0 0 1 305 321L305 269A18 18 0 0 1 323 251Z" fill="#172554" class="zr0-cls-3"></path>
+<path d="M-114.2 -20l228.5 0l0 40l-228.5 0Z" transform="translate(430 295)" fill="none" pointer-events="visible" class="zr0-cls-0"></path>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" xml:space="preserve" y="-10" transform="translate(430 295)" fill="#FFFFFF">LOCAL RUNTIME</text>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" xml:space="preserve" y="10" transform="translate(430 295)" fill="#FFFFFF">app server · threads · JSON-RPC</text>
+<path d="M863 251L1077 251A18 18 0 0 1 1095 269L1095 321A18 18 0 0 1 1077 339L863 339A18 18 0 0 1 845 321L845 269A18 18 0 0 1 863 251Z" fill="#172554" class="zr0-cls-3"></path>
+<path d="M-90.5 -20l181 0l0 40l-181 0Z" transform="translate(970 295)" fill="none" pointer-events="visible" class="zr0-cls-0"></path>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" xml:space="preserve" y="-10" transform="translate(970 295)" fill="#FFFFFF">CODEX CLOUD</text>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" xml:space="preserve" y="10" transform="translate(970 295)" fill="#FFFFFF">VM per task · environments</text>
+<path d="M593 416L807 416A18 18 0 0 1 825 434L825 486A18 18 0 0 1 807 504L593 504A18 18 0 0 1 575 486L575 434A18 18 0 0 1 593 416Z" fill="#7C3AED" class="zr0-cls-4"></path>
+<path d="M-93.4 -20l186.9 0l0 40l-186.9 0Z" transform="translate(700 460)" fill="none" pointer-events="visible" class="zr0-cls-0"></path>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" xml:space="preserve" y="-10" transform="translate(700 460)" fill="#FFFFFF">AGENT LOOP</text>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" xml:space="preserve" y="10" transform="translate(700 460)" fill="#FFFFFF">plan &gt; tools &gt; tests &gt; compact</text>
+<path d="M43 416L257 416A18 18 0 0 1 275 434L275 486A18 18 0 0 1 257 504L43 504A18 18 0 0 1 25 486L25 434A18 18 0 0 1 43 416Z" fill="#7C3AED" class="zr0-cls-4"></path>
+<path d="M-104.4 -20l208.9 0l0 40l-208.9 0Z" transform="translate(150 460)" fill="none" pointer-events="visible" class="zr0-cls-0"></path>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" xml:space="preserve" y="-10" transform="translate(150 460)" fill="#FFFFFF">Instructions &amp; config</text>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" xml:space="preserve" y="10" transform="translate(150 460)" fill="#FFFFFF">AGENTS.md · TOML · profiles</text>
+<path d="M43 596L257 596A18 18 0 0 1 275 614L275 666A18 18 0 0 1 257 684L43 684A18 18 0 0 1 25 666L25 614A18 18 0 0 1 43 596Z" fill="#7C3AED" class="zr0-cls-4"></path>
+<path d="M-107.5 -20l215 0l0 40l-215 0Z" transform="translate(150 640)" fill="none" pointer-events="visible" class="zr0-cls-0"></path>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" y="-10" transform="translate(150 640)" fill="#FFFFFF">Extensions</text>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" xml:space="preserve" y="10" transform="translate(150 640)" fill="#FFFFFF">Skills · Plugins · MCP · Hooks</text>
+<path d="M1133 416L1347 416A18 18 0 0 1 1365 434L1365 486A18 18 0 0 1 1347 504L1133 504A18 18 0 0 1 1115 486L1115 434A18 18 0 0 1 1133 416Z" fill="#7C3AED" class="zr0-cls-4"></path>
+<path d="M-84.4 -20l168.7 0l0 40l-168.7 0Z" transform="translate(1240 460)" fill="none" pointer-events="visible" class="zr0-cls-0"></path>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" y="-10" transform="translate(1240 460)" fill="#FFFFFF">Delegation</text>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" xml:space="preserve" y="10" transform="translate(1240 460)" fill="#FFFFFF">Subagents · custom roles</text>
+<path d="M1133 596L1347 596A18 18 0 0 1 1365 614L1365 666A18 18 0 0 1 1347 684L1133 684A18 18 0 0 1 1115 666L1115 614A18 18 0 0 1 1133 596Z" fill="#D97706" class="zr0-cls-5"></path>
+<path d="M-104.9 -30l209.9 0l0 60l-209.9 0Z" transform="translate(1240 640)" fill="none" pointer-events="visible" class="zr0-cls-0"></path>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" xml:space="preserve" y="-20" transform="translate(1240 640)" fill="#FFFFFF">Model providers</text>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" xml:space="preserve" transform="translate(1240 640)" fill="#FFFFFF">OpenAI · Gateway · Bedrock</text>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" xml:space="preserve" y="20" transform="translate(1240 640)" fill="#FFFFFF">Ollama · LM Studio · local only</text>
+<path d="M593 606L807 606A18 18 0 0 1 825 624L825 676A18 18 0 0 1 807 694L593 694A18 18 0 0 1 575 676L575 624A18 18 0 0 1 593 606Z" fill="#DC2626" class="zr0-cls-6"></path>
+<path d="M-77.1 -30l154.1 0l0 60l-154.1 0Z" transform="translate(700 650)" fill="none" pointer-events="visible" class="zr0-cls-0"></path>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" xml:space="preserve" y="-20" transform="translate(700 650)" fill="#FFFFFF">SECURITY BOUNDARY</text>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" xml:space="preserve" transform="translate(700 650)" fill="#FFFFFF">sandbox · approvals</text>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" xml:space="preserve" y="20" transform="translate(700 650)" fill="#FFFFFF">network policy</text>
+<path d="M593 776L807 776A18 18 0 0 1 825 794L825 846A18 18 0 0 1 807 864L593 864A18 18 0 0 1 575 846L575 794A18 18 0 0 1 593 776Z" fill="#0F766E" class="zr0-cls-7"></path>
+<path d="M-65.2 -30l130.3 0l0 60l-130.3 0Z" transform="translate(700 820)" fill="none" pointer-events="visible" class="zr0-cls-0"></path>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" y="-20" transform="translate(700 820)" fill="#FFFFFF">EXECUTION</text>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" xml:space="preserve" transform="translate(700 820)" fill="#FFFFFF">repo · shell · tests</text>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" xml:space="preserve" y="20" transform="translate(700 820)" fill="#FFFFFF">browser · services</text>
+<path d="M593 941L807 941A18 18 0 0 1 825 959L825 1011A18 18 0 0 1 807 1029L593 1029A18 18 0 0 1 575 1011L575 959A18 18 0 0 1 593 941Z" fill="#0F766E" class="zr0-cls-7"></path>
+<path d="M-76.4 -30l152.7 0l0 60l-152.7 0Z" transform="translate(700 985)" fill="none" pointer-events="visible" class="zr0-cls-0"></path>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" xml:space="preserve" y="-20" transform="translate(700 985)" fill="#FFFFFF">REVIEWABLE OUTPUT</text>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" xml:space="preserve" transform="translate(700 985)" fill="#FFFFFF">diff · commit · PR</text>
+<text dominant-baseline="central" text-anchor="middle" style="font: 600 14px sans-serif" xml:space="preserve" y="20" transform="translate(700 985)" fill="#FFFFFF">JSONL · findings</text>
+<path d="M93 1062L107 1062A3 3 0 0 1 110 1065L110 1073A3 3 0 0 1 107 1076L93 1076A3 3 0 0 1 90 1073L90 1065A3 3 0 0 1 93 1062Z" fill="#2563EB" class="zr0-cls-2"></path>
+<text dominant-baseline="central" text-anchor="start" style="font: 14px sans-serif" transform="translate(118 1069)" fill="#0F172A">Поверхность</text>
+<path d="M256 1062L270 1062A3 3 0 0 1 273 1065L273 1073A3 3 0 0 1 270 1076L256 1076A3 3 0 0 1 253 1073L253 1065A3 3 0 0 1 256 1062Z" fill="#172554" class="zr0-cls-3"></path>
+<text dominant-baseline="central" text-anchor="start" style="font: 14px sans-serif" xml:space="preserve" transform="translate(281 1069)" fill="#0F172A">Control plane</text>
+<path d="M435 1062L449 1062A3 3 0 0 1 452 1065L452 1073A3 3 0 0 1 449 1076L435 1076A3 3 0 0 1 432 1073L432 1065A3 3 0 0 1 435 1062Z" fill="#7C3AED" class="zr0-cls-4"></path>
+<text dominant-baseline="central" text-anchor="start" style="font: 14px sans-serif" xml:space="preserve" transform="translate(460 1069)" fill="#0F172A">Agent / расширения</text>
+<path d="M654 1062L668 1062A3 3 0 0 1 671 1065L671 1073A3 3 0 0 1 668 1076L654 1076A3 3 0 0 1 651 1073L651 1065A3 3 0 0 1 654 1062Z" fill="#D97706" class="zr0-cls-5"></path>
+<text dominant-baseline="central" text-anchor="start" style="font: 14px sans-serif" transform="translate(679 1069)" fill="#0F172A">Модели</text>
+<path d="M777 1062L791 1062A3 3 0 0 1 794 1065L794 1073A3 3 0 0 1 791 1076L777 1076A3 3 0 0 1 774 1073L774 1065A3 3 0 0 1 777 1062Z" fill="#DC2626" class="zr0-cls-6"></path>
+<text dominant-baseline="central" text-anchor="start" style="font: 14px sans-serif" transform="translate(802 1069)" fill="#0F172A">Безопасность</text>
+<path d="M948 1062L962 1062A3 3 0 0 1 965 1065L965 1073A3 3 0 0 1 962 1076L948 1076A3 3 0 0 1 945 1073L945 1065A3 3 0 0 1 948 1062Z" fill="#0F766E" class="zr0-cls-7"></path>
+<text dominant-baseline="central" text-anchor="start" style="font: 14px sans-serif" xml:space="preserve" transform="translate(973 1069)" fill="#0F172A">Исполнение / результат</text>
+<path d="M-525.6 -5l1051.1 0l0 62l-1051.1 0Z" transform="translate(700 23)" fill="rgb(0,0,0)" fill-opacity="0" stroke="#3c3c41" stroke-width="0" class="zr0-cls-8"></path>
+<text dominant-baseline="central" text-anchor="middle" style="font-size:27px;font-family:sans-serif;font-weight:700;" xml:space="preserve" y="13.5" transform="translate(700 23)" fill="#0F172A">Codex: поверхности, agent loop и границы исполнения</text>
+<text dominant-baseline="central" text-anchor="middle" style="font-size:15px;font-family:sans-serif;" xml:space="preserve" y="44.5" transform="translate(700 23)" fill="#64748B">Техническая архитектура по официальной документации · 14.12.2026</text>
+<style ><![CDATA[
+.zr0-cls-0:hover {
+cursor:pointer;
+}
+.zr0-cls-1:hover {
+cursor:pointer;
+fill:rgba(162,179,202,1);
+}
+.zr0-cls-2:hover {
+cursor:pointer;
+fill:rgba(40,108,255,1);
+}
+.zr0-cls-3:hover {
+cursor:pointer;
+fill:rgba(25,40,92,1);
+}
+.zr0-cls-4:hover {
+cursor:pointer;
+fill:rgba(136,63,255,1);
+}
+.zr0-cls-5:hover {
+cursor:pointer;
+fill:rgba(238,130,6,1);
+}
+.zr0-cls-6:hover {
+cursor:pointer;
+fill:rgba(242,41,41,1);
+}
+.zr0-cls-7:hover {
+cursor:pointer;
+fill:rgba(16,129,121,1);
+}
+.zr0-cls-8:hover {
+pointer-events:none;
+}
+
+]]>
+
+</style>
+</svg>
