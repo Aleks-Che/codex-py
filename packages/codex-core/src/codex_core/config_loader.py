@@ -1,0 +1,324 @@
+"""Layered configuration loader, TOML overrides, and project trust persistence."""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import tempfile
+import tomllib
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from codex_core.paths import get_codex_home
+from codex_protocol.config import PROTECTED_PROJECT_CONFIG_KEYS, CodexConfig
+from codex_protocol.security import ProjectTrustLevel
+
+TRUST_FILENAME = "trust.toml"
+CONFIG_FILENAME = "config.toml"
+
+
+@dataclass(slots=True)
+class ConfigLoadResult:
+    """Resolved configuration along with load warnings and trust metadata."""
+
+    config: CodexConfig
+    warnings: list[str]
+    project_root: Path
+    trusted: bool
+
+
+def _normalize_project_key(path: Path | str) -> str:
+    """Return a canonical, OS-normalized absolute path key for trust comparisons."""
+    return os.path.normcase(str(Path(path).resolve()))
+
+
+def _iter_dirs_from_root_to_cwd(project_root: Path, cwd: Path) -> list[Path]:
+    """Return directories from ``project_root`` down to ``cwd`` inclusive."""
+    resolved_root = project_root.resolve()
+    resolved_cwd = cwd.resolve()
+    try:
+        rel = resolved_cwd.relative_to(resolved_root)
+    except ValueError:
+        return [resolved_cwd]
+
+    dirs = [resolved_root]
+    current = resolved_root
+    for part in rel.parts:
+        current = current / part
+        dirs.append(current)
+    return dirs
+
+
+def find_project_root(cwd: Path, markers: Sequence[str] = (".git",)) -> Path:
+    """Walk upward from ``cwd.resolve()`` looking for any marker; fallback to ``cwd.resolve()``."""
+    resolved = cwd.resolve()
+    start = resolved.parent if resolved.is_file() else resolved
+    for candidate in (start, *start.parents):
+        for marker in markers:
+            if (candidate / marker).exists():
+                return candidate
+    return resolved
+
+
+def parse_toml_override(expr: str) -> tuple[str, Any]:
+    """Parse a ``key=value`` CLI override where ``value`` is parsed as TOML.
+
+    Supports dotted keys such as
+    ``model_providers.ollama.base_url="http://localhost:11434/v1"``.
+    Raises ``ValueError`` on malformed input.
+    """
+    if "=" not in expr:
+        raise ValueError(f"Expected 'key=value' override expression, got: {expr!r}")
+
+    raw_key, raw_val = expr.split("=", 1)
+    key = raw_key.strip()
+    val_str = raw_val.strip()
+
+    if not key:
+        raise ValueError(f"Empty key in override expression: {expr!r}")
+    if not val_str:
+        raise ValueError(f"Empty value in override expression: {expr!r}")
+
+    parts = key.split(".")
+    if any(not part.strip() for part in parts):
+        raise ValueError(f"Malformed dotted key in override expression: {expr!r}")
+
+    # Validate that the key itself is valid TOML dotted-key syntax.
+    try:
+        tomllib.loads(f"{key} = true")
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(f"Invalid key {key!r} in override expression: {exc}") from exc
+
+    try:
+        parsed = tomllib.loads(f"v = {val_str}")
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(f"Invalid TOML value {val_str!r} for key {key!r}: {exc}") from exc
+
+    if len(parsed) != 1 or "v" not in parsed:
+        raise ValueError(f"Malformed value in override expression: {expr!r}")
+
+    return key, parsed["v"]
+
+
+def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Recursively merge ``override`` onto ``base`` without mutating either input."""
+    result: dict[str, Any] = {k: copy.deepcopy(v) for k, v in base.items()}
+    for key, value in override.items():
+        existing = result.get(key)
+        if isinstance(existing, dict) and isinstance(value, dict):
+            result[key] = deep_merge(existing, value)
+        else:
+            result[key] = copy.deepcopy(value)
+    return result
+
+
+def _expand_dotted_overrides(overrides: dict[str, Any]) -> dict[str, Any]:
+    """Expand top-level dotted keys in ``overrides`` into nested dicts."""
+    expanded: dict[str, Any] = {}
+    for raw_key, value in overrides.items():
+        if "." in raw_key:
+            parts = raw_key.split(".")
+            if any(not part for part in parts):
+                raise ValueError(f"Invalid dotted override key: {raw_key!r}")
+            nested: dict[str, Any] = {}
+            cursor = nested
+            for part in parts[:-1]:
+                child: dict[str, Any] = {}
+                cursor[part] = child
+                cursor = child
+            cursor[parts[-1]] = copy.deepcopy(value)
+            expanded = deep_merge(expanded, nested)
+        else:
+            expanded = deep_merge(expanded, {raw_key: value})
+    return expanded
+
+
+def _read_toml_file(path: Path) -> dict[str, Any]:
+    """Read and parse a TOML file from disk."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+        return tomllib.loads(raw)
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(f"Failed to parse TOML file {path}: {exc}") from exc
+
+
+def _toml_quote(value: str) -> str:
+    """Format a Python string as a valid TOML basic string literal."""
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def _merge_projects_mapping(
+    existing_projects: dict[str, Any],
+    incoming_projects: dict[str, Any],
+) -> dict[str, Any]:
+    """Merge project trust entries using canonical normalized paths for deduplication."""
+    merged: dict[str, Any] = {k: copy.deepcopy(v) for k, v in existing_projects.items()}
+    norm_to_key: dict[str, str] = {_normalize_project_key(k): k for k in merged}
+
+    for raw_key, entry in incoming_projects.items():
+        norm = _normalize_project_key(raw_key)
+        prior_key = norm_to_key.get(norm)
+        if prior_key is not None and prior_key != raw_key:
+            merged.pop(prior_key, None)
+        merged[raw_key] = copy.deepcopy(entry)
+        norm_to_key[norm] = raw_key
+
+    return merged
+
+
+def is_project_trusted(project_root: Path, config: CodexConfig) -> bool:
+    """Return ``True`` if ``project_root`` is marked ``TRUSTED`` in ``config.projects``."""
+    target = _normalize_project_key(project_root)
+    matched: ProjectTrustLevel | None = None
+    for raw_key, entry in config.projects.items():
+        if _normalize_project_key(raw_key) == target:
+            matched = entry.trust_level
+    return matched == ProjectTrustLevel.TRUSTED
+
+
+def save_project_trust(
+    project_root: Path,
+    level: ProjectTrustLevel,
+    *,
+    home: Path | None = None,
+) -> Path:
+    """Persist a project's trust level into ``<home>/trust.toml``.
+
+    Uses a dedicated file alongside ``config.toml`` so user comments and formatting
+    in ``config.toml`` are never clobbered.
+    """
+    resolved_home = (home or get_codex_home()).resolve()
+    resolved_home.mkdir(parents=True, exist_ok=True)
+    trust_path = resolved_home / TRUST_FILENAME
+
+    existing_projects: dict[str, Any] = {}
+    if trust_path.is_file():
+        existing_data = _read_toml_file(trust_path)
+        raw_projects = existing_data.get("projects")
+        if isinstance(raw_projects, dict):
+            existing_projects = raw_projects
+
+    canonical_str = str(project_root.resolve())
+    updated_projects = _merge_projects_mapping(
+        existing_projects,
+        {canonical_str: {"trust_level": level.value}},
+    )
+
+    lines: list[str] = [
+        "# Project trust decisions managed by codex-py.",
+        "",
+    ]
+    for proj_key in sorted(updated_projects):
+        entry = updated_projects[proj_key]
+        trust_val = (
+            entry.get("trust_level", ProjectTrustLevel.UNTRUSTED.value)
+            if isinstance(entry, dict)
+            else ProjectTrustLevel.UNTRUSTED.value
+        )
+        lines.append(f"[projects.{_toml_quote(proj_key)}]")
+        lines.append(f"trust_level = {_toml_quote(str(trust_val))}")
+        lines.append("")
+
+    payload = "\n".join(lines)
+
+    # Atomic write via temporary file in the same directory.
+    fd, tmp_name = tempfile.mkstemp(prefix=".trust.", suffix=".toml.tmp", dir=resolved_home)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(payload)
+        os.replace(tmp_path, trust_path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+
+    return trust_path
+
+
+def load_config(
+    *,
+    cwd: Path | None = None,
+    home: Path | None = None,
+    profile: str | None = None,
+    cli_overrides: dict[str, Any] | None = None,
+) -> ConfigLoadResult:
+    """Load and merge layered configuration from defaults, user, profile, project, and CLI.
+
+    Precedence (lowest -> highest):
+      1. ``CodexConfig()`` defaults
+      2. User ``<home>/config.toml`` + ``<home>/trust.toml``
+      3. Profile ``<home>/<profile>.config.toml`` (raises ``FileNotFoundError`` if missing)
+      4. Trusted project ``.codex/config.toml`` walked from ``project_root`` down to ``cwd``
+         (only when ``trusted=True``; strips keys in ``PROTECTED_PROJECT_CONFIG_KEYS`` with warning)
+      5. ``cli_overrides`` (supports dotted keys via nested dict expansion)
+    """
+    resolved_cwd = (cwd or Path.cwd()).resolve()
+    resolved_home = (home or get_codex_home()).resolve()
+    warnings: list[str] = []
+
+    # Layer 1: Defaults
+    merged: dict[str, Any] = CodexConfig().model_dump(mode="json")
+
+    # Layer 2: User config.toml + trust.toml
+    user_config_path = resolved_home / CONFIG_FILENAME
+    if user_config_path.is_file():
+        merged = deep_merge(merged, _read_toml_file(user_config_path))
+
+    trust_config_path = resolved_home / TRUST_FILENAME
+    if trust_config_path.is_file():
+        trust_data = _read_toml_file(trust_config_path)
+        trust_projects = trust_data.get("projects")
+        if isinstance(trust_projects, dict):
+            existing_projects = merged.get("projects")
+            base_projects = existing_projects if isinstance(existing_projects, dict) else {}
+            merged["projects"] = _merge_projects_mapping(base_projects, trust_projects)
+
+    # Layer 3: Named profile
+    if profile is not None:
+        profile_path = resolved_home / f"{profile}.{CONFIG_FILENAME}"
+        if not profile_path.is_file():
+            raise FileNotFoundError(f"Profile config not found: {profile_path}")
+        merged = deep_merge(merged, _read_toml_file(profile_path))
+
+    # Determine project root and trust status from layers 1-3 before loading project configs.
+    expanded_cli = _expand_dotted_overrides(cli_overrides) if cli_overrides else {}
+    pre_config = CodexConfig.model_validate(merged)
+    cli_markers = expanded_cli.get("project_root_markers")
+    markers: Sequence[str] = (
+        cli_markers
+        if isinstance(cli_markers, list) and all(isinstance(m, str) for m in cli_markers)
+        else pre_config.project_root_markers
+    )
+    project_root = find_project_root(resolved_cwd, markers)
+    trusted = is_project_trusted(project_root, pre_config)
+
+    # Layer 4: Trusted project .codex/config.toml (root -> cwd)
+    if trusted:
+        for directory in _iter_dirs_from_root_to_cwd(project_root, resolved_cwd):
+            project_cfg_path = directory / ".codex" / CONFIG_FILENAME
+            if not project_cfg_path.is_file():
+                continue
+            project_data = _read_toml_file(project_cfg_path)
+            for key in sorted(list(project_data.keys())):
+                if key in PROTECTED_PROJECT_CONFIG_KEYS:
+                    del project_data[key]
+                    warnings.append(
+                        f"Ignored protected key '{key}' in project config {project_cfg_path}"
+                    )
+            merged = deep_merge(merged, project_data)
+
+    # Layer 5: CLI overrides
+    if expanded_cli:
+        merged = deep_merge(merged, expanded_cli)
+
+    config = CodexConfig.model_validate(merged)
+    return ConfigLoadResult(
+        config=config,
+        warnings=warnings,
+        project_root=project_root,
+        trusted=trusted,
+    )

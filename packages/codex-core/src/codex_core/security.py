@@ -1,0 +1,261 @@
+"""Workspace path security, environment sanitization, and approval gate policy."""
+
+from __future__ import annotations
+
+import fnmatch
+import os
+import stat
+import sys
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from codex_protocol import ApprovalDecision, ApprovalPolicy, ShellEnvironmentPolicy
+
+_DEFAULT_READ_ONLY_PATHS: tuple[str, ...] = (".git", ".codex", ".agents", ".aws")
+_DEFAULT_DENIED_GLOBS: tuple[str, ...] = ("**/*.env", "**/.env.*")
+
+
+class PathSecurityError(ValueError):
+    """Raised when a path violates workspace boundary or sensitivity rules."""
+
+
+def _is_unc_path(raw: str) -> bool:
+    """Return True if ``raw`` looks like a UNC or extended-UNC network path."""
+    stripped = raw.strip()
+    if not stripped:
+        return False
+    return stripped.replace("\\", "/").startswith("//")
+
+
+def _norm_for_containment(path: Path) -> str:
+    """Normalize a canonical path for cross-platform case-safe containment checks."""
+    normalized = os.path.normcase(os.path.normpath(str(path)))
+    if sys.platform == "darwin":
+        return normalized.lower()
+    return normalized
+
+
+def _matches_denied_glob(relative: Path, pattern: str) -> bool:
+    """Match a workspace-relative path against a denied glob pattern case-insensitively."""
+    pat = pattern.strip().replace("\\", "/").lower()
+    if not pat:
+        return False
+
+    rel_posix = PurePosixPath(*relative.parts).as_posix().lower()
+    name_lower = relative.name.lower()
+
+    if fnmatch.fnmatchcase(rel_posix, pat) or fnmatch.fnmatchcase(name_lower, pat):
+        return True
+
+    if pat.startswith("**/"):
+        tail = pat[3:]
+        if fnmatch.fnmatchcase(rel_posix, tail) or fnmatch.fnmatchcase(name_lower, tail):
+            return True
+        if "/" not in tail:
+            if any(fnmatch.fnmatchcase(part.lower(), tail) for part in relative.parts):
+                return True
+        else:
+            parts_lower = [part.lower() for part in relative.parts]
+            for idx in range(len(parts_lower)):
+                suffix = "/".join(parts_lower[idx:])
+                if fnmatch.fnmatchcase(suffix, tail):
+                    return True
+
+    return False
+
+
+def _matches_protected_prefix(relative: Path, protected: str) -> bool:
+    """Return True if ``relative`` targets or resides inside ``protected``."""
+    cleaned = protected.strip().replace("\\", "/").strip("/")
+    if not cleaned:
+        return False
+
+    cleaned_lower = cleaned.lower()
+    if "/" not in cleaned_lower:
+        return any(part.lower() == cleaned_lower for part in relative.parts)
+
+    rel_posix = PurePosixPath(*relative.parts).as_posix().lower()
+    return rel_posix == cleaned_lower or rel_posix.startswith(f"{cleaned_lower}/")
+
+
+class PathGuard:
+    """Enforces workspace confinement, sensitive-path denial, and hardlink write safety."""
+
+    def __init__(
+        self,
+        workspace_root: Path,
+        *,
+        read_only_paths: Sequence[str] = _DEFAULT_READ_ONLY_PATHS,
+        denied_globs: Sequence[str] = _DEFAULT_DENIED_GLOBS,
+    ) -> None:
+        self._workspace_root = Path(os.path.realpath(workspace_root))
+        self._root_norm = _norm_for_containment(self._workspace_root)
+        self._read_only_paths = tuple(read_only_paths)
+        self._denied_globs = tuple(denied_globs)
+
+    @property
+    def workspace_root(self) -> Path:
+        """Return the canonicalized workspace root path."""
+        return self._workspace_root
+
+    def resolve_checked(self, raw_path: str | Path, *, write: bool = False) -> Path:
+        """Resolve and validate ``raw_path`` against all workspace security invariants."""
+        raw_str = str(raw_path)
+        if not raw_str or not raw_str.strip():
+            raise PathSecurityError("Path must be a non-empty string.")
+        if "\x00" in raw_str:
+            raise PathSecurityError("Path must not contain null bytes.")
+        if _is_unc_path(raw_str):
+            raise PathSecurityError(f"UNC paths are not permitted: '{raw_str}'.")
+
+        path_obj = Path(raw_str)
+        candidate = path_obj if path_obj.is_absolute() else (self._workspace_root / path_obj)
+
+        # Resolve symlinks and Windows junctions before checking containment.
+        target = Path(os.path.realpath(candidate))
+        if _is_unc_path(str(target)) and not _is_unc_path(str(self._workspace_root)):
+            raise PathSecurityError(f"Path '{raw_str}' resolves to a UNC location.")
+
+        target_norm = _norm_for_containment(target)
+        try:
+            common = os.path.commonpath([self._root_norm, target_norm])
+        except ValueError as exc:
+            raise PathSecurityError(
+                f"Path '{raw_str}' escapes workspace root '{self._workspace_root}'."
+            ) from exc
+
+        if common != self._root_norm:
+            raise PathSecurityError(
+                f"Path '{raw_str}' escapes workspace root '{self._workspace_root}'."
+            )
+
+        rel_parts = target.parts[len(self._workspace_root.parts) :]
+        relative = Path(*rel_parts) if rel_parts else Path(".")
+
+        if rel_parts:
+            for pattern in self._denied_globs:
+                if _matches_denied_glob(relative, pattern):
+                    raise PathSecurityError(
+                        f"Access to '{raw_str}' is denied by security policy ({pattern})."
+                    )
+
+            # `.git` metadata is always blocked for both reads and writes.
+            if _matches_protected_prefix(relative, ".git"):
+                raise PathSecurityError(
+                    f"Access to '.git' metadata path '{raw_str}' is not permitted."
+                )
+
+            if write:
+                for protected in self._read_only_paths:
+                    if _matches_protected_prefix(relative, protected):
+                        raise PathSecurityError(
+                            f"Writing to protected path '{raw_str}' ({protected}) is not permitted."
+                        )
+
+        if write:
+            try:
+                st = os.lstat(target)
+            except FileNotFoundError:
+                st = None
+            except OSError as exc:
+                raise PathSecurityError(f"Unable to inspect target '{raw_str}': {exc}") from exc
+
+            if st is not None and not stat.S_ISDIR(st.st_mode) and st.st_nlink > 1:
+                raise PathSecurityError(
+                    f"Refusing to write through hardlinked file '{raw_str}' (nlink={st.st_nlink})."
+                )
+
+        return target
+
+
+def build_sanitized_env(
+    policy: ShellEnvironmentPolicy,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build a sanitized environment mapping according to ``ShellEnvironmentPolicy``."""
+    source = os.environ if base_env is None else base_env
+    case_insensitive = sys.platform == "win32"
+
+    include_exact = set(policy.include_vars)
+    include_upper = {var.upper() for var in policy.include_vars}
+    default_substrings = [sub.upper() for sub in policy.default_exclude_substrings if sub]
+
+    sanitized: dict[str, str] = {}
+    for key, value in source.items():
+        key_upper = key.upper()
+        is_included = key_upper in include_upper if case_insensitive else key in include_exact
+        if is_included:
+            sanitized[key] = value
+            continue
+
+        if not policy.ignore_default_excludes and any(
+            sub in key_upper for sub in default_substrings
+        ):
+            continue
+
+        excluded_by_glob = False
+        for glob_pattern in policy.exclude_globs:
+            if case_insensitive:
+                if fnmatch.fnmatchcase(key_upper, glob_pattern.upper()):
+                    excluded_by_glob = True
+                    break
+            elif fnmatch.fnmatchcase(key, glob_pattern):
+                excluded_by_glob = True
+                break
+        if excluded_by_glob:
+            continue
+
+        sanitized[key] = value
+
+    return sanitized
+
+
+class PolicyApprovalGate:
+    """Default ``ApprovalGate`` implementing Codex approval policy & session allowlist."""
+
+    def __init__(
+        self,
+        policy: ApprovalPolicy = ApprovalPolicy.ON_REQUEST,
+        requester: Callable[..., Awaitable[ApprovalDecision]] | None = None,
+    ) -> None:
+        self._policy = policy
+        self._requester = requester
+        self._session_allowed_kinds: set[str] = set()
+
+    @property
+    def policy(self) -> ApprovalPolicy:
+        """Return the configured ``ApprovalPolicy``."""
+        return self._policy
+
+    async def request_approval(
+        self,
+        *,
+        thread_id: str,
+        turn_id: str,
+        item_id: str,
+        kind: str,
+        summary: str,
+        details: dict[str, Any],
+    ) -> ApprovalDecision:
+        """Evaluate whether an operation is approved according to policy and session state."""
+        if self._policy == ApprovalPolicy.NEVER:
+            return ApprovalDecision.DECLINE
+
+        if kind in self._session_allowed_kinds:
+            return ApprovalDecision.ACCEPT
+
+        if self._requester is None:
+            return ApprovalDecision.CANCEL
+
+        decision = await self._requester(
+            thread_id=thread_id,
+            turn_id=turn_id,
+            item_id=item_id,
+            kind=kind,
+            summary=summary,
+            details=details,
+        )
+        if decision == ApprovalDecision.ACCEPT_FOR_SESSION:
+            self._session_allowed_kinds.add(kind)
+        return decision

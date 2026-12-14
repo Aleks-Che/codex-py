@@ -7,6 +7,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from codex_protocol.items import InputItem, Thread, Turn, WorkMode
+from codex_protocol.security import ApprovalPolicy
 
 PROTOCOL_VERSION = "2.0.0"
 ROLLOUT_SCHEMA_VERSION = 1
@@ -116,6 +117,7 @@ class ThreadStartParams(BaseModel):
     provider: str | None = None
     title: str = "New thread"
     ephemeral: bool = False
+    approval_policy: ApprovalPolicy | None = None
 
 
 class ThreadStartResult(BaseModel):

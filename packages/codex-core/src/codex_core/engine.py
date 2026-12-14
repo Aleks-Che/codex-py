@@ -4,20 +4,28 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
-from codex_core.fake_provider import FakeModelProvider
-from codex_core.interfaces import ModelProvider, ToolResult
+from codex_core.config_loader import load_config
+from codex_core.instructions import load_agents_instructions
+from codex_core.interfaces import ApprovalGate, ModelProvider, ToolResult
+from codex_core.providers import create_provider
 from codex_core.rollout import JsonlRolloutStore
 from codex_core.tools import ToolRegistry
 from codex_protocol import (
     AgentMessageItem,
+    ApprovalDecision,
+    ApprovalPolicy,
     CodexConfig,
+    CommandExecutionItem,
     ExternalMessage,
+    FileChangeEntry,
+    FileChangeItem,
     FunctionCallOutputItem,
     ImageInput,
     InputItem,
@@ -29,6 +37,7 @@ from codex_protocol import (
     LocalImageInput,
     MentionInput,
     ProtocolEvent,
+    ReasoningItem,
     SkillInput,
     TextInput,
     Thread,
@@ -45,12 +54,41 @@ from codex_protocol import (
 )
 
 EventCallback = Callable[[ProtocolEvent], Awaitable[None]]
+ProviderFactory = Callable[[str, CodexConfig], ModelProvider]
+ToolThreadItem = CommandExecutionItem | FileChangeItem | FunctionCallOutputItem
 
 _MAX_TURN_ITERATIONS = 8
+_DECLINED_TOOL_OUTPUT = "Tool execution declined by approval policy."
 
 
 def _utcnow() -> datetime:
     return datetime.now(UTC)
+
+
+def _normalize_workspace_key(cwd: str | Path) -> str:
+    """Return an OS-normalized canonical key for per-workspace locking."""
+    return os.path.normcase(os.path.realpath(cwd))
+
+
+def _build_system_prompt(cwd: str, instructions: str) -> str:
+    """Assemble the initial system prompt with workspace context and AGENTS.md instructions."""
+    base = f"You are Codex, a software engineering agent.\nWorkspace: {cwd}"
+    stripped = instructions.strip()
+    if stripped:
+        return f"{base}\n\n{stripped}"
+    return base
+
+
+def _normalize_file_change_kind(
+    raw_kind: Any,
+) -> Literal["create", "modify", "delete", "rename"]:
+    if raw_kind == "create":
+        return "create"
+    if raw_kind == "delete":
+        return "delete"
+    if raw_kind == "rename":
+        return "rename"
+    return "modify"
 
 
 def _render_inputs(inputs: list[InputItem]) -> str:
@@ -88,6 +126,137 @@ def _parse_tool_arguments(raw_arguments: Any) -> tuple[dict[str, Any], str | Non
     return {}, "Invalid tool arguments: expected an object or JSON string."
 
 
+def _extract_tool_call_fields(
+    tool_call: dict[str, Any],
+) -> tuple[str, str, dict[str, Any], str | None]:
+    tool_call_id = str(tool_call.get("id") or f"call_{uuid4().hex[:12]}")
+    tool_name = str(tool_call.get("name", ""))
+    fn_obj = tool_call.get("function")
+    if not tool_name and isinstance(fn_obj, dict):
+        tool_name = str(fn_obj.get("name", ""))
+        raw_args: Any = fn_obj.get("arguments", {})
+    else:
+        raw_args = tool_call.get("arguments", {})
+    arguments, parse_error = _parse_tool_arguments(raw_args)
+    return tool_call_id, tool_name, arguments, parse_error
+
+
+def _build_tool_item(
+    *,
+    tool_call_id: str,
+    tool_name: str,
+    arguments: dict[str, Any],
+    cwd: str,
+) -> tuple[ToolThreadItem, str, str]:
+    """Create the typed ``ThreadItem``, approval kind, and human summary for a tool call."""
+    if tool_name == "run_command":
+        command_val = arguments.get("command", "")
+        command_str = command_val if isinstance(command_val, str) else str(command_val)
+        raw_cmd_cwd = arguments.get("cwd")
+        if isinstance(raw_cmd_cwd, str) and raw_cmd_cwd.strip():
+            cmd_path = Path(raw_cmd_cwd)
+            effective_cwd = str(cmd_path) if cmd_path.is_absolute() else str(Path(cwd) / cmd_path)
+        else:
+            effective_cwd = cwd
+        item: ToolThreadItem = CommandExecutionItem(
+            tool_call_id=tool_call_id,
+            command=command_str,
+            cwd=effective_cwd,
+            status=ItemStatus.IN_PROGRESS,
+            execution_status=ToolExecutionStatus.PLANNED,
+        )
+        summary = f"Run command: {command_str}" if command_str else "Run command"
+        return item, "commandExecution", summary
+
+    if tool_name in {"write_file", "apply_patch"}:
+        raw_path = arguments.get("path")
+        path_str = raw_path if isinstance(raw_path, str) and raw_path.strip() else ""
+        initial_changes = [FileChangeEntry(path=path_str, kind="modify")] if path_str else []
+        item = FileChangeItem(
+            tool_call_id=tool_call_id,
+            changes=initial_changes,
+            status=ItemStatus.IN_PROGRESS,
+            execution_status=ToolExecutionStatus.PLANNED,
+        )
+        action = "Write file" if tool_name == "write_file" else "Apply patch"
+        summary = f"{action}: {path_str}" if path_str else action
+        return item, "fileChange", summary
+
+    item = FunctionCallOutputItem(
+        tool_call_id=tool_call_id,
+        tool_name=tool_name,
+        output="",
+        status=ItemStatus.IN_PROGRESS,
+    )
+    return item, "mcpToolCall", f"Execute tool: {tool_name}"
+
+
+def _set_execution_status(item: ToolThreadItem, status: ToolExecutionStatus) -> None:
+    if isinstance(item, CommandExecutionItem | FileChangeItem):
+        item.execution_status = status
+
+
+def _populate_completed_tool_item(
+    item: ToolThreadItem,
+    result: ToolResult,
+    arguments: dict[str, Any],
+    *,
+    item_status: ItemStatus,
+    exec_status: ToolExecutionStatus,
+) -> None:
+    item.status = item_status
+    _set_execution_status(item, exec_status)
+
+    if isinstance(item, CommandExecutionItem):
+        meta = result.metadata
+        item.stdout = str(meta.get("stdout", ""))
+        if "stderr" in meta:
+            item.stderr = str(meta["stderr"])
+        elif result.is_error:
+            item.stderr = result.output
+        raw_exit = meta.get("exit_code")
+        if isinstance(raw_exit, int) and not isinstance(raw_exit, bool):
+            item.exit_code = raw_exit
+        else:
+            item.exit_code = None
+        item.stdout_truncated = bool(meta.get("stdout_truncated", False))
+        item.stderr_truncated = bool(meta.get("stderr_truncated", False))
+    elif isinstance(item, FileChangeItem):
+        meta = result.metadata
+        meta_path = meta.get("path")
+        fallback_path = arguments.get("path")
+        resolved_path = (
+            meta_path
+            if isinstance(meta_path, str) and meta_path
+            else (fallback_path if isinstance(fallback_path, str) and fallback_path else "")
+        )
+        if resolved_path:
+            item.changes = [
+                FileChangeEntry(
+                    path=resolved_path,
+                    kind=_normalize_file_change_kind(meta.get("kind")),
+                    diff=str(meta.get("diff", "")),
+                )
+            ]
+    else:
+        item.output = result.output
+
+
+def _format_replayed_command_output(item: CommandExecutionItem) -> str:
+    lines = [f"exit_code: {item.exit_code}"]
+    if item.stdout:
+        lines.append(f"stdout:\n{item.stdout}")
+    if item.stderr:
+        lines.append(f"stderr:\n{item.stderr}")
+    return "\n".join(lines)
+
+
+def _format_replayed_file_change_output(item: FileChangeItem) -> str:
+    if not item.changes:
+        return "File change completed."
+    return "\n".join(f"{entry.kind}: {entry.path}" for entry in item.changes)
+
+
 async def _return_existing_turn(turn: Turn) -> Turn:
     return turn
 
@@ -101,11 +270,18 @@ class CodexEngine:
         store: JsonlRolloutStore | None = None,
         tools: ToolRegistry | None = None,
         config: CodexConfig | None = None,
+        approval_gate: ApprovalGate | None = None,
+        provider_factory: Callable[[str, CodexConfig], ModelProvider] | None = None,
     ) -> None:
-        self._provider: ModelProvider = provider if provider is not None else FakeModelProvider()
+        self._explicit_provider: ModelProvider | None = provider
+        self._provider_factory: ProviderFactory = provider_factory or create_provider
         self._store: JsonlRolloutStore = store if store is not None else JsonlRolloutStore()
-        self._tools: ToolRegistry = tools if tools is not None else ToolRegistry.default()
+        self._explicit_config: CodexConfig | None = config
         self._config: CodexConfig = config if config is not None else CodexConfig()
+        self._tools: ToolRegistry = (
+            tools if tools is not None else ToolRegistry.default(config=self._config)
+        )
+        self._approval_gate: ApprovalGate | None = approval_gate
 
         self._seq: dict[str, int] = {}
         self._active_turns: dict[tuple[str, str], asyncio.Task[Turn]] = {}
@@ -115,9 +291,16 @@ class CodexEngine:
         self._idempotency: dict[tuple[str, str], Turn] = {}
         self._thread_messages: dict[str, list[dict[str, Any]]] = {}
 
+        self._thread_configs: dict[str, CodexConfig] = {}
+        self._thread_instructions: dict[str, str] = {}
+        self._thread_providers: dict[str, ModelProvider] = {}
+        self._thread_approval_policies: dict[str, ApprovalPolicy] = {}
+        self._workspace_locks: dict[str, asyncio.Lock] = {}
+        self._thread_emit_locks: dict[str, asyncio.Lock] = {}
+
     @property
-    def provider(self) -> ModelProvider:
-        return self._provider
+    def provider(self) -> ModelProvider | None:
+        return self._explicit_provider
 
     @property
     def store(self) -> JsonlRolloutStore:
@@ -131,10 +314,71 @@ class CodexEngine:
     def config(self) -> CodexConfig:
         return self._config
 
+    @property
+    def approval_gate(self) -> ApprovalGate | None:
+        return self._approval_gate
+
     def _next_seq(self, thread_id: str) -> int:
         current = self._seq.get(thread_id, 0) + 1
         self._seq[thread_id] = current
         return current
+
+    def _get_workspace_lock(self, cwd: str) -> asyncio.Lock:
+        norm_cwd = _normalize_workspace_key(cwd)
+        lock = self._workspace_locks.get(norm_cwd)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._workspace_locks[norm_cwd] = lock
+        return lock
+
+    def _load_thread_config_for_cwd(self, cwd: str) -> CodexConfig:
+        if self._explicit_config is not None:
+            return self._explicit_config.model_copy(deep=True)
+        return load_config(cwd=Path(cwd)).config
+
+    def _load_instructions_for_cwd(self, cwd: str, cfg: CodexConfig) -> str:
+        if cfg.project_root_markers != [".git"]:
+            loaded = load_agents_instructions(
+                cwd=Path(cwd),
+                root_markers=cfg.project_root_markers,
+                max_bytes=cfg.project_doc_max_bytes,
+            )
+        else:
+            loaded = load_agents_instructions(
+                cwd=Path(cwd),
+                max_bytes=cfg.project_doc_max_bytes,
+            )
+        return loaded.text
+
+    def _resolve_thread_config(self, thread: Thread) -> CodexConfig:
+        cfg = self._thread_configs.get(thread.id)
+        if cfg is None:
+            cfg = self._load_thread_config_for_cwd(thread.cwd)
+            self._thread_configs[thread.id] = cfg
+        return cfg
+
+    def _resolve_thread_instructions(self, thread: Thread, cfg: CodexConfig) -> str:
+        instructions = self._thread_instructions.get(thread.id)
+        if instructions is None:
+            instructions = self._load_instructions_for_cwd(thread.cwd, cfg)
+            self._thread_instructions[thread.id] = instructions
+        return instructions
+
+    def _resolve_thread_approval_policy(self, thread: Thread, cfg: CodexConfig) -> ApprovalPolicy:
+        policy = self._thread_approval_policies.get(thread.id)
+        if policy is None:
+            policy = cfg.approval_policy
+            self._thread_approval_policies[thread.id] = policy
+        return policy
+
+    def _resolve_thread_provider(self, thread: Thread, cfg: CodexConfig) -> ModelProvider:
+        if self._explicit_provider is not None:
+            return self._explicit_provider
+        provider = self._thread_providers.get(thread.id)
+        if provider is None:
+            provider = self._provider_factory(thread.provider, cfg)
+            self._thread_providers[thread.id] = provider
+        return provider
 
     async def _emit(
         self,
@@ -144,16 +388,34 @@ class CodexEngine:
         fsync: bool = False,
         on_event: EventCallback | None = None,
     ) -> ProtocolEvent:
-        seq = self._next_seq(thread.id)
-        stamped = event.model_copy(update={"seq": seq})
-        thread.last_seq = seq
-        thread.updated_at = stamped.timestamp
-        if not thread.ephemeral:
-            await self._store.append_event(thread.id, stamped, fsync=fsync)
-        await self._store.save_thread(thread)
-        if on_event is not None:
-            await on_event(stamped)
-        return stamped
+        emit_lock = self._thread_emit_locks.setdefault(thread.id, asyncio.Lock())
+        async with emit_lock:
+            seq = self._next_seq(thread.id)
+            stamped = event.model_copy(update={"seq": seq})
+            thread.last_seq = seq
+            thread.updated_at = stamped.timestamp
+            if not thread.ephemeral:
+                await self._store.append_event(thread.id, stamped, fsync=fsync)
+            await self._store.save_thread(thread)
+            if on_event is not None:
+                await on_event(stamped)
+            return stamped
+
+    async def emit_thread_event(
+        self,
+        thread_id: str,
+        event: ProtocolEvent,
+        *,
+        fsync: bool = True,
+        on_event: EventCallback | None = None,
+    ) -> ProtocolEvent:
+        """Assign monotonic ``seq``, persist to rollout, and emit an external thread event."""
+        thread = await self._store.get_thread(thread_id)
+        if thread is None:
+            if on_event is not None:
+                await on_event(event)
+            return event
+        return await self._emit(thread, event, fsync=fsync, on_event=on_event)
 
     async def start_thread(
         self,
@@ -163,19 +425,40 @@ class CodexEngine:
         provider: str | None = None,
         title: str = "New thread",
         ephemeral: bool = False,
+        approval_policy: ApprovalPolicy | None = None,
         on_event: EventCallback | None = None,
     ) -> Thread:
         """Create a new thread, persist ``ThreadStartedEvent(seq=1)``, and return it."""
+        cfg = self._load_thread_config_for_cwd(cwd)
+        instructions = self._load_instructions_for_cwd(cwd, cfg)
+
+        resolved_provider = provider or (
+            self._explicit_provider.name
+            if self._explicit_provider is not None
+            else cfg.model_provider
+        )
+        resolved_model = model or cfg.model
+        resolved_approval_policy = (
+            approval_policy if approval_policy is not None else cfg.approval_policy
+        )
+
         thread = Thread(
             cwd=cwd,
-            model=model or self._config.model,
-            provider=provider or self._provider.name,
+            model=resolved_model,
+            provider=resolved_provider,
             title=title,
             ephemeral=ephemeral,
             last_seq=1,
         )
         self._seq[thread.id] = 1
-        self._thread_messages[thread.id] = []
+        self._thread_configs[thread.id] = cfg
+        self._thread_instructions[thread.id] = instructions
+        self._thread_approval_policies[thread.id] = resolved_approval_policy
+        if self._explicit_provider is not None:
+            self._thread_providers[thread.id] = self._explicit_provider
+        self._thread_messages[thread.id] = [
+            {"role": "system", "content": _build_system_prompt(cwd, instructions)}
+        ]
 
         event = ThreadStartedEvent(seq=1, thread=thread.model_copy(deep=True))
         if not ephemeral:
@@ -202,13 +485,21 @@ class CodexEngine:
         """Read persisted events for ``thread_id`` strictly after ``after_seq``."""
         return await self._store.read_events(thread_id, after_seq=after_seq)
 
-    async def _ensure_thread_state(self, thread: Thread) -> list[dict[str, Any]]:
+    async def _ensure_thread_state(
+        self, thread: Thread
+    ) -> tuple[list[dict[str, Any]], CodexConfig, ApprovalPolicy]:
+        cfg = self._resolve_thread_config(thread)
+        instructions = self._resolve_thread_instructions(thread, cfg)
+        approval_policy = self._resolve_thread_approval_policy(thread, cfg)
+
         if thread.id not in self._seq:
             self._seq[thread.id] = thread.last_seq
 
         messages = self._thread_messages.get(thread.id)
         if messages is None:
-            messages = []
+            messages = [
+                {"role": "system", "content": _build_system_prompt(thread.cwd, instructions)}
+            ]
             prior_events = await self._store.read_events(thread.id, after_seq=0)
             for ev in prior_events:
                 if ev.seq > self._seq[thread.id]:
@@ -228,8 +519,31 @@ class CodexEngine:
                                 "content": item.output,
                             }
                         )
+                    elif isinstance(item, CommandExecutionItem):
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": item.tool_call_id,
+                                "name": "run_command",
+                                "content": _format_replayed_command_output(item),
+                            }
+                        )
+                    elif isinstance(item, FileChangeItem):
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": item.tool_call_id,
+                                "name": "write_file",
+                                "content": _format_replayed_file_change_output(item),
+                            }
+                        )
             self._thread_messages[thread.id] = messages
-        return messages
+        elif not messages or messages[0].get("role") != "system":
+            messages.insert(
+                0,
+                {"role": "system", "content": _build_system_prompt(thread.cwd, instructions)},
+            )
+        return messages, cfg, approval_policy
 
     def _has_active_turn_for_thread(self, thread_id: str) -> bool:
         for (tid, _turn_id), task in self._active_turns.items():
@@ -343,6 +657,201 @@ class CodexEngine:
             self._active_turn_meta.pop(key, None)
         return True
 
+    async def _execute_single_tool_call(
+        self,
+        *,
+        thread: Thread,
+        turn: Turn,
+        tool_call: dict[str, Any],
+        approval_policy: ApprovalPolicy,
+        on_event: EventCallback | None,
+    ) -> tuple[ToolThreadItem, dict[str, Any]]:
+        tool_call_id, tool_name, arguments, parse_error = _extract_tool_call_fields(tool_call)
+        item, approval_kind, summary = _build_tool_item(
+            tool_call_id=tool_call_id,
+            tool_name=tool_name,
+            arguments=arguments,
+            cwd=thread.cwd,
+        )
+
+        await self._emit(
+            thread,
+            ItemStartedEvent(
+                thread_id=thread.id,
+                turn_id=turn.id,
+                item=item.model_copy(deep=True),
+            ),
+            on_event=on_event,
+        )
+
+        tool = self._tools.get(tool_name)
+        is_mutating = self._tools.is_mutating(tool_name)
+
+        if (
+            parse_error is None
+            and tool is not None
+            and is_mutating
+            and self._approval_gate is not None
+        ):
+            _set_execution_status(item, ToolExecutionStatus.AWAITING_APPROVAL)
+            await self._emit(
+                thread,
+                ItemStatusChangedEvent(
+                    thread_id=thread.id,
+                    turn_id=turn.id,
+                    item_id=item.id,
+                    tool_call_id=tool_call_id,
+                    execution_status=ToolExecutionStatus.AWAITING_APPROVAL,
+                ),
+                fsync=True,
+                on_event=on_event,
+            )
+
+            decision = await self._approval_gate.request_approval(
+                thread_id=thread.id,
+                turn_id=turn.id,
+                item_id=item.id,
+                kind=approval_kind,
+                summary=summary,
+                details={
+                    "tool": tool_name,
+                    "arguments": arguments,
+                    "tool_call_id": tool_call_id,
+                    "approval_policy": approval_policy.value,
+                },
+            )
+
+            if decision == ApprovalDecision.CANCEL:
+                _set_execution_status(item, ToolExecutionStatus.DECLINED)
+                item.status = ItemStatus.DECLINED
+                await self._emit(
+                    thread,
+                    ItemStatusChangedEvent(
+                        thread_id=thread.id,
+                        turn_id=turn.id,
+                        item_id=item.id,
+                        tool_call_id=tool_call_id,
+                        execution_status=ToolExecutionStatus.DECLINED,
+                    ),
+                    fsync=True,
+                    on_event=on_event,
+                )
+                turn.items.append(item)
+                await self._emit(
+                    thread,
+                    ItemCompletedEvent(
+                        thread_id=thread.id,
+                        turn_id=turn.id,
+                        item=item.model_copy(deep=True),
+                    ),
+                    on_event=on_event,
+                )
+                raise asyncio.CancelledError("Tool execution cancelled by approval gate")
+
+            if decision == ApprovalDecision.DECLINE:
+                _set_execution_status(item, ToolExecutionStatus.DECLINED)
+                item.status = ItemStatus.DECLINED
+                if isinstance(item, FunctionCallOutputItem):
+                    item.output = _DECLINED_TOOL_OUTPUT
+                await self._emit(
+                    thread,
+                    ItemStatusChangedEvent(
+                        thread_id=thread.id,
+                        turn_id=turn.id,
+                        item_id=item.id,
+                        tool_call_id=tool_call_id,
+                        execution_status=ToolExecutionStatus.DECLINED,
+                    ),
+                    fsync=True,
+                    on_event=on_event,
+                )
+                await self._emit(
+                    thread,
+                    ItemCompletedEvent(
+                        thread_id=thread.id,
+                        turn_id=turn.id,
+                        item=item.model_copy(deep=True),
+                    ),
+                    on_event=on_event,
+                )
+                return item, {
+                    "role": "tool",
+                    "tool_call_id": tool_call_id,
+                    "name": tool_name,
+                    "content": _DECLINED_TOOL_OUTPUT,
+                }
+
+        _set_execution_status(item, ToolExecutionStatus.RUNNING)
+        await self._emit(
+            thread,
+            ItemStatusChangedEvent(
+                thread_id=thread.id,
+                turn_id=turn.id,
+                item_id=item.id,
+                tool_call_id=tool_call_id,
+                execution_status=ToolExecutionStatus.RUNNING,
+            ),
+            fsync=True,
+            on_event=on_event,
+        )
+
+        if parse_error is not None:
+            result = ToolResult(output=parse_error, is_error=True)
+        elif tool is None:
+            result = ToolResult(output=f"Unknown tool: {tool_name}", is_error=True)
+        else:
+            try:
+                result = await tool.execute(arguments, cwd=Path(thread.cwd))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                result = ToolResult(
+                    output=f"Tool '{tool_name}' raised an error: {exc}",
+                    is_error=True,
+                )
+
+        exec_status = (
+            ToolExecutionStatus.FAILED if result.is_error else ToolExecutionStatus.COMPLETED
+        )
+        item_status = ItemStatus.FAILED if result.is_error else ItemStatus.COMPLETED
+
+        await self._emit(
+            thread,
+            ItemStatusChangedEvent(
+                thread_id=thread.id,
+                turn_id=turn.id,
+                item_id=item.id,
+                tool_call_id=tool_call_id,
+                execution_status=exec_status,
+            ),
+            fsync=True,
+            on_event=on_event,
+        )
+
+        _populate_completed_tool_item(
+            item,
+            result,
+            arguments,
+            item_status=item_status,
+            exec_status=exec_status,
+        )
+        await self._emit(
+            thread,
+            ItemCompletedEvent(
+                thread_id=thread.id,
+                turn_id=turn.id,
+                item=item.model_copy(deep=True),
+            ),
+            on_event=on_event,
+        )
+
+        return item, {
+            "role": "tool",
+            "tool_call_id": tool_call_id,
+            "name": tool_name,
+            "content": result.output,
+        }
+
     async def _execute_turn(
         self,
         *,
@@ -357,7 +866,8 @@ class CodexEngine:
         partial_text = ""
 
         try:
-            messages = await self._ensure_thread_state(thread)
+            messages, cfg, thread_approval_policy = await self._ensure_thread_state(thread)
+            provider = self._resolve_thread_provider(thread, cfg)
 
             await self._emit(
                 thread,
@@ -394,23 +904,69 @@ class CodexEngine:
 
             messages.append({"role": "user", "content": _render_inputs(inputs)})
 
-            tool_schemas = self._tools.list_schemas() or None
+            tool_schemas = self._tools.list_schemas()
 
             for _iteration in range(_MAX_TURN_ITERATIONS):
+                reasoning_item: ReasoningItem | None = None
+                reasoning_parts: list[str] = []
                 agent_item: AgentMessageItem | None = None
                 text_parts: list[str] = []
                 tool_calls: list[dict[str, Any]] = []
                 partial_text = ""
 
-                stream = self._provider.stream(
+                stream = provider.stream(
                     model=thread.model,
                     messages=list(messages),
                     tools=tool_schemas,
-                    reasoning_effort=self._config.model_reasoning_effort.value,
+                    reasoning_effort=cfg.model_reasoning_effort.value,
                 )
 
                 async for chunk in stream:
+                    if chunk.reasoning_delta:
+                        if reasoning_item is None:
+                            reasoning_item = ReasoningItem(
+                                summary="",
+                                status=ItemStatus.IN_PROGRESS,
+                            )
+                            await self._emit(
+                                thread,
+                                ItemStartedEvent(
+                                    thread_id=thread.id,
+                                    turn_id=turn.id,
+                                    item=reasoning_item.model_copy(deep=True),
+                                ),
+                                on_event=on_event,
+                            )
+                        reasoning_parts.append(chunk.reasoning_delta)
+                        await self._emit(
+                            thread,
+                            ItemDeltaEvent(
+                                thread_id=thread.id,
+                                turn_id=turn.id,
+                                item_id=reasoning_item.id,
+                                field="summary",
+                                delta=chunk.reasoning_delta,
+                            ),
+                            on_event=on_event,
+                        )
+
                     if chunk.text_delta:
+                        if reasoning_item is not None:
+                            reasoning_item.summary = "".join(reasoning_parts)
+                            reasoning_item.status = ItemStatus.COMPLETED
+                            turn.items.append(reasoning_item)
+                            await self._emit(
+                                thread,
+                                ItemCompletedEvent(
+                                    thread_id=thread.id,
+                                    turn_id=turn.id,
+                                    item=reasoning_item.model_copy(deep=True),
+                                ),
+                                on_event=on_event,
+                            )
+                            reasoning_item = None
+                            reasoning_parts = []
+
                         if agent_item is None:
                             agent_item = AgentMessageItem(
                                 text="",
@@ -448,6 +1004,20 @@ class CodexEngine:
                         total_usage.output_tokens += chunk.usage.output_tokens
                         total_usage.reasoning_tokens += chunk.usage.reasoning_tokens
 
+                if reasoning_item is not None:
+                    reasoning_item.summary = "".join(reasoning_parts)
+                    reasoning_item.status = ItemStatus.COMPLETED
+                    turn.items.append(reasoning_item)
+                    await self._emit(
+                        thread,
+                        ItemCompletedEvent(
+                            thread_id=thread.id,
+                            turn_id=turn.id,
+                            item=reasoning_item.model_copy(deep=True),
+                        ),
+                        on_event=on_event,
+                    )
+
                 iteration_text = "".join(text_parts)
                 if agent_item is not None:
                     agent_item.text = iteration_text
@@ -479,96 +1049,39 @@ class CodexEngine:
                 if not tool_calls:
                     break
 
-                for tool_call in tool_calls:
-                    tool_call_id = str(tool_call.get("id") or f"call_{uuid4().hex[:12]}")
-                    tool_name = str(tool_call.get("name", ""))
-                    arguments, parse_error = _parse_tool_arguments(tool_call.get("arguments", {}))
-
-                    fn_item = FunctionCallOutputItem(
-                        tool_call_id=tool_call_id,
-                        tool_name=tool_name,
-                        output="",
-                        status=ItemStatus.IN_PROGRESS,
-                    )
-                    await self._emit(
-                        thread,
-                        ItemStartedEvent(
-                            thread_id=thread.id,
-                            turn_id=turn.id,
-                            item=fn_item.model_copy(deep=True),
-                        ),
-                        on_event=on_event,
-                    )
-                    await self._emit(
-                        thread,
-                        ItemStatusChangedEvent(
-                            thread_id=thread.id,
-                            turn_id=turn.id,
-                            item_id=fn_item.id,
-                            tool_call_id=tool_call_id,
-                            execution_status=ToolExecutionStatus.RUNNING,
-                        ),
-                        fsync=True,
-                        on_event=on_event,
-                    )
-
-                    tool = self._tools.get(tool_name)
-                    if parse_error is not None:
-                        result = ToolResult(output=parse_error, is_error=True)
-                    elif tool is None:
-                        result = ToolResult(output=f"Unknown tool: {tool_name}", is_error=True)
-                    else:
-                        try:
-                            result = await tool.execute(arguments, cwd=Path(thread.cwd))
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as exc:
-                            result = ToolResult(
-                                output=f"Tool '{tool_name}' raised an error: {exc}",
-                                is_error=True,
+                all_read_only = all(
+                    not self._tools.is_mutating(_extract_tool_call_fields(tc)[1])
+                    for tc in tool_calls
+                )
+                if all_read_only:
+                    batch_results = await asyncio.gather(
+                        *(
+                            self._execute_single_tool_call(
+                                thread=thread,
+                                turn=turn,
+                                tool_call=tc,
+                                approval_policy=thread_approval_policy,
+                                on_event=on_event,
                             )
-
-                    exec_status = (
-                        ToolExecutionStatus.FAILED
-                        if result.is_error
-                        else ToolExecutionStatus.COMPLETED
+                            for tc in tool_calls
+                        )
                     )
-                    item_status = ItemStatus.FAILED if result.is_error else ItemStatus.COMPLETED
-
-                    await self._emit(
-                        thread,
-                        ItemStatusChangedEvent(
-                            thread_id=thread.id,
-                            turn_id=turn.id,
-                            item_id=fn_item.id,
-                            tool_call_id=tool_call_id,
-                            execution_status=exec_status,
-                        ),
-                        fsync=True,
-                        on_event=on_event,
-                    )
-
-                    fn_item.output = result.output
-                    fn_item.status = item_status
-                    turn.items.append(fn_item)
-                    await self._emit(
-                        thread,
-                        ItemCompletedEvent(
-                            thread_id=thread.id,
-                            turn_id=turn.id,
-                            item=fn_item.model_copy(deep=True),
-                        ),
-                        on_event=on_event,
-                    )
-
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tool_call_id,
-                            "name": tool_name,
-                            "content": result.output,
-                        }
-                    )
+                    for completed_item, tool_message in batch_results:
+                        turn.items.append(completed_item)
+                        messages.append(tool_message)
+                else:
+                    workspace_lock = self._get_workspace_lock(thread.cwd)
+                    async with workspace_lock:
+                        for tc in tool_calls:
+                            completed_item, tool_message = await self._execute_single_tool_call(
+                                thread=thread,
+                                turn=turn,
+                                tool_call=tc,
+                                approval_policy=thread_approval_policy,
+                                on_event=on_event,
+                            )
+                            turn.items.append(completed_item)
+                            messages.append(tool_message)
 
             turn.usage = total_usage
             turn.status = TurnStatus.COMPLETED

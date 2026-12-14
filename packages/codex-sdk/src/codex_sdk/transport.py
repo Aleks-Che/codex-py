@@ -13,9 +13,10 @@ from typing import Any, Protocol
 
 from pydantic import ValidationError
 
-from codex_protocol import RequestId, RpcNotification, RpcRequest, RpcResponse
+from codex_protocol import RequestId, RpcError, RpcNotification, RpcRequest, RpcResponse
 
 NotificationHandler = Callable[[RpcNotification], Awaitable[None]]
+RequestHandler = Callable[[RpcRequest], Awaitable[RpcResponse]]
 
 _STDIO_STREAM_LIMIT = 16 * 1024 * 1024  # 16 MiB per JSONL line
 
@@ -24,6 +25,8 @@ class Transport(Protocol):
     """Low-level bidirectional JSON-RPC transport."""
 
     def set_notification_handler(self, handler: NotificationHandler | None) -> None: ...
+
+    def set_request_handler(self, handler: RequestHandler | None) -> None: ...
 
     async def connect(self) -> None: ...
 
@@ -41,22 +44,45 @@ class InProcessTransport:
         self._server = server
         self._connected = False
         self._notification_handler: NotificationHandler | None = None
+        self._request_handler: RequestHandler | None = None
 
     def set_notification_handler(self, handler: NotificationHandler | None) -> None:
         self._notification_handler = handler
+
+    def set_request_handler(self, handler: RequestHandler | None) -> None:
+        self._request_handler = handler
 
     async def _on_server_notification(self, notification: RpcNotification) -> None:
         handler = self._notification_handler
         if self._connected and handler is not None:
             await handler(notification)
 
+    async def _dispatch_server_request(self, request: RpcRequest) -> RpcResponse:
+        handler = self._request_handler
+        if not self._connected or handler is None:
+            return RpcResponse(
+                id=request.id,
+                error=RpcError(code=-32000, message="No client request handler registered"),
+            )
+        try:
+            return await handler(request)
+        except Exception as exc:
+            return RpcResponse(
+                id=request.id,
+                error=RpcError(code=-32603, message=str(exc)),
+            )
+
     async def connect(self) -> None:
         self._connected = True
         if hasattr(self._server, "set_notification_sink"):
             self._server.set_notification_sink(self._on_server_notification)
+        if hasattr(self._server, "set_request_sink"):
+            self._server.set_request_sink(self._dispatch_server_request)
 
     async def close(self) -> None:
         self._connected = False
+        if hasattr(self._server, "set_request_sink"):
+            self._server.set_request_sink(None)
         if hasattr(self._server, "set_notification_sink"):
             self._server.set_notification_sink(None)
         if hasattr(self._server, "shutdown"):
@@ -93,9 +119,11 @@ class StdioTransport:
         self._request_timeout = request_timeout
 
         self._notification_handler: NotificationHandler | None = None
+        self._request_handler: RequestHandler | None = None
         self._proc: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
+        self._server_request_tasks: set[asyncio.Task[None]] = set()
         self._stderr_tail: deque[str] = deque(maxlen=50)
         self._pending: dict[RequestId, asyncio.Future[RpcResponse]] = {}
         self._write_lock = asyncio.Lock()
@@ -103,6 +131,9 @@ class StdioTransport:
 
     def set_notification_handler(self, handler: NotificationHandler | None) -> None:
         self._notification_handler = handler
+
+    def set_request_handler(self, handler: RequestHandler | None) -> None:
+        self._request_handler = handler
 
     async def connect(self) -> None:
         if self._proc is not None and self._proc.returncode is None:
@@ -158,12 +189,13 @@ class StdioTransport:
                         with contextlib.suppress(Exception):
                             await proc.wait()
 
-        for task in (reader_task, stderr_task):
+        for task in (reader_task, stderr_task, *list(self._server_request_tasks)):
             if task is not None:
                 if not task.done():
                     task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await task
+        self._server_request_tasks.clear()
 
         self._fail_pending(ConnectionError("StdioTransport closed"))
 
@@ -228,6 +260,37 @@ class StdioTransport:
         except Exception:
             return
 
+    def _on_server_request_done(self, task: asyncio.Task[None]) -> None:
+        self._server_request_tasks.discard(task)
+        if not task.cancelled():
+            _ = task.exception()
+
+    async def _handle_server_request(self, request: RpcRequest) -> None:
+        handler = self._request_handler
+        if handler is None:
+            response = RpcResponse(
+                id=request.id,
+                error=RpcError(
+                    code=-32601,
+                    message=f"No handler for server request: {request.method}",
+                ),
+            )
+        else:
+            try:
+                response = await handler(request)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                response = RpcResponse(
+                    id=request.id,
+                    error=RpcError(code=-32603, message=str(exc)),
+                )
+
+        if self._closed:
+            return
+        with contextlib.suppress(RuntimeError, BrokenPipeError, ConnectionResetError, OSError):
+            await self._write_line(response.model_dump_json(exclude_none=True))
+
     async def _read_loop(self) -> None:
         proc = self._proc
         if proc is None or proc.stdout is None:
@@ -247,7 +310,18 @@ class StdioTransport:
                 if not isinstance(payload, dict):
                     continue
 
-                if "id" in payload and payload["id"] is not None:
+                has_id = "id" in payload and payload["id"] is not None
+                has_method = "method" in payload and payload["method"] is not None
+
+                if has_id and has_method:
+                    try:
+                        server_request = RpcRequest.model_validate(payload)
+                    except ValidationError:
+                        continue
+                    task = asyncio.create_task(self._handle_server_request(server_request))
+                    self._server_request_tasks.add(task)
+                    task.add_done_callback(self._on_server_request_done)
+                elif has_id and not has_method:
                     try:
                         response = RpcResponse.model_validate(payload)
                     except ValidationError:
@@ -255,7 +329,7 @@ class StdioTransport:
                     future = self._pending.pop(response.id, None)
                     if future is not None and not future.done():
                         future.set_result(response)
-                elif "method" in payload:
+                elif has_method and not has_id:
                     try:
                         notification = RpcNotification.model_validate(payload)
                     except ValidationError:

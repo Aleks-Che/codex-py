@@ -3,19 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import platform
 import sys
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
+from pydantic import ValidationError
 from rich.console import Console
 from rich.table import Table
 
-from codex_core import get_codex_home
+from codex_core import get_codex_home, load_config, parse_toml_override
 from codex_protocol import (
     PROTOCOL_VERSION,
+    ApprovalDecision,
+    ApprovalPolicy,
+    ApprovalRequestedEvent,
     ProtocolEvent,
+    Thread,
     ThreadStartedEvent,
     TurnCompletedEvent,
     TurnFailedEvent,
@@ -31,7 +37,6 @@ app = typer.Typer(
 console = Console()
 err_console = Console(stderr=True)
 
-SUPPORTED_PROVIDERS: frozenset[str] = frozenset({"fake"})
 SUPPORTED_TRANSPORTS: frozenset[str] = frozenset({"stdio", "inprocess"})
 
 
@@ -85,7 +90,7 @@ def app_server(
 ) -> None:
     """Run the headless JSON-RPC 2.0 app-server."""
     if not stdio:
-        err_console.print("Only --stdio transport is supported in Stage 0.5.")
+        err_console.print("Only --stdio transport is supported.")
         raise typer.Exit(code=2)
 
     asyncio.run(run_stdio_server(CodexAppServer()))
@@ -112,9 +117,44 @@ def exec_command(
         str,
         typer.Option(
             "--provider",
-            help="Model provider to use (Stage 0.5 supports: fake).",
+            help=(
+                "Model provider to use ('fake', or any provider configured in "
+                "CodexConfig.model_providers such as 'ollama', 'lmstudio', 'openai')."
+            ),
         ),
     ] = "fake",
+    model: Annotated[
+        str | None,
+        typer.Option(
+            "--model",
+            help="Model identifier to use for this execution (defaults to config.model).",
+        ),
+    ] = None,
+    approval_policy: Annotated[
+        str,
+        typer.Option(
+            "--approval-policy",
+            help="Approval policy for mutating tools ('on-request' or 'never').",
+        ),
+    ] = ApprovalPolicy.ON_REQUEST.value,
+    approve_all: Annotated[
+        bool,
+        typer.Option(
+            "--approve-all",
+            help="Explicitly approve all tool approval requests in non-interactive runs.",
+        ),
+    ] = False,
+    config_overrides: Annotated[
+        list[str] | None,
+        typer.Option(
+            "-c",
+            "--config",
+            help=(
+                "Repeatable TOML config override "
+                '(e.g. -c model_providers.ollama.base_url="http://127.0.0.1:11434/v1").'
+            ),
+        ),
+    ] = None,
     transport: Annotated[
         str,
         typer.Option(
@@ -139,13 +179,6 @@ def exec_command(
     ] = None,
 ) -> None:
     """Execute a single prompt non-interactively through codex-sdk and codex-server."""
-    if provider not in SUPPORTED_PROVIDERS:
-        supported = ", ".join(sorted(SUPPORTED_PROVIDERS))
-        err_console.print(
-            f"Unsupported provider '{provider}'. Supported providers: {supported}."
-        )
-        raise typer.Exit(code=2)
-
     if transport not in SUPPORTED_TRANSPORTS:
         supported = ", ".join(sorted(SUPPORTED_TRANSPORTS))
         err_console.print(
@@ -153,38 +186,110 @@ def exec_command(
         )
         raise typer.Exit(code=2)
 
+    try:
+        parsed_approval_policy = ApprovalPolicy(approval_policy)
+    except ValueError:
+        supported_policies = ", ".join(p.value for p in ApprovalPolicy)
+        err_console.print(
+            f"Unsupported approval policy '{approval_policy}'. "
+            f"Supported policies: {supported_policies}."
+        )
+        raise typer.Exit(code=2) from None
+
     working_dir = (cwd or Path.cwd()).resolve()
     if not working_dir.exists() or not working_dir.is_dir():
         err_console.print(f"Working directory does not exist or is not a directory: {working_dir}")
         raise typer.Exit(code=2)
 
+    cli_overrides: dict[str, Any] = {}
+    for expr in config_overrides or []:
+        try:
+            key, value = parse_toml_override(expr)
+        except ValueError as exc:
+            err_console.print(f"Invalid --config override '{expr}': {exc}")
+            raise typer.Exit(code=2) from None
+        cli_overrides[key] = value
+
+    try:
+        serialized_overrides = json.dumps(cli_overrides)
+    except TypeError as exc:
+        err_console.print(f"Invalid --config override value (not JSON serializable): {exc}")
+        raise typer.Exit(code=2) from None
+
+    try:
+        loaded = load_config(cwd=working_dir, cli_overrides=cli_overrides or None)
+    except (ValueError, ValidationError) as exc:
+        err_console.print(f"Configuration error: {exc}")
+        raise typer.Exit(code=2) from None
+
+    allowed_providers = frozenset({"fake", *loaded.config.model_providers.keys()})
+    if provider not in allowed_providers:
+        supported = ", ".join(sorted(allowed_providers))
+        err_console.print(
+            f"Unsupported provider '{provider}'. Supported providers: {supported}."
+        )
+        raise typer.Exit(code=2)
+
+    async def _handle_approval(_event: ApprovalRequestedEvent) -> ApprovalDecision:
+        return ApprovalDecision.ACCEPT if approve_all else ApprovalDecision.DECLINE
+
     async def _run_exec() -> tuple[int, str | None, str | None]:
         sdk_transport: StdioTransport | InProcessTransport
         if transport == "stdio":
-            sdk_transport = StdioTransport()
+            subprocess_env: dict[str, str] = {
+                "CODEX_PY_CWD": str(working_dir),
+                "CODEX_PY_CONFIG_OVERRIDES": serialized_overrides,
+            }
+            sdk_transport = StdioTransport(env=subprocess_env)
         else:
-            sdk_transport = InProcessTransport(CodexAppServer())
+            sdk_transport = InProcessTransport(CodexAppServer(config=loaded.config))
 
         final_response: str | None = None
         failed_error: str | None = None
+        current_thread: Thread | None = None
+        emitted_thread_started = False
+        last_emitted_seq = 0
 
-        async with AsyncCodex(sdk_transport, client_name="codex-py-cli") as client:
-            thread = await client.thread_start(
+        def _emit_json_if_needed(event: ProtocolEvent) -> None:
+            nonlocal emitted_thread_started, last_emitted_seq
+            if not json_output:
+                return
+            if isinstance(event, ThreadStartedEvent):
+                if not emitted_thread_started and event.seq > last_emitted_seq:
+                    _write_jsonl_event(event)
+                    emitted_thread_started = True
+                    last_emitted_seq = event.seq
+                return
+            if not emitted_thread_started and current_thread is not None:
+                ts_seq = 1 if event.seq > 1 else max(0, event.seq - 1)
+                if ts_seq > last_emitted_seq:
+                    _write_jsonl_event(ThreadStartedEvent(seq=ts_seq, thread=current_thread))
+                    last_emitted_seq = ts_seq
+                emitted_thread_started = True
+            if event.seq > last_emitted_seq:
+                _write_jsonl_event(event)
+                last_emitted_seq = event.seq
+
+        async def _on_event(event: ProtocolEvent) -> None:
+            _emit_json_if_needed(event)
+
+        async with AsyncCodex(
+            sdk_transport,
+            client_name="codex-py-cli",
+            on_event=_on_event if json_output else None,
+            approval_handler=_handle_approval,
+        ) as client:
+            current_thread = await client.thread_start(
                 cwd=str(working_dir),
+                model=model,
                 provider=provider,
                 ephemeral=ephemeral,
+                approval_policy=parsed_approval_policy,
             )
-            handle = await client.turn_start(thread.id, prompt)
+            handle = await client.turn_start(current_thread.id, prompt)
 
-            emitted_thread_started = False
             async for event in handle.stream():
-                if json_output:
-                    if not emitted_thread_started:
-                        if not isinstance(event, ThreadStartedEvent):
-                            ts_seq = 1 if event.seq > 1 else max(0, event.seq - 1)
-                            _write_jsonl_event(ThreadStartedEvent(seq=ts_seq, thread=thread))
-                        emitted_thread_started = True
-                    _write_jsonl_event(event)
+                _emit_json_if_needed(event)
 
                 if isinstance(event, TurnCompletedEvent):
                     final_response = event.final_response
@@ -192,7 +297,7 @@ def exec_command(
                     failed_error = event.error
 
             if json_output and not emitted_thread_started:
-                _write_jsonl_event(ThreadStartedEvent(seq=1, thread=thread))
+                _write_jsonl_event(ThreadStartedEvent(seq=1, thread=current_thread))
 
         if failed_error is not None:
             return (1, final_response, failed_error)

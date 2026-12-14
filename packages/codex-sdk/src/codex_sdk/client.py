@@ -8,17 +8,22 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from types import TracebackType
 from typing import Any
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 from codex_protocol import (
+    ApprovalDecision,
+    ApprovalPolicy,
+    ApprovalRequestedEvent,
     ClientCapabilities,
     ClientInfo,
     InitializeParams,
     InitializeResult,
     InputItem,
     ProtocolEvent,
+    RpcError,
     RpcNotification,
     RpcRequest,
+    RpcResponse,
     TextInput,
     Thread,
     ThreadStartParams,
@@ -37,6 +42,7 @@ from codex_protocol import (
 from codex_sdk.transport import Transport
 
 EventCallback = Callable[[ProtocolEvent], Awaitable[None]]
+ApprovalHandler = Callable[[ApprovalRequestedEvent], Awaitable[ApprovalDecision]]
 
 _PROTOCOL_EVENT_ADAPTER: TypeAdapter[ProtocolEvent] = TypeAdapter(ProtocolEvent)
 _TURN_QUEUE_MAXSIZE = 1024
@@ -162,16 +168,22 @@ class AsyncCodex:
         client_name: str = "codex-py-sdk",
         client_version: str = "0.1.0",
         on_event: EventCallback | None = None,
+        approval_handler: ApprovalHandler | None = None,
     ) -> None:
         self._transport = transport
         self._client_info = ClientInfo(name=client_name, version=client_version)
         self._on_event = on_event
+        self._approval_handler: ApprovalHandler | None = approval_handler
         self._next_id = 0
         self._server_info: InitializeResult | None = None
         self._turn_handles: dict[str, TurnHandle] = {}
         self._pending_turn_starts: dict[str, int] = {}
         self._early_events: dict[str, list[ProtocolEvent]] = {}
         self._early_event_threads: dict[str, str] = {}
+
+    def set_approval_handler(self, handler: ApprovalHandler | None) -> None:
+        """Attach or detach the async handler for server-initiated approval requests."""
+        self._approval_handler = handler
 
     @property
     def server_info(self) -> InitializeResult | None:
@@ -191,6 +203,7 @@ class AsyncCodex:
 
     async def connect(self) -> InitializeResult:
         self._transport.set_notification_handler(self._handle_notification)
+        self._transport.set_request_handler(self._handle_server_request)
         await self._transport.connect()
         params = InitializeParams(
             client_info=self._client_info,
@@ -208,6 +221,7 @@ class AsyncCodex:
         self._pending_turn_starts.clear()
         self._early_events.clear()
         self._early_event_threads.clear()
+        self._transport.set_request_handler(None)
         self._transport.set_notification_handler(None)
         await self._transport.close()
 
@@ -231,6 +245,7 @@ class AsyncCodex:
         provider: str | None = None,
         title: str = "New thread",
         ephemeral: bool = False,
+        approval_policy: ApprovalPolicy | None = None,
     ) -> Thread:
         params = ThreadStartParams(
             cwd=cwd,
@@ -238,6 +253,7 @@ class AsyncCodex:
             provider=provider,
             title=title,
             ephemeral=ephemeral,
+            approval_policy=approval_policy,
         )
         raw = await self.request("thread/start", params.model_dump(mode="json"))
         return ThreadStartResult.model_validate(raw).thread
@@ -303,6 +319,28 @@ class AsyncCodex:
         raw = await self.request("thread/read_events", params.model_dump(mode="json"))
         raw_events = raw.get("events", []) if isinstance(raw, dict) else []
         return [_PROTOCOL_EVENT_ADAPTER.validate_python(ev) for ev in raw_events]
+
+    async def _handle_server_request(self, request: RpcRequest) -> RpcResponse:
+        if request.method == "item/approval/request":
+            try:
+                event = ApprovalRequestedEvent.model_validate(request.params)
+            except ValidationError as exc:
+                return RpcResponse(
+                    id=request.id,
+                    error=RpcError(code=-32602, message=f"Invalid approval request params: {exc}"),
+                )
+            if self._approval_handler is not None:
+                decision = await self._approval_handler(event)
+            else:
+                decision = ApprovalDecision.DECLINE
+            return RpcResponse(id=request.id, result={"decision": decision.value})
+        return RpcResponse(
+            id=request.id,
+            error=RpcError(
+                code=-32601,
+                message=f"Unsupported server request: {request.method}",
+            ),
+        )
 
     async def _handle_notification(self, notification: RpcNotification) -> None:
         if notification.method != "event":

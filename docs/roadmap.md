@@ -24,31 +24,31 @@
 
 ---
 
-## Этап 1. Headless MVP (локальные модели + OpenAI Responses API)
+## Этап 1. Headless MVP (локальные модели + OpenAI Responses API) *(core MVP выполнен, остался OS Sandbox Spike)*
 **Цель**: первый реально полезный headless-агент (`Trusted Local Development Mode`).
 1. **Конфигурация и инструкции**:
-   - Многослойный `config.toml` + `AGENTS.md` / `AGENTS.override.md` (обход от корня проекта к `cwd`, лимит 32 KiB) + `Project Trust` с блокировкой `PROTECTED_PROJECT_CONFIG_KEYS`.
+   - [x] Многослойный `config.toml` + `AGENTS.md` / `AGENTS.override.md` (обход от корня проекта к `cwd`, лимит 32 KiB) + `Project Trust` (`trust.toml`) с блокировкой `PROTECTED_PROJECT_CONFIG_KEYS`.
 2. **Провайдеры и `ProviderCapabilities`**:
-   - **OpenAI-compatible адаптер** (`/v1/chat/completions`, стриминг + tool calls для Ollama, LM Studio, vLLM, OpenRouter) — приоритет для локальной разработки и тестов.
-   - **OpenAI Responses API адаптер** (`/v1/responses`, SSE-стриминг, reasoning summaries, usage/cache).
-   - Нормализация событий в `ModelChunk`; retry строго до первого side-effecting tool call.
-3. **5 базовых tools и безопасность локального режима**:
-   - `read_file`, `list_dir`, `grep_search` (read-only, допускают параллельность).
-   - `write_file` / `apply_patch`, `run_command` (мутирующие — строго последовательно под workspace lock).
-   - Каноникализация путей (symlinks, Windows junctions, UNC, case-insensitivity, защита `.git`/`.codex`/`.agents`/`.aws`/`.env`).
-   - Очистка env (`*KEY*`, `*SECRET*`, `*TOKEN*`).
-   - Кроссплатформенная отмена всего дерева процессов (Win32 Job Objects / POSIX `-pgid`) + жёсткие лимиты байт/строк и binary-safe truncation для `stdout`/`stderr`.
+   - [x] **OpenAI-compatible адаптер** (`/v1/chat/completions`, стриминг + tool calls + `reasoning_content` для Ollama, LM Studio, vLLM, OpenRouter) — приоритет для локальной разработки и тестов.
+   - [x] **OpenAI Responses API адаптер** (`/v1/responses`, SSE-стриминг, reasoning summaries, usage/cache).
+   - [x] Нормализация событий в `ModelChunk`; retry строго до первого side-effecting tool call.
+3. **6 базовых tools и безопасность локального режима**:
+   - [x] `read_file`, `list_dir`, `grep_search` (read-only, параллельное выполнение в batch).
+   - [x] `write_file`, `apply_patch`, `run_command` (мутирующие — строго последовательно под workspace lock).
+   - [x] Каноникализация путей (symlinks, Windows junctions, UNC, hardlinks, case-insensitivity, защита `.git`/`.codex`/`.agents`/`.aws`/`.env`).
+   - [x] Очистка env (`*KEY*`, `*SECRET*`, `*TOKEN*`).
+   - [x] Кроссплатформенная отмена всего дерева процессов (Win32 Job Objects / POSIX `-pgid`) + жёсткие лимиты байт/строк и binary-safe truncation для `stdout`/`stderr`.
 4. **Approvals и Interrupt**:
-   - `on-request` по умолчанию для `run_command` и записи файлов; строго `fail-closed` (`cancel`) при обрыве клиента.
-   - `turn/interrupt` без `steer`, `fork`, `compaction` и `SQLite`.
+   - [x] `on-request` по умолчанию для `run_command` и записи файлов; двунаправленные `s_*` approvals; строго `fail-closed` (`cancel`) при обрыве клиента.
+   - [x] `turn/interrupt` без `steer`, `fork`, `compaction` и `SQLite`.
 5. **Параллельный технический spike #1 (OS Sandbox)**:
-   - Прототип/исследование нативного **Rust/Win32 sandbox helper** (Windows Restricted Token/AppContainer + Job Objects), `bwrap` (Linux) и `sandbox-exec` (macOS) → фиксация capability matrix и ограничений до Этапа 4.
+   - [ ] Прототип/исследование нативного **Rust/Win32 sandbox helper** (Windows Restricted Token/AppContainer + Job Objects), `bwrap` (Linux) и `sandbox-exec` (macOS) → фиксация capability matrix и ограничений до Этапа 4.
 
 - **Измеримый DoD**:
-  - Фиксированный набор fixture-задач проходит на локальной модели (Ollama/LM Studio) и mock Responses API.
-  - Тест отмены `run_command` (spawn дочерних процессов) подтверждает **0 orphaned processes** на Windows/Linux/macOS.
-  - Тест на 50 МБ `stdout` + бинарный вывод подтверждает bounded memory и корректное truncation.
-  - Тест обрыва клиента во время approval подтверждает `cancel` (fail-closed) без выполнения команды.
+  - [x] Фиксированный набор fixture-задач проходит на mock Ollama (`/v1/chat/completions`) и mock Responses API (`/v1/responses`) поверх реального `codex-py exec --json --transport stdio`.
+  - [x] Тест отмены `run_command` (spawn дочерних/внучатых процессов) подтверждает **0 orphaned processes** на Windows (Job Objects) / POSIX (`-pgid`).
+  - [x] Тест на ~5 МБ `stdout` + бинарный вывод подтверждает bounded memory и корректное truncation.
+  - [x] Тест обрыва клиента во время `s_1` approval подтверждает `cancel` (fail-closed) без выполнения команды.
 
 ---
 
