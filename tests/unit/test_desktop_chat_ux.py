@@ -542,3 +542,66 @@ def test_project_management_rename_multi_folder_and_delete_confirmation(
     sidebar.remove_project_button.click()
     assert len(removed_cwds) == 1
     assert Path(removed_cwds[0]) == dir_main.resolve()
+
+
+def test_chat_scroll_is_user_owned_and_auto_scrolls_only_at_bottom() -> None:
+    app = _ensure_qapp()
+    panel = ChatPanelWidget()
+    panel.resize(520, 420)
+    panel.show()
+
+    def _flush() -> None:
+        for _ in range(5):
+            app.sendPostedEvents()
+            app.processEvents()
+
+    thread = Thread(cwd="/repo", model="m1", provider="fake")
+    model = ThreadUiModel(thread=thread, run_state="running")
+
+    # Populate enough messages so the scroll area has a real vertical scroll range
+    for i in range(18):
+        model.upsert_item(UserMessageItem(content=[TextInput(text=f"User prompt #{i}\n" * 3)]))
+        model.upsert_item(
+            AgentMessageItem(
+                text=f"Agent response #{i}\n\n" + ("Detailed line of prose.\n" * 4),
+                phase="final_answer",
+            )
+        )
+
+    panel.render_thread(model)
+    _flush()
+
+    sb = panel.scroll_area.verticalScrollBar()
+    assert sb.maximum() > 100
+    assert panel.auto_scroll_enabled is True
+    assert sb.value() == sb.maximum()
+
+    # 1. User scrolls up -> auto-scroll immediately turns OFF
+    sb.setValue(40)
+    _flush()
+    assert panel.auto_scroll_enabled is False
+    assert sb.value() == 40
+
+    # 2. Streaming deltas & new items arriving must NOT hijack scroll back to bottom
+    new_msg = AgentMessageItem(text="Streaming update...", phase="commentary")
+    model.upsert_item(new_msg)
+    panel.render_thread(model)
+    panel.apply_delta_batch({(thread.id, new_msg.id, "text"): "\nmore lines\n" * 6}, thread.id)
+    _flush()
+    assert panel.auto_scroll_enabled is False
+    assert sb.value() == 40
+
+    # 3. User scrolls back down to the bottom -> sticky auto-scroll turns back ON
+    sb.setValue(sb.maximum())
+    _flush()
+    assert panel.auto_scroll_enabled is True
+
+    # 4. Now new content DOES auto-scroll to the new bottom
+    later_msg = AgentMessageItem(text="Final output\n" * 8, phase="final_answer")
+    model.upsert_item(later_msg)
+    panel.render_thread(model)
+    _flush()
+    assert panel.auto_scroll_enabled is True
+    assert sb.value() == sb.maximum()
+
+    panel.close()

@@ -1052,6 +1052,41 @@ def _extract_pending_approval_event(model: ThreadUiModel) -> ApprovalRequestedEv
     return first.event
 
 
+_AUTO_SCROLL_BOTTOM_THRESHOLD_PX = 24
+
+
+def _item_render_signature(item: ThreadItem) -> tuple[object, ...]:
+    """Return a lightweight content signature so unchanged renders skip widget teardown."""
+    if isinstance(item, UserMessageItem):
+        return ("user", item.id, item.status.value, _format_user_item_text(item))
+    if isinstance(item, AgentMessageItem):
+        return ("agent", item.id, item.status.value, item.phase, len(item.text), item.text[-32:])
+    if isinstance(item, ReasoningItem):
+        body = item.summary or item.raw or ""
+        return ("reasoning", item.id, item.status.value, len(body), body[-32:])
+    if isinstance(item, CommandExecutionItem):
+        return (
+            "cmd",
+            item.id,
+            item.status.value,
+            item.exit_code,
+            len(item.stdout),
+            len(item.stderr),
+        )
+    if isinstance(item, FileChangeItem):
+        return (
+            "file",
+            item.id,
+            item.status.value,
+            tuple((c.path, c.kind, len(c.diff)) for c in item.changes),
+        )
+    if isinstance(item, FunctionCallOutputItem):
+        return ("tool", item.id, item.status.value, item.tool_name, len(item.output))
+    if isinstance(item, PlanItem):
+        return ("plan", item.id, item.status.value, len(item.markdown))
+    return (type(item).__name__, item.id, item.status.value)
+
+
 class ChatPanelWidget(QWidget):
     """Center panel: flat Codex-style chat, grouped step dropdowns, YOLO toggle, and composer."""
 
@@ -1074,6 +1109,11 @@ class ChatPanelWidget(QWidget):
         self._expanded_steps: set[str] = set()
         self._is_running = False
         self._theme_mode: ThemeName = "dark"
+        self._auto_scroll_enabled: bool = True
+        self._is_rebuilding: bool = False
+        self._programmatic_scroll: bool = False
+        self._pending_restore_scroll: int | None = None
+        self._last_render_sig: tuple[object, ...] | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 8, 10, 8)
@@ -1097,6 +1137,9 @@ class ChatPanelWidget(QWidget):
         self._messages_layout.addStretch(1)
 
         self._scroll_area.setWidget(self._messages_container)
+        scrollbar = self._scroll_area.verticalScrollBar()
+        scrollbar.valueChanged.connect(self._on_scroll_value_changed)
+        scrollbar.rangeChanged.connect(self._on_scroll_range_changed)
         root.addWidget(self._scroll_area, stretch=1)
 
         # Live activity indicator banner
@@ -1219,6 +1262,14 @@ class ChatPanelWidget(QWidget):
     def step_groups(self) -> list[WorkStepGroupWidget]:
         return self._step_groups
 
+    @property
+    def scroll_area(self) -> QScrollArea:
+        return self._scroll_area
+
+    @property
+    def auto_scroll_enabled(self) -> bool:
+        return self._auto_scroll_enabled
+
     def set_workspace_cwd(self, cwd: str | None) -> None:
         self._workspace_cwd = cwd
 
@@ -1267,6 +1318,7 @@ class ChatPanelWidget(QWidget):
         """Remove all rendered widgets from the conversation log."""
         self._item_widgets.clear()
         self._step_groups.clear()
+        self._last_render_sig = None
         while self._messages_layout.count() > 1:
             child = self._messages_layout.takeAt(0)
             if child is not None:
@@ -1275,8 +1327,9 @@ class ChatPanelWidget(QWidget):
                     widget.deleteLater()
 
     def render_thread(self, model: ThreadUiModel) -> None:
-        """Render conversation with grouped Codex work-step dropdowns and flat prose."""
+        """Render conversation without fighting user scroll or flashing intermediate frames."""
         thread_id = model.thread.id
+        switching_thread = thread_id != self._active_thread_id
         title = model.thread.title or "New chat"
         if model.thread.cwd:
             self._workspace_cwd = model.thread.cwd
@@ -1295,67 +1348,99 @@ class ChatPanelWidget(QWidget):
         else:
             self._activity_banner.set_activity(model.run_state, model.activity_text)
 
-        self.clear_conversation()
-        ordered_items = _extract_model_items(model)
-
-        # Group consecutive work-step items into collapsible phase dropdowns
-        pending_steps: list[ThreadItem] = []
-
-        def _flush_steps(*, group_is_active: bool) -> None:
-            if not pending_steps:
-                return
-            group_id = f"{thread_id}:step:{pending_steps[0].id}"
-            group_widget = WorkStepGroupWidget(
-                group_id,
-                list(pending_steps),
-                active=group_is_active,
-                expanded=group_id in self._expanded_groups,
-                expanded_steps=self._expanded_steps,
-                parent=self._messages_container,
-            )
-            group_widget.expanded_changed.connect(self._on_group_expanded_changed)
-            group_widget.step_expanded_changed.connect(self._on_step_expanded_changed)
-            insert_index = max(0, self._messages_layout.count() - 1)
-            self._messages_layout.insertWidget(insert_index, group_widget)
-            self._step_groups.append(group_widget)
-            for step_item in pending_steps:
-                self._item_widgets[step_item.id] = group_widget
-            pending_steps.clear()
-
-        for item in ordered_items:
-            if _is_work_step_item(item):
-                pending_steps.append(item)
-            else:
-                _flush_steps(group_is_active=False)
-                widget = self._build_message_widget(item)
-                self._insert_item_widget(item.id, widget)
-
-        _flush_steps(group_is_active=is_active)
-
-        if model.last_error:
-            err_widget = MessageCardWidget(
-                "Error",
-                model.last_error,
-                use_markdown=False,
-                card_kind="error",
-                parent=self._messages_container,
-            )
-            self._insert_item_widget("__last_error__", err_widget)
-
         pending_event = _extract_pending_approval_event(model)
         if pending_event is not None:
             self.show_approval(pending_event)
         else:
             self._approval_card.clear_request()
 
-        self._scroll_to_bottom()
+        ordered_items = _extract_model_items(model)
+        render_sig: tuple[object, ...] = (
+            thread_id,
+            is_active,
+            model.last_error,
+            tuple(_item_render_signature(it) for it in ordered_items),
+        )
+        if not switching_thread and render_sig == self._last_render_sig:
+            return
+
+        scrollbar = self._scroll_area.verticalScrollBar()
+        if switching_thread:
+            self._auto_scroll_enabled = True
+            self._pending_restore_scroll = None
+            saved_scroll_value = 0
+        else:
+            saved_scroll_value = scrollbar.value()
+
+        self._is_rebuilding = True
+        self._messages_container.setUpdatesEnabled(False)
+        try:
+            self.clear_conversation()
+
+            # Group consecutive work-step items into collapsible phase dropdowns
+            pending_steps: list[ThreadItem] = []
+
+            def _flush_steps(*, group_is_active: bool) -> None:
+                if not pending_steps:
+                    return
+                group_id = f"{thread_id}:step:{pending_steps[0].id}"
+                group_widget = WorkStepGroupWidget(
+                    group_id,
+                    list(pending_steps),
+                    active=group_is_active,
+                    expanded=group_id in self._expanded_groups,
+                    expanded_steps=self._expanded_steps,
+                    parent=self._messages_container,
+                )
+                group_widget.expanded_changed.connect(self._on_group_expanded_changed)
+                group_widget.step_expanded_changed.connect(self._on_step_expanded_changed)
+                insert_index = max(0, self._messages_layout.count() - 1)
+                self._messages_layout.insertWidget(insert_index, group_widget)
+                self._step_groups.append(group_widget)
+                for step_item in pending_steps:
+                    self._item_widgets[step_item.id] = group_widget
+                pending_steps.clear()
+
+            for item in ordered_items:
+                if _is_work_step_item(item):
+                    pending_steps.append(item)
+                else:
+                    _flush_steps(group_is_active=False)
+                    widget = self._build_message_widget(item)
+                    self._insert_item_widget(item.id, widget)
+
+            _flush_steps(group_is_active=is_active)
+
+            if model.last_error:
+                err_widget = MessageCardWidget(
+                    "Error",
+                    model.last_error,
+                    use_markdown=False,
+                    card_kind="error",
+                    parent=self._messages_container,
+                )
+                self._insert_item_widget("__last_error__", err_widget)
+
+            self._last_render_sig = render_sig
+        finally:
+            self._messages_container.setUpdatesEnabled(True)
+            self._is_rebuilding = False
+
+        if self._auto_scroll_enabled:
+            self._pending_restore_scroll = None
+            self._scroll_to_bottom()
+            QTimer.singleShot(0, self._scroll_to_bottom_if_sticky)
+        else:
+            self._pending_restore_scroll = saved_scroll_value
+            self._set_scroll_value(min(saved_scroll_value, scrollbar.maximum()))
+            QTimer.singleShot(0, self._apply_pending_scroll_restore)
 
     def apply_delta_batch(
         self,
         deltas: dict[tuple[str, str, str], str],
         active_thread_id: str | None,
     ) -> None:
-        """Apply coalesced streaming deltas incrementally to messages and step groups."""
+        """Apply coalesced streaming deltas incrementally without hijacking user scroll."""
         if not deltas or active_thread_id is None:
             return
 
@@ -1379,7 +1464,7 @@ class ChatPanelWidget(QWidget):
                 else:
                     widget.append_body(chunk)
 
-        if updated:
+        if updated and self._auto_scroll_enabled:
             self._scroll_to_bottom()
 
     def show_approval(self, event: ApprovalRequestedEvent) -> None:
@@ -1478,12 +1563,14 @@ class ChatPanelWidget(QWidget):
         )
 
     def _on_group_expanded_changed(self, group_id: str, expanded: bool) -> None:
+        self._pending_restore_scroll = None
         if expanded:
             self._expanded_groups.add(group_id)
         else:
             self._expanded_groups.discard(group_id)
 
     def _on_step_expanded_changed(self, item_id: str, expanded: bool) -> None:
+        self._pending_restore_scroll = None
         if expanded:
             self._expanded_steps.add(item_id)
         else:
@@ -1493,9 +1580,47 @@ class ChatPanelWidget(QWidget):
         self._yolo_btn.setText("⚡ YOLO: ON" if checked else "⚡ YOLO: OFF")
         self.auto_approve_toggled.emit(checked)
 
+    def _set_scroll_value(self, value: int) -> None:
+        scrollbar = self._scroll_area.verticalScrollBar()
+        self._programmatic_scroll = True
+        try:
+            scrollbar.setValue(value)
+        finally:
+            self._programmatic_scroll = False
+
+    def _on_scroll_value_changed(self, value: int) -> None:
+        if self._is_rebuilding or self._programmatic_scroll:
+            return
+        scrollbar = self._scroll_area.verticalScrollBar()
+        distance_from_bottom = scrollbar.maximum() - value
+        self._auto_scroll_enabled = distance_from_bottom <= _AUTO_SCROLL_BOTTOM_THRESHOLD_PX
+        self._pending_restore_scroll = None
+
+    def _on_scroll_range_changed(self, _minimum: int, maximum: int) -> None:
+        if self._is_rebuilding:
+            return
+        if self._auto_scroll_enabled:
+            self._set_scroll_value(maximum)
+        elif self._pending_restore_scroll is not None:
+            self._set_scroll_value(min(self._pending_restore_scroll, maximum))
+
     def _scroll_to_bottom(self) -> None:
         scrollbar = self._scroll_area.verticalScrollBar()
-        scrollbar.setValue(scrollbar.maximum())
+        self._set_scroll_value(scrollbar.maximum())
+
+    def _scroll_to_bottom_if_sticky(self) -> None:
+        if self._auto_scroll_enabled and not self._is_rebuilding:
+            self._scroll_to_bottom()
+
+    def _apply_pending_scroll_restore(self) -> None:
+        if self._pending_restore_scroll is None or self._is_rebuilding:
+            return
+        scrollbar = self._scroll_area.verticalScrollBar()
+        self._set_scroll_value(min(self._pending_restore_scroll, scrollbar.maximum()))
+        QTimer.singleShot(60, self._clear_pending_scroll_restore)
+
+    def _clear_pending_scroll_restore(self) -> None:
+        self._pending_restore_scroll = None
 
     def _on_attach_clicked(self) -> None:
         start_dir = self._workspace_cwd or str(Path.cwd())
@@ -1533,6 +1658,8 @@ class ChatPanelWidget(QWidget):
             return
         self._prompt_edit.clear()
         self._clear_attachments()
+        self._auto_scroll_enabled = True
+        self._pending_restore_scroll = None
         self.prompt_submitted.emit(text, attachments)
 
     def _on_regenerate_requested(self, item_id: str, text: str) -> None:
