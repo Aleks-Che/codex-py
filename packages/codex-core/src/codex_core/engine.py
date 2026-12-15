@@ -9,6 +9,7 @@ import json
 import os
 import platform
 import sys
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1975,7 +1976,22 @@ class CodexEngine:
         total_usage = TokenUsage()
         final_response = ""
         partial_text = ""
+        turn_started_mono = time.monotonic()
+        model_stream_seconds = 0.0
+        estimated_output_chars = 0
         current_thread_token = _CURRENT_THREAD_ID.set(thread.id)
+
+        def _compute_turn_metrics() -> tuple[float, float | None]:
+            elapsed = round(max(0.0, time.monotonic() - turn_started_mono), 2)
+            out_tokens = total_usage.output_tokens
+            if out_tokens <= 0:
+                out_tokens = max(
+                    total_usage.reasoning_tokens,
+                    estimated_output_chars // 4,
+                )
+            denom = model_stream_seconds if model_stream_seconds >= 0.05 else elapsed
+            tps = round(out_tokens / denom, 1) if (out_tokens > 0 and denom >= 0.05) else None
+            return elapsed, tps
 
         try:
             messages, cfg, thread_approval_policy = await self._ensure_thread_state(thread)
@@ -2239,6 +2255,7 @@ class CodexEngine:
                             request_messages, output_schema
                         )
 
+                    stream_started_mono = time.monotonic()
                     try:
                         effective_effort = cfg.effective_reasoning_effort(
                             thread.provider,
@@ -2259,6 +2276,7 @@ class CodexEngine:
 
                         async for chunk in guarded_stream:
                             if chunk.reasoning_delta:
+                                estimated_output_chars += len(chunk.reasoning_delta)
                                 if reasoning_item is None:
                                     reasoning_item = ReasoningItem(
                                         summary="",
@@ -2287,6 +2305,7 @@ class CodexEngine:
                                 )
 
                             if chunk.text_delta:
+                                estimated_output_chars += len(chunk.text_delta)
                                 if reasoning_item is not None:
                                     reasoning_item.summary = "".join(reasoning_parts)
                                     reasoning_item.status = ItemStatus.COMPLETED
@@ -2333,6 +2352,9 @@ class CodexEngine:
 
                             if chunk.tool_calls:
                                 tool_calls.extend(chunk.tool_calls)
+                                estimated_output_chars += len(
+                                    json.dumps(chunk.tool_calls, default=str)
+                                )
 
                             if chunk.usage is not None:
                                 total_usage.input_tokens += chunk.usage.input_tokens
@@ -2347,6 +2369,7 @@ class CodexEngine:
                                         chunk.usage.input_tokens,
                                         len(messages),
                                     )
+                        model_stream_seconds += max(0.0, time.monotonic() - stream_started_mono)
                         break
                     except Exception as exc:
                         # Cleanly close any dangling IN_PROGRESS items before retry or failure
@@ -2613,7 +2636,10 @@ class CodexEngine:
                     on_event=on_event,
                 )
 
+            elapsed_seconds, avg_tps = _compute_turn_metrics()
             turn.usage = total_usage
+            turn.duration_seconds = elapsed_seconds
+            turn.tokens_per_second = avg_tps
             turn.status = TurnStatus.COMPLETED
             turn.completed_at = _utcnow()
             await self._store.save_turn(turn)
@@ -2628,6 +2654,8 @@ class CodexEngine:
                     status=TurnStatus.COMPLETED,
                     final_response=final_response,
                     usage=total_usage.model_copy(deep=True),
+                    duration_seconds=elapsed_seconds,
+                    tokens_per_second=avg_tps,
                 ),
                 fsync=True,
                 on_event=on_event,
@@ -2635,7 +2663,10 @@ class CodexEngine:
             return turn
 
         except asyncio.CancelledError:
+            elapsed_seconds, avg_tps = _compute_turn_metrics()
             turn.usage = total_usage
+            turn.duration_seconds = elapsed_seconds
+            turn.tokens_per_second = avg_tps
             turn.status = TurnStatus.INTERRUPTED
             turn.completed_at = _utcnow()
             interrupted_text = partial_text or final_response
@@ -2651,6 +2682,8 @@ class CodexEngine:
                     status=TurnStatus.INTERRUPTED,
                     final_response=interrupted_text,
                     usage=total_usage.model_copy(deep=True),
+                    duration_seconds=elapsed_seconds,
+                    tokens_per_second=avg_tps,
                 ),
                 fsync=True,
                 on_event=on_event,

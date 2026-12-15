@@ -789,6 +789,13 @@ QLabel#activityTimer {{
     font-weight: 600;
 }}
 
+QLabel#turnMetricsFooter {{
+    color: {p.fg_muted};
+    font-family: "Cascadia Code", "JetBrains Mono", "Consolas", monospace;
+    font-size: 11px;
+    padding: 0px 4px 6px 4px;
+}}
+
 QPushButton#cardHeader, QToolButton#collapseButton {{
     background-color: transparent;
     border: none;

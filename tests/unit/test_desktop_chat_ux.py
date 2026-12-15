@@ -16,7 +16,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 
 from codex_core import CodexEngine, FakeModelProvider, JsonlRolloutStore, ModelChunk
 from codex_desktop.controller import DesktopBackendController
-from codex_desktop.state import ThreadUiModel
+from codex_desktop.state import ThreadUiModel, TurnCompletionStats
 from codex_desktop.widgets.chat_panel import (
     ChatPanelWidget,
     MessageCardWidget,
@@ -666,3 +666,109 @@ async def test_empty_resume_turn_continues_session_without_blank_user_bubble(
         isinstance(item, AgentMessageItem) and item.text == "Part 2 resumed!"
         for item in resumed_turn.items
     )
+
+
+def test_completed_turn_folds_intermediate_commentary_steers_and_shows_metrics_footer() -> None:
+    _ensure_qapp()
+    panel = ChatPanelWidget()
+    thread = Thread(cwd="/repo", model="m1", provider="fake")
+    model = ThreadUiModel(thread=thread, run_state="idle")
+    turn_id = "turn_done_1"
+
+    u_orig = UserMessageItem(content=[TextInput(text="Implement feature X")])
+    c1 = AgentMessageItem(text="Inspecting files first.", phase="commentary")
+    r1 = ReasoningItem(summary="Reading app.py")
+    t1 = FunctionCallOutputItem(tool_name="read_file", output="code")
+    u_steer = UserMessageItem(content=[TextInput(text="Also add unit tests")])
+    c2 = AgentMessageItem(text="Writing implementation and tests.", phase="commentary")
+    cmd1 = CommandExecutionItem(command="pytest -q", cwd="/repo", exit_code=0)
+    final = AgentMessageItem(text="Feature X implemented and verified.", phase="final_answer")
+
+    for it in (u_orig, c1, r1, t1, u_steer, c2, cmd1, final):
+        model.upsert_item(it, turn_id=turn_id)
+
+    model.completed_turn_metrics[turn_id] = TurnCompletionStats(
+        turn_id=turn_id,
+        duration_seconds=84.0,
+        tokens_per_second=48.3,
+        output_tokens=620,
+    )
+
+    panel.render_thread(model)
+
+    # Original prompt and final answer render as standalone cards.
+    assert isinstance(panel.item_widgets[u_orig.id], MessageCardWidget)
+    assert isinstance(panel.item_widgets[final.id], MessageCardWidget)
+
+    # All 6 intermediate items (commentary, steered user input, reasoning, tools, command)
+    # fold into ONE collapsed summary group labeled "Worked for 1m 24s ...".
+    assert len(panel.step_groups) == 1
+    group = panel.step_groups[0]
+    assert group.is_expanded is False
+    assert group.step_count == 6
+    assert "Worked for 1m 24s" in group.header_text
+    for folded_id in (c1.id, r1.id, t1.id, u_steer.id, c2.id, cmd1.id):
+        assert panel.item_widgets[folded_id] is group
+
+    # Footer below final answer shows elapsed duration and average tok/s.
+    assert turn_id in panel.turn_metrics_labels
+    footer_text = panel.turn_metrics_labels[turn_id].text()
+    assert "1m 24s" in footer_text
+    assert "48.3 tok/s" in footer_text
+    panel.close()
+
+
+async def test_turn_duration_and_speed_persisted_in_jsonl_and_restored(tmp_path: Path) -> None:
+    import asyncio
+
+    class _SlowTimedProvider(FakeModelProvider):
+        async def stream(self, **kwargs: Any) -> Any:
+            await asyncio.sleep(0.08)
+            yield ModelChunk(
+                text_delta="Hello world from timed stream! " * 6,
+                finish_reason="stop",
+            )
+
+    sessions_dir = tmp_path / "sessions"
+    engine1 = CodexEngine(
+        provider=_SlowTimedProvider(),
+        store=JsonlRolloutStore(sessions_dir),
+        config=CodexConfig(model_provider="fake", model="fake"),
+        enable_subagents=False,
+    )
+    ctrl1 = DesktopBackendController(
+        engine=engine1,
+        config=CodexConfig(model_provider="fake", model="fake"),
+        persist_state=False,
+    )
+    async with ctrl1:
+        m = await ctrl1.create_thread(cwd=str(tmp_path), provider="fake", model="fake")
+        h = await ctrl1.send_prompt(m.thread.id, "Say hello")
+        done = await h.wait()
+        assert done.duration_seconds is not None and done.duration_seconds >= 0.05
+        assert done.tokens_per_second is not None and done.tokens_per_second > 0.0
+        assert h.turn_id in m.completed_turn_metrics
+        live_stats = m.completed_turn_metrics[h.turn_id]
+        assert live_stats.duration_seconds == done.duration_seconds
+        assert live_stats.tokens_per_second == done.tokens_per_second
+
+    # Fresh controller replays JSONL rollout -> duration & tok/s are restored!
+    engine2 = CodexEngine(
+        provider=FakeModelProvider(),
+        store=JsonlRolloutStore(sessions_dir),
+        config=CodexConfig(model_provider="fake", model="fake"),
+        enable_subagents=False,
+    )
+    ctrl2 = DesktopBackendController(
+        engine=engine2,
+        config=CodexConfig(model_provider="fake", model="fake"),
+        persist_state=False,
+    )
+    async with ctrl2:
+        await ctrl2.refresh_threads()
+        rehydrated = await ctrl2.load_thread_history(m.thread.id, force=True)
+        assert rehydrated is not None
+        assert h.turn_id in rehydrated.completed_turn_metrics
+        restored_stats = rehydrated.completed_turn_metrics[h.turn_id]
+        assert restored_stats.duration_seconds == done.duration_seconds
+        assert restored_stats.tokens_per_second == done.tokens_per_second

@@ -28,6 +28,7 @@ from codex_desktop.state import (
     ProjectWorkspace,
     RenderThrottler,
     ThreadUiModel,
+    TurnCompletionStats,
 )
 from codex_protocol import (
     AgentMessageItem,
@@ -902,17 +903,22 @@ class DesktopBackendController:
         if events or force:
             model.items.clear()
             model.item_order.clear()
+            model.item_turn_ids.clear()
+            model.completed_turn_metrics.clear()
             model.changed_files.clear()
             model.usage = TokenUsage()
             model.context_tokens = 0
             model.last_error = None
             estimated_ctx = 0
+            turn_start_times: dict[str, float] = {}
             for ev in events:
                 if ev.seq > model.thread.last_seq:
                     model.thread.last_seq = ev.seq
-                if isinstance(ev, (ItemStartedEvent, ItemCompletedEvent)):
+                if isinstance(ev, TurnStartedEvent):
+                    turn_start_times[ev.turn_id] = ev.timestamp.timestamp()
+                elif isinstance(ev, (ItemStartedEvent, ItemCompletedEvent)):
                     item_copy = ev.item.model_copy(deep=True)
-                    model.upsert_item(item_copy)
+                    model.upsert_item(item_copy, turn_id=ev.turn_id)
                     if isinstance(ev, ItemCompletedEvent):
                         if isinstance(item_copy, ContextCompactionItem):
                             estimated_ctx = item_copy.tokens_after
@@ -937,6 +943,22 @@ class DesktopBackendController:
                     if ev.usage.context_tokens > 0:
                         estimated_ctx = ev.usage.context_tokens
                     model.last_error = None
+                    dur = ev.duration_seconds
+                    if dur is None and ev.turn_id in turn_start_times:
+                        dur = round(
+                            max(0.0, ev.timestamp.timestamp() - turn_start_times[ev.turn_id]),
+                            2,
+                        )
+                    tps = ev.tokens_per_second
+                    if tps is None and dur is not None and dur >= 0.05 and ev.usage.output_tokens:
+                        tps = round(ev.usage.output_tokens / dur, 1)
+                    model.completed_turn_metrics[ev.turn_id] = TurnCompletionStats(
+                        turn_id=ev.turn_id,
+                        duration_seconds=dur,
+                        tokens_per_second=tps,
+                        output_tokens=ev.usage.output_tokens,
+                        interrupted=(ev.status == TurnStatus.INTERRUPTED),
+                    )
                 elif isinstance(ev, TurnFailedEvent):
                     model.last_error = ev.error
             model.context_tokens = estimated_ctx
@@ -1293,7 +1315,7 @@ class DesktopBackendController:
             model = self._threads.get(event.thread_id)
             if model is not None:
                 model.thread.last_seq = max(model.thread.last_seq, event.seq)
-                model.upsert_item(event.item.model_copy(deep=True))
+                model.upsert_item(event.item.model_copy(deep=True), turn_id=event.turn_id)
                 model.last_activity_at = time.monotonic()
                 activity = _describe_item_activity(event.item)
                 if activity:
@@ -1321,7 +1343,7 @@ class DesktopBackendController:
             if model is not None:
                 model.thread.last_seq = max(model.thread.last_seq, event.seq)
                 completed_copy = event.item.model_copy(deep=True)
-                model.upsert_item(completed_copy)
+                model.upsert_item(completed_copy, turn_id=event.turn_id)
                 model.last_activity_at = time.monotonic()
                 if isinstance(completed_copy, ContextCompactionItem):
                     model.context_tokens = completed_copy.tokens_after
@@ -1352,6 +1374,20 @@ class DesktopBackendController:
                 if event.usage.context_tokens > 0:
                     model.usage.context_tokens = event.usage.context_tokens
                     model.context_tokens = event.usage.context_tokens
+
+                dur = event.duration_seconds
+                if dur is None and model.turn_started_at is not None:
+                    dur = round(max(0.0, time.monotonic() - model.turn_started_at), 2)
+                tps = event.tokens_per_second
+                if tps is None and dur is not None and dur >= 0.05 and event.usage.output_tokens:
+                    tps = round(event.usage.output_tokens / dur, 1)
+                model.completed_turn_metrics[event.turn_id] = TurnCompletionStats(
+                    turn_id=event.turn_id,
+                    duration_seconds=dur,
+                    tokens_per_second=tps,
+                    output_tokens=event.usage.output_tokens,
+                    interrupted=(event.status == TurnStatus.INTERRUPTED),
+                )
 
                 if model.active_turn_id in {None, event.turn_id}:
                     model.active_turn_id = None

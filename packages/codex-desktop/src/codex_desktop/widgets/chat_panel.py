@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from codex_desktop.state import ThreadRunState, ThreadUiModel
+from codex_desktop.state import ThreadRunState, ThreadUiModel, TurnCompletionStats
 from codex_desktop.theme import ThemeName
 from codex_protocol import (
     AgentMessageItem,
@@ -487,6 +487,34 @@ def _describe_work_group(items: list[ThreadItem]) -> str:
     return f"Completed {n} {'step' if n == 1 else 'steps'}"
 
 
+def _format_elapsed_duration(seconds: float | None) -> str:
+    """Format elapsed seconds like official Codex (``<1s``, ``12.4s``, ``1m 24s``, ``1h 2m 5s``)."""
+    if seconds is None:
+        return ""
+    if seconds < 1.0:
+        return "<1s"
+    if seconds < 60.0:
+        return f"{seconds:.1f}s"
+    total_secs = int(seconds)
+    hours, rem = divmod(total_secs, 3600)
+    mins, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h {mins}m {secs}s"
+    return f"{mins}m {secs}s"
+
+
+def _format_turn_metrics_footer(stats: TurnCompletionStats) -> str:
+    """Format compact post-response timing & model speed footer."""
+    parts: list[str] = []
+    if stats.duration_seconds is not None:
+        parts.append(f"⏱ {_format_elapsed_duration(stats.duration_seconds)}")
+    if stats.tokens_per_second is not None and stats.tokens_per_second > 0.0:
+        parts.append(f"~{stats.tokens_per_second:.1f} tok/s")
+    if stats.interrupted:
+        parts.append("interrupted")
+    return "  ·  ".join(parts)
+
+
 def _summarize_step(item: ThreadItem) -> tuple[str, str, bool]:
     """Return ``(short_title, detail_body, is_monospace)`` for a single work step."""
     if isinstance(item, ReasoningItem):
@@ -522,6 +550,10 @@ def _summarize_step(item: ThreadItem) -> tuple[str, str, bool]:
         text = item.text.strip()
         first = text.splitlines()[0][:64] if text else "Commentary"
         return (first, text, False)
+    if isinstance(item, UserMessageItem):
+        text = _format_user_item_text(item).strip()
+        first = text.splitlines()[0][:64] if text else "Follow-up"
+        return (f"Steer · {first}", text, False)
     return ("Step", str(item), False)
 
 
@@ -539,6 +571,7 @@ class WorkStepGroupWidget(QWidget):
         active: bool = False,
         expanded: bool = False,
         expanded_steps: set[str] | None = None,
+        summary_prefix: str | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -549,7 +582,10 @@ class WorkStepGroupWidget(QWidget):
         self._expanded_steps: set[str] = set(expanded_steps) if expanded_steps else set()
         self._frame_idx = 0
         self._item_count = len(items)
-        self._group_summary = _describe_work_group(items)
+        base_summary = _describe_work_group(items)
+        self._group_summary = (
+            f"{summary_prefix} · {base_summary}" if summary_prefix else base_summary
+        )
         self._latest_summary = ""
         self._has_failure = any(
             it.status in {ItemStatus.FAILED, ItemStatus.DECLINED} for it in items
@@ -1211,6 +1247,7 @@ class ChatPanelWidget(QWidget):
         self._attachments: list[str] = []
         self._item_widgets: dict[str, QWidget] = {}
         self._step_groups: list[WorkStepGroupWidget] = []
+        self._turn_metrics_labels: dict[str, QLabel] = {}
         self._expanded_groups: set[str] = set()
         self._expanded_steps: set[str] = set()
         self._is_running = False
@@ -1407,6 +1444,10 @@ class ChatPanelWidget(QWidget):
         return self._step_groups
 
     @property
+    def turn_metrics_labels(self) -> dict[str, QLabel]:
+        return self._turn_metrics_labels
+
+    @property
     def scroll_area(self) -> QScrollArea:
         return self._scroll_area
 
@@ -1480,6 +1521,7 @@ class ChatPanelWidget(QWidget):
         """Remove all rendered widgets from the conversation log."""
         self._item_widgets.clear()
         self._step_groups.clear()
+        self._turn_metrics_labels.clear()
         self._last_render_sig = None
         if not self._is_rebuilding:
             self._has_history = False
@@ -1566,10 +1608,20 @@ class ChatPanelWidget(QWidget):
             if self._has_history
             else "Send message (Enter)"
         )
+        metrics_sig = tuple(
+            (
+                tid,
+                st.duration_seconds,
+                st.tokens_per_second,
+                st.interrupted,
+            )
+            for tid, st in sorted(model.completed_turn_metrics.items())
+        )
         render_sig: tuple[object, ...] = (
             thread_id,
             is_active,
             model.last_error,
+            metrics_sig,
             tuple(_item_render_signature(it) for it in ordered_items),
         )
         if not switching_thread and render_sig == self._last_render_sig:
@@ -1583,6 +1635,56 @@ class ChatPanelWidget(QWidget):
         else:
             saved_scroll_value = scrollbar.value()
 
+        # Precompute official Codex completed-turn folding (`turn_details.rs`):
+        # For each completed non-interrupted turn that produced a final answer, collapse ALL
+        # intermediate steps (commentary, steered follow-ups, reasoning, tools) into ONE
+        # summary dropdown between the original user prompt and the final answer, and attach
+        # the elapsed-time + avg tok/s footer directly underneath the final answer.
+        turn_items_map: dict[str, list[ThreadItem]] = {}
+        for it in ordered_items:
+            tid = model.item_turn_ids.get(it.id)
+            if tid is not None:
+                turn_items_map.setdefault(tid, []).append(it)
+
+        folded_item_ids: set[str] = set()
+        folded_prefix_by_item: dict[str, str] = {}
+        footer_after_item: dict[str, TurnCompletionStats] = {}
+
+        for tid, stats in model.completed_turn_metrics.items():
+            t_items = turn_items_map.get(tid, [])
+            if not t_items:
+                continue
+            first_user_id: str | None = None
+            final_answer_id: str | None = None
+            fallback_agent_id: str | None = None
+            for it in t_items:
+                if first_user_id is None and isinstance(it, UserMessageItem):
+                    first_user_id = it.id
+                if isinstance(it, PlanItem):
+                    final_answer_id = it.id
+                elif isinstance(it, AgentMessageItem):
+                    fallback_agent_id = it.id
+                    if it.phase == "final_answer":
+                        final_answer_id = it.id
+            anchor_answer_id = final_answer_id or fallback_agent_id
+
+            if not stats.interrupted and anchor_answer_id is not None:
+                worked_label = (
+                    f"Worked for {_format_elapsed_duration(stats.duration_seconds)}"
+                    if stats.duration_seconds is not None
+                    else None
+                )
+                for it in t_items:
+                    if it.id in {first_user_id, anchor_answer_id}:
+                        continue
+                    folded_item_ids.add(it.id)
+                    if worked_label:
+                        folded_prefix_by_item[it.id] = worked_label
+
+            footer_target_id = anchor_answer_id or t_items[-1].id
+            if _format_turn_metrics_footer(stats):
+                footer_after_item[footer_target_id] = stats
+
         self._is_rebuilding = True
         self._messages_container.setUpdatesEnabled(False)
         try:
@@ -1590,9 +1692,12 @@ class ChatPanelWidget(QWidget):
 
             # Group consecutive work-step items into collapsible phase dropdowns
             pending_steps: list[ThreadItem] = []
+            pending_prefix: str | None = None
 
             def _flush_steps(*, group_is_active: bool) -> None:
+                nonlocal pending_prefix
                 if not pending_steps:
+                    pending_prefix = None
                     return
                 group_id = f"{thread_id}:step:{pending_steps[0].id}"
                 group_widget = WorkStepGroupWidget(
@@ -1601,6 +1706,7 @@ class ChatPanelWidget(QWidget):
                     active=group_is_active,
                     expanded=group_id in self._expanded_groups,
                     expanded_steps=self._expanded_steps,
+                    summary_prefix=pending_prefix,
                     parent=self._messages_container,
                 )
                 group_widget.expanded_changed.connect(self._on_group_expanded_changed)
@@ -1611,14 +1717,32 @@ class ChatPanelWidget(QWidget):
                 for step_item in pending_steps:
                     self._item_widgets[step_item.id] = group_widget
                 pending_steps.clear()
+                pending_prefix = None
+
+            def _insert_metrics_footer(stats: TurnCompletionStats) -> None:
+                text = _format_turn_metrics_footer(stats)
+                if not text:
+                    return
+                lbl = QLabel(text, self._messages_container)
+                lbl.setObjectName("turnMetricsFooter")
+                insert_index = max(0, self._messages_layout.count() - 1)
+                self._messages_layout.insertWidget(insert_index, lbl)
+                self._turn_metrics_labels[stats.turn_id] = lbl
 
             for item in ordered_items:
-                if _is_work_step_item(item):
+                is_folded = item.id in folded_item_ids
+                if is_folded or _is_work_step_item(item):
+                    if is_folded and pending_prefix is None:
+                        pending_prefix = folded_prefix_by_item.get(item.id)
                     pending_steps.append(item)
                 else:
                     _flush_steps(group_is_active=False)
                     widget = self._build_message_widget(item)
                     self._insert_item_widget(item.id, widget)
+
+                if item.id in footer_after_item:
+                    _flush_steps(group_is_active=False)
+                    _insert_metrics_footer(footer_after_item[item.id])
 
             _flush_steps(group_is_active=is_active)
 

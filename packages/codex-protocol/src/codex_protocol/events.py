@@ -43,6 +43,8 @@ class TurnCompletedEvent(BaseEvent):
     status: TurnStatus = TurnStatus.COMPLETED
     final_response: str = ""
     usage: TokenUsage = Field(default_factory=TokenUsage)
+    duration_seconds: float | None = None
+    tokens_per_second: float | None = None
 
 
 class TurnFailedEvent(BaseEvent):

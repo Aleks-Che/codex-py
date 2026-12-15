@@ -53,6 +53,17 @@ class PendingApprovalState:
 
 
 @dataclass(slots=True)
+class TurnCompletionStats:
+    """Persisted completion timing & generation-speed stats for a finished turn."""
+
+    turn_id: str
+    duration_seconds: float | None = None
+    tokens_per_second: float | None = None
+    output_tokens: int = 0
+    interrupted: bool = False
+
+
+@dataclass(slots=True)
 class ThreadUiModel:
     """In-memory UI state projection for a single Codex thread."""
 
@@ -60,6 +71,8 @@ class ThreadUiModel:
     run_state: ThreadRunState = "idle"
     items: dict[str, ThreadItem] = field(default_factory=dict)
     item_order: list[str] = field(default_factory=list)
+    item_turn_ids: dict[str, str] = field(default_factory=dict)
+    completed_turn_metrics: dict[str, TurnCompletionStats] = field(default_factory=dict)
     changed_files: dict[str, FileChangeEntry] = field(default_factory=dict)
     pending_approvals: dict[str, PendingApprovalState] = field(default_factory=dict)
     usage: TokenUsage = field(default_factory=TokenUsage)
@@ -85,11 +98,13 @@ class ThreadUiModel:
         """Estimated context window utilization in the range ``[0.0, 100.0]``."""
         return min(100.0, (self.active_context_tokens / max(1, self.context_window)) * 100.0)
 
-    def upsert_item(self, item: ThreadItem) -> None:
+    def upsert_item(self, item: ThreadItem, *, turn_id: str | None = None) -> None:
         """Insert or update a timeline item while preserving first-seen ordering."""
         if item.id not in self.items:
             self.item_order.append(item.id)
         self.items[item.id] = item
+        if turn_id is not None:
+            self.item_turn_ids[item.id] = turn_id
         if isinstance(item, FileChangeItem):
             for entry in item.changes:
                 self.changed_files[entry.path] = entry

@@ -252,6 +252,8 @@ class Turn(BaseModel):
     status: TurnStatus = TurnStatus.QUEUED
     items: list[ThreadItem] = Field(default_factory=list)
     usage: TokenUsage = Field(default_factory=TokenUsage)
+    duration_seconds: float | None = None
+    tokens_per_second: float | None = None
     checkpoint_ref: str | None = None
     error: str | None = None
     created_at: datetime = Field(default_factory=_utcnow)
