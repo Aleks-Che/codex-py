@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from codex_desktop.state import ProjectWorkspace, ThreadRunState
+from codex_desktop.theme import THEME_PALETTES, ThemeName
 
 _ROLE_PRIMARY_CWD = int(Qt.ItemDataRole.UserRole)
 _ROLE_PROJECT_ID = int(Qt.ItemDataRole.UserRole) + 1
@@ -45,15 +46,16 @@ def _norm_path(path: str) -> str:
     return os.path.normcase(str(Path(path).expanduser().resolve(strict=False)))
 
 
-def _status_badge(state: ThreadRunState) -> tuple[str, QColor]:
-    """Return a status badge string and accent color for a thread run state."""
+def _status_badge(state: ThreadRunState, *, theme: ThemeName = "dark") -> tuple[str, QColor]:
+    """Return a status badge string and theme-aware accent color for a thread run state."""
+    palette = THEME_PALETTES[theme]
     if state == "running":
-        return ("▶ running", QColor("#38bdf8"))
+        return ("▶ running", QColor(palette.status_running_fg))
     if state == "needs_approval":
-        return ("⚠ approval", QColor("#fbbf24"))
+        return ("⚠ approval", QColor(palette.status_approval_fg))
     if state == "error":
-        return ("✖ error", QColor("#f87171"))
-    return ("● idle", QColor("#94a3b8"))
+        return ("✖ error", QColor(palette.status_error_fg))
+    return ("● idle", QColor(palette.fg_muted))
 
 
 class ProjectDialog(QDialog):
@@ -225,8 +227,11 @@ class ProjectSidebarWidget(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("sidebar")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setMinimumWidth(260)
 
+        self._theme: ThemeName = "dark"
+        self._last_threads: list[tuple[str, str, ThreadRunState]] = []
         self._active_thread_id: str | None = None
         self._selected_project_cwd: str | None = None
         self._projects_by_id: dict[str, ProjectWorkspace] = {}
@@ -489,8 +494,14 @@ class ProjectSidebarWidget(QWidget):
             self._projects_list.blockSignals(False)
         self._update_project_action_buttons()
 
+    def set_theme_mode(self, theme: ThemeName) -> None:
+        """Update sidebar status colors and re-render thread items for ``theme``."""
+        self._theme = theme
+        self.set_threads(self._last_threads)
+
     def set_threads(self, threads: list[tuple[str, str, ThreadRunState]]) -> None:
         """Update the chats/threads list with (thread_id, title, run_state) entries."""
+        self._last_threads = list(threads)
         previous_id = self.selected_thread_id() or self._active_thread_id
         self._threads_label.setText(f"Chats ({len(threads)})")
         self._threads_list.blockSignals(True)
@@ -500,12 +511,12 @@ class ProjectSidebarWidget(QWidget):
             if not threads:
                 empty_item = QListWidgetItem("No chats yet — click + New Chat")
                 empty_item.setFlags(Qt.ItemFlag.NoItemFlags)
-                empty_item.setForeground(QColor("#8B949E"))
+                empty_item.setForeground(QColor(THEME_PALETTES[self._theme].fg_muted))
                 self._threads_list.addItem(empty_item)
                 return
 
             for idx, (thread_id, title, state) in enumerate(threads):
-                badge, color = _status_badge(state)
+                badge, color = _status_badge(state, theme=self._theme)
                 display_title = title.strip() or "New chat"
                 item = QListWidgetItem(f"{display_title}\n{badge}")
                 item.setData(_ROLE_PRIMARY_CWD, thread_id)

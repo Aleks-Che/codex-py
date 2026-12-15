@@ -426,10 +426,11 @@ def test_main_window_offscreen_smoke(
         assert len(controller.list_projects()) == 2
         assert window.sidebar.projects_list.count() == 2
 
-        # Verify dark -> light -> dark theme toggle works cleanly.
+        # Verify dark -> light -> dark theme toggle updates QSS AND QPalette cleanly.
         assert _current_theme(window) == "dark"
         assert "Dark" in window.theme_button.text()
         dark_qss = window.styleSheet()
+        assert window.palette().window().color().lightness() < 60
 
         window.theme_button.click()
         app.processEvents()
@@ -437,10 +438,13 @@ def test_main_window_offscreen_smoke(
         assert "Light" in window.theme_button.text()
         light_qss = window.styleSheet()
         assert light_qss != dark_qss
+        assert window.palette().window().color().lightness() > 200
+        assert window.palette().base().color().lightness() > 200
 
         window.toggle_theme()
         app.processEvents()
         assert _current_theme(window) == "dark"
+        assert window.palette().window().color().lightness() < 60
 
         # Verify inline diff comment injects selected diff snippet directly into chat prompt.
         diff_text = "--- a/demo.py\n+++ b/demo.py\n@@ -1 +1 @@\n-old()\n+new()"

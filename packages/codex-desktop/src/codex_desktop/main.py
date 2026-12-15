@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from codex_core import get_codex_home
-from codex_desktop.theme import ThemeName
+from codex_desktop.theme import ThemeName, apply_window_titlebar_theme
 
 logger = logging.getLogger("codex_desktop")
 
@@ -141,6 +141,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         app = existing_app
     else:
         app = QApplication([sys.argv[0], *qt_args])
+        app.setStyle("Fusion")
         app.setApplicationName("Codex Desktop")
         app.setOrganizationName("codex-py")
         created_app = True
@@ -192,6 +193,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     async def _run_app() -> None:
         try:
             window.showNormal()
+            apply_window_titlebar_theme(window, window.current_theme)
             window.raise_()
             window.activateWindow()
             if sys.platform == "win32":

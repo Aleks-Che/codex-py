@@ -41,7 +41,12 @@ from codex_core import (
 )
 from codex_desktop.controller import DesktopBackendController
 from codex_desktop.state import ProjectWorkspace, ThreadRunState, ThreadUiModel
-from codex_desktop.theme import ThemeName, get_stylesheet
+from codex_desktop.theme import (
+    ThemeName,
+    apply_window_titlebar_theme,
+    build_qpalette,
+    get_stylesheet,
+)
 from codex_desktop.widgets import (
     ChatPanelWidget,
     ForkSessionDialog,
@@ -408,16 +413,30 @@ class CodexMainWindow(QMainWindow):
         return WorkMode.DEFAULT
 
     def set_theme(self, theme: ThemeName) -> None:
-        """Apply dark or light QSS stylesheet to the window and QApplication."""
+        """Apply dark or light palette, Qt color scheme, QSS, and titlebar theme."""
         self._current_theme = theme
         qss = get_stylesheet(theme)
-        self.setStyleSheet(qss)
+        palette = build_qpalette(theme)
         app = QApplication.instance()
         if isinstance(app, QApplication):
+            style_hints = app.styleHints()
+            if hasattr(style_hints, "setColorScheme"):
+                scheme = Qt.ColorScheme.Light if theme == "light" else Qt.ColorScheme.Dark
+                style_hints.setColorScheme(scheme)
+            app.setPalette(palette)
             app.setStyleSheet(qss)
+        self.setPalette(palette)
+        self.setStyleSheet(qss)
+        apply_window_titlebar_theme(self, theme)
         self._theme_button.setText("Theme: Dark" if theme == "dark" else "Theme: Light")
+        self._sidebar.set_theme_mode(theme)
         self._chat_panel.set_theme_mode(theme)
         self._diff_viewer.set_theme_mode(theme)
+        style = self.style()
+        if style is not None:
+            style.unpolish(self)
+            style.polish(self)
+        self.update()
 
     def toggle_theme(self) -> None:
         next_theme: ThemeName = "light" if self._current_theme == "dark" else "dark"

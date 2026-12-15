@@ -652,6 +652,7 @@ class NativeDiffPanelWidget(QWidget):
     def __init__(self, parent: QWidget | None = None, *, theme: ThemeName = "dark") -> None:
         super().__init__(parent)
         self.setObjectName("reviewPane")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
 
         self._theme: ThemeName = theme
         self._changes: dict[str, FileChangeEntry] = {}

@@ -1152,6 +1152,7 @@ class ChatPanelWidget(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("chatPanel")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
 
         self._active_thread_id: str | None = None
         self._active_parent_thread_id: str | None = None
@@ -1214,6 +1215,8 @@ class ChatPanelWidget(QWidget):
         self._scroll_area.setFrameShape(QFrame.Shape.NoFrame)
 
         self._messages_container = QWidget(self._scroll_area)
+        self._messages_container.setObjectName("chatMessagesContainer")
+        self._messages_container.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._messages_layout = QVBoxLayout(self._messages_container)
         self._messages_layout.setContentsMargins(4, 4, 4, 4)
         self._messages_layout.setSpacing(6)

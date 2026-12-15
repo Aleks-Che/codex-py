@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import sys
 from dataclasses import dataclass
 from typing import Literal
+
+from PySide6.QtGui import QColor, QPalette
+from PySide6.QtWidgets import QWidget
 
 ThemeName = Literal["dark", "light"]
 
@@ -128,16 +133,15 @@ THEME_PALETTES: dict[ThemeName, ThemePalette] = {
 def _render_qss(p: ThemePalette) -> str:
     return f"""
 /* === Global Base === */
-QMainWindow, QDialog {{
-    background-color: {p.bg_canvas};
-    color: {p.fg_primary};
-}}
-
 QWidget {{
-    background-color: transparent;
     color: {p.fg_primary};
     font-family: "Segoe UI", "Inter", "SF Pro Text", "Helvetica Neue", sans-serif;
     font-size: 13px;
+}}
+
+QMainWindow, QDialog {{
+    background-color: {p.bg_canvas};
+    color: {p.fg_primary};
 }}
 
 QLabel {{
@@ -174,6 +178,16 @@ QFrame#composer, QWidget#composer {{
     border-top: 1px solid {p.border_subtle};
 }}
 
+QWidget#chatPanel,
+QScrollArea#chatScrollArea,
+QWidget#chatMessagesContainer {{
+    background-color: {p.bg_canvas};
+}}
+
+QSplitter {{
+    background-color: {p.bg_canvas};
+}}
+
 QSplitter::handle {{
     background-color: {p.border_subtle};
 }}
@@ -189,6 +203,37 @@ QSplitter::handle:vertical {{
 QScrollArea {{
     background-color: transparent;
     border: none;
+}}
+
+QScrollArea > QWidget > QWidget {{
+    background-color: transparent;
+}}
+
+QHeaderView::section {{
+    background-color: {p.bg_elevated};
+    color: {p.fg_secondary};
+    border: none;
+    border-bottom: 1px solid {p.border_subtle};
+    padding: 4px 8px;
+}}
+
+QRadioButton {{
+    color: {p.fg_primary};
+    spacing: 8px;
+    padding: 2px 0px;
+}}
+
+QRadioButton::indicator {{
+    width: 15px;
+    height: 15px;
+    border-radius: 8px;
+    border: 1px solid {p.border_strong};
+    background-color: {p.bg_input};
+}}
+
+QRadioButton::indicator:checked {{
+    border: 4px solid {p.accent_primary};
+    background-color: {p.bg_surface};
 }}
 
 /* === Trees & Lists === */
@@ -545,7 +590,12 @@ QPushButton#interruptButton {{
     padding: 4px;
 }}
 
-QPushButton#interruptButton:disabled {{
+QPushButton#interruptButton:disabled,
+QPushButton#approveButton:disabled,
+QPushButton#approveSessionButton:disabled,
+QPushButton#declineButton:disabled,
+QPushButton[role="primary"]:disabled,
+QPushButton[role="danger"]:disabled {{
     background-color: {p.bg_elevated};
     color: {p.fg_muted};
     border: 1px solid {p.border_subtle};
@@ -983,3 +1033,68 @@ def get_stylesheet(theme: ThemeName = "dark") -> str:
     if palette is None:
         raise ValueError(f"Unsupported theme: {theme!r}. Expected 'dark' or 'light'.")
     return _render_qss(palette)
+
+
+def build_qpalette(theme: ThemeName = "dark") -> QPalette:
+    """Build a complete ``QPalette`` matching ``theme`` so no native dark brushes bleed through."""
+    p = THEME_PALETTES.get(theme)
+    if p is None:
+        raise ValueError(f"Unsupported theme: {theme!r}. Expected 'dark' or 'light'.")
+
+    pal = QPalette()
+    bg_canvas = QColor(p.bg_canvas)
+    bg_surface = QColor(p.bg_surface)
+    bg_elevated = QColor(p.bg_elevated)
+    bg_input = QColor(p.bg_input)
+    bg_selected = QColor(p.bg_selected)
+    fg_primary = QColor(p.fg_primary)
+    fg_muted = QColor(p.fg_muted)
+    accent = QColor(p.accent_primary)
+    accent_fg = QColor(p.accent_on_primary)
+    border = QColor(p.border_subtle)
+
+    for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive):
+        pal.setColor(group, QPalette.ColorRole.Window, bg_canvas)
+        pal.setColor(group, QPalette.ColorRole.WindowText, fg_primary)
+        pal.setColor(group, QPalette.ColorRole.Base, bg_input)
+        pal.setColor(group, QPalette.ColorRole.AlternateBase, bg_surface)
+        pal.setColor(group, QPalette.ColorRole.ToolTipBase, bg_elevated)
+        pal.setColor(group, QPalette.ColorRole.ToolTipText, fg_primary)
+        pal.setColor(group, QPalette.ColorRole.Text, fg_primary)
+        pal.setColor(group, QPalette.ColorRole.Button, bg_elevated)
+        pal.setColor(group, QPalette.ColorRole.ButtonText, fg_primary)
+        pal.setColor(group, QPalette.ColorRole.BrightText, accent_fg)
+        pal.setColor(group, QPalette.ColorRole.Link, accent)
+        pal.setColor(group, QPalette.ColorRole.Highlight, bg_selected)
+        pal.setColor(group, QPalette.ColorRole.HighlightedText, fg_primary)
+        pal.setColor(group, QPalette.ColorRole.PlaceholderText, fg_muted)
+        pal.setColor(group, QPalette.ColorRole.Mid, border)
+        pal.setColor(group, QPalette.ColorRole.Dark, border)
+        pal.setColor(group, QPalette.ColorRole.Light, bg_surface)
+
+    disabled = QPalette.ColorGroup.Disabled
+    pal.setColor(disabled, QPalette.ColorRole.Window, bg_canvas)
+    pal.setColor(disabled, QPalette.ColorRole.WindowText, fg_muted)
+    pal.setColor(disabled, QPalette.ColorRole.Base, bg_elevated)
+    pal.setColor(disabled, QPalette.ColorRole.AlternateBase, bg_elevated)
+    pal.setColor(disabled, QPalette.ColorRole.Text, fg_muted)
+    pal.setColor(disabled, QPalette.ColorRole.Button, bg_elevated)
+    pal.setColor(disabled, QPalette.ColorRole.ButtonText, fg_muted)
+    pal.setColor(disabled, QPalette.ColorRole.PlaceholderText, fg_muted)
+    return pal
+
+
+def apply_window_titlebar_theme(window: QWidget, theme: ThemeName) -> None:
+    """Sync Windows 11 native titlebar dark/light mode via DWM when running on Win32."""
+    if sys.platform != "win32":
+        return
+    with contextlib.suppress(Exception):
+        import ctypes
+
+        hwnd = int(window.winId())
+        if hwnd == 0:
+            return
+        value = ctypes.c_int(1 if theme == "dark" else 0)
+        dwmapi = ctypes.windll.dwmapi
+        # DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Windows 10 2004+ / Windows 11)
+        dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(value), ctypes.sizeof(value))
