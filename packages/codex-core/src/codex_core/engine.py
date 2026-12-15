@@ -98,9 +98,26 @@ def _normalize_workspace_key(cwd: str | Path) -> str:
     return os.path.normcase(os.path.realpath(cwd))
 
 
+_PROGRESS_UPDATE_GUIDANCE = (
+    "Communication & progress updates:\n"
+    "- Before starting a group of tool calls (especially before creating/editing files or "
+    "running commands), write a brief 1-2 sentence progress update summarizing what you just "
+    "completed/learned and what you are about to do next.\n"
+    "- Group logically related tool calls under one concise update instead of narrating every "
+    "individual read.\n"
+    "- For multi-step tasks, share intermediate milestone updates between phases so the user "
+    "can follow your progress in real time.\n"
+    "- When all work is complete, provide a clear, self-contained final summary."
+)
+
+
 def _build_system_prompt(cwd: str, instructions: str) -> str:
     """Assemble the initial system prompt with workspace context and AGENTS.md instructions."""
-    base = f"You are Codex, a software engineering agent.\nWorkspace: {cwd}"
+    base = (
+        f"You are Codex, a software engineering agent.\n"
+        f"Workspace: {cwd}\n\n"
+        f"{_PROGRESS_UPDATE_GUIDANCE}"
+    )
     stripped = instructions.strip()
     if stripped:
         return f"{base}\n\n{stripped}"

@@ -359,13 +359,60 @@ class CollapsibleItemWidget(QFrame):
         self._toggle_btn.setText(f"{arrow} {self._title}")
 
 
+_EXPLORING_TOOL_NAMES: frozenset[str] = frozenset({"read_file", "list_dir", "search_files"})
+
+
 def _is_work_step_item(item: ThreadItem) -> bool:
-    """Return True if an item belongs inside a grouped Codex work-step dropdown."""
-    if isinstance(item, (UserMessageItem, PlanItem)):
-        return False
-    if isinstance(item, AgentMessageItem):
-        return item.phase != "final_answer"
-    return True
+    """Return True if an item belongs inside a grouped Codex work-step dropdown.
+
+    Matches official Codex (`codex-rs/tui/src/transcript_view/turn_details.rs`):
+    all ``AgentMessageItem`` messages (both intermediate ``commentary`` and ``final_answer``),
+    ``UserMessageItem``, and ``PlanItem`` render directly inline and break adjacent tool groups.
+    """
+    return not isinstance(item, (UserMessageItem, AgentMessageItem, PlanItem))
+
+
+def _describe_work_group(items: list[ThreadItem]) -> str:
+    """Build a concise Codex-style action summary for a group of consecutive work steps."""
+    explored = 0
+    edited = 0
+    commands = 0
+    other_tools = 0
+    reasoning = 0
+
+    for item in items:
+        if isinstance(item, FunctionCallOutputItem):
+            if item.tool_name in _EXPLORING_TOOL_NAMES:
+                explored += 1
+            else:
+                other_tools += 1
+        elif isinstance(item, FileChangeItem):
+            edited += max(1, len(item.changes))
+        elif isinstance(item, CommandExecutionItem):
+            commands += 1
+        elif isinstance(item, (McpToolCallItem, CollabToolCallItem, WebSearchItem)):
+            other_tools += 1
+        elif isinstance(item, ReasoningItem):
+            reasoning += 1
+        else:
+            other_tools += 1
+
+    parts: list[str] = []
+    if explored:
+        parts.append(f"Explored {explored} {'file' if explored == 1 else 'files'}")
+    if edited:
+        parts.append(f"Edited {edited} {'file' if edited == 1 else 'files'}")
+    if commands:
+        parts.append(f"Ran {commands} {'command' if commands == 1 else 'commands'}")
+    if other_tools:
+        parts.append(f"{other_tools} {'tool call' if other_tools == 1 else 'tool calls'}")
+
+    if parts:
+        return " · ".join(parts)
+    if reasoning:
+        return "Thought" if reasoning == 1 else f"Thought ({reasoning} steps)"
+    n = len(items)
+    return f"Completed {n} {'step' if n == 1 else 'steps'}"
 
 
 def _summarize_step(item: ThreadItem) -> tuple[str, str, bool]:
@@ -430,6 +477,7 @@ class WorkStepGroupWidget(QWidget):
         self._expanded_steps: set[str] = set(expanded_steps) if expanded_steps else set()
         self._frame_idx = 0
         self._item_count = len(items)
+        self._group_summary = _describe_work_group(items)
         self._latest_summary = ""
         self._has_failure = any(
             it.status in {ItemStatus.FAILED, ItemStatus.DECLINED} for it in items
@@ -631,13 +679,13 @@ class WorkStepGroupWidget(QWidget):
         if self._active:
             icon = _SPINNER_FRAMES[self._frame_idx]
             prefix = f"{icon} Working ({self._item_count} {noun})"
-        elif self._has_failure:
-            prefix = f"✖ Ran {self._item_count} {noun}"
-        else:
-            prefix = f"✓ Completed {self._item_count} {noun}"
-
-        summary = f" · {self._latest_summary}" if self._latest_summary else ""
-        self._header_btn.setText(f"{prefix}{summary}  {chevron}")
+            summary = f" · {self._latest_summary}" if self._latest_summary else ""
+            self._header_btn.setText(f"{prefix}{summary}  {chevron}")
+            return
+        icon = "✖" if self._has_failure else "✓"
+        self._header_btn.setText(
+            f"{icon} {self._group_summary} ({self._item_count} {noun})  {chevron}"
+        )
 
 
 class MessageCardWidget(QFrame):
@@ -674,6 +722,8 @@ class MessageCardWidget(QFrame):
             self.setFrameShape(QFrame.Shape.StyledPanel)
         elif card_kind == "plan":
             self.setObjectName("planFlat")
+        elif card_kind == "commentary":
+            self.setObjectName("commentaryMessageFlat")
         else:
             self.setObjectName("agentMessageFlat")
 
@@ -1400,12 +1450,13 @@ class ChatPanelWidget(QWidget):
             card.regenerate_requested.connect(self._on_regenerate_requested)
             return card
         if isinstance(item, AgentMessageItem):
+            kind = "commentary" if item.phase == "commentary" else "agent"
             return MessageCardWidget(
                 "Codex",
                 item.text,
                 item_id=item.id,
                 use_markdown=True,
-                card_kind="agent",
+                card_kind=kind,
                 parent=self._messages_container,
             )
         if isinstance(item, PlanItem):

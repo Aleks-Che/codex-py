@@ -26,6 +26,8 @@ from codex_desktop.widgets.sidebar import ProjectDialog, ProjectSidebarWidget
 from codex_protocol import (
     AgentMessageItem,
     CommandExecutionItem,
+    FileChangeEntry,
+    FileChangeItem,
     FunctionCallOutputItem,
     ReasoningItem,
     TextInput,
@@ -231,7 +233,8 @@ def test_grouped_work_steps_dropdown_and_flat_messages() -> None:
     assert group.step_count == 3
     assert group.is_expanded is False
     assert "3 steps" in group.header_text
-    assert "pytest -q" in group.header_text
+    assert "Explored 1 file" in group.header_text
+    assert "Ran 1 command" in group.header_text
 
     # Expanding outer group keeps every inner step collapsed by default
     group.header_button.click()
@@ -267,6 +270,46 @@ def test_grouped_work_steps_dropdown_and_flat_messages() -> None:
     assert re_group.detail_widgets[r_item.id].isHidden() is True
     assert re_group.is_step_expanded(c_item.id) is False
     assert re_group.detail_widgets[c_item.id].isHidden() is True
+
+
+def test_commentary_messages_render_inline_and_split_work_groups() -> None:
+    _ensure_qapp()
+    panel = ChatPanelWidget()
+    thread = Thread(cwd="/repo", model="m1", provider="fake")
+    model = ThreadUiModel(thread=thread, run_state="running")
+
+    u_item = UserMessageItem(content=[TextInput(text="Build zombie shooter")])
+    c1 = AgentMessageItem(text="Checking environment first.", phase="commentary")
+    r1 = ReasoningItem(summary="Checking python & pygame")
+    t1 = FunctionCallOutputItem(tool_name="list_dir", output=".")
+    c2 = AgentMessageItem(text="Environment ready. Creating core modules.", phase="commentary")
+    f1 = FileChangeItem(
+        changes=[FileChangeEntry(path="game.py", kind="create", diff="+print('hi')")]
+    )
+    cmd1 = CommandExecutionItem(command="pytest -q", cwd="/repo", exit_code=0)
+
+    for it in (u_item, c1, r1, t1, c2, f1, cmd1):
+        model.upsert_item(it)
+
+    panel.render_thread(model)
+
+    # Both intermediate commentary messages render directly inline (NOT swallowed into groups!)
+    w_c1 = panel.item_widgets[c1.id]
+    w_c2 = panel.item_widgets[c2.id]
+    assert isinstance(w_c1, MessageCardWidget)
+    assert isinstance(w_c2, MessageCardWidget)
+    assert w_c1.objectName() == "commentaryMessageFlat"
+    assert w_c2.objectName() == "commentaryMessageFlat"
+
+    # Commentary splits the work into TWO distinct phase dropdowns!
+    assert len(panel.step_groups) == 2
+    g1, g2 = panel.step_groups
+    assert g1.step_count == 2
+    assert "Explored 1 file" in g1.header_text
+    assert g2.step_count == 2
+    # Second group is still active while run_state == "running"
+    assert "Working (2 steps)" in g2.header_text
+    assert "pytest -q" in g2.header_text
 
 
 async def test_yolo_auto_approve_and_regenerate_replaces_without_duplicate(tmp_path: Path) -> None:

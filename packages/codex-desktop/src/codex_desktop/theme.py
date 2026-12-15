@@ -587,11 +587,17 @@ QLabel[status="error"] {{
 
 /* === Flat Codex-Style Chat Messages & Grouped Work Steps === */
 QFrame#agentMessageFlat,
+QFrame#commentaryMessageFlat,
 QFrame#userMessageContainer,
 QFrame#planFlat {{
     background-color: transparent;
     border: none;
     padding: 2px 4px;
+}}
+
+QFrame#commentaryMessageFlat QTextBrowser#messageBody {{
+    color: {p.fg_secondary};
+    font-size: 12.5px;
 }}
 
 QFrame#userMessageBubble {{
