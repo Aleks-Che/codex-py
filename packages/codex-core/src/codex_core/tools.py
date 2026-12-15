@@ -9,6 +9,7 @@ import re
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from codex_core.compaction import APPROX_BYTES_PER_TOKEN, truncate_middle_out
 from codex_core.interfaces import Tool, ToolResult
 from codex_core.process import run_command_bounded
 from codex_core.security import PathGuard, PathSecurityError, build_sanitized_env
@@ -42,13 +43,43 @@ def _relative_posix(target: Path, workspace_root: Path) -> str:
     return PurePosixPath(*rel_parts).as_posix()
 
 
-def _read_file_bytes_sync(target: Path, max_bytes: int) -> tuple[bytes, bool]:
-    with target.open("rb") as handle:
-        data = handle.read(max_bytes + 1)
-    truncated = len(data) > max_bytes
-    if truncated:
-        data = data[:max_bytes]
-    return data, truncated
+def _read_file_lines_sync(
+    target: Path,
+    *,
+    start_line: int | None,
+    end_line: int | None,
+    max_bytes: int,
+) -> tuple[str, bool, int, int]:
+    raw_bytes = target.read_bytes()
+    text = raw_bytes.decode("utf-8", errors="replace")
+    all_lines = text.splitlines()
+    total_lines = len(all_lines)
+
+    if start_line is None and end_line is None:
+        if len(raw_bytes) <= max_bytes:
+            return text, False, len(raw_bytes), total_lines
+        max_tokens = max(1, max_bytes // APPROX_BYTES_PER_TOKEN)
+        truncated_text, was_truncated = truncate_middle_out(text, max_tokens=max_tokens)
+        if was_truncated:
+            truncated_text += f"\n...[truncated at {max_bytes} bytes]"
+        return truncated_text, was_truncated, min(len(raw_bytes), max_bytes), total_lines
+
+    lo = max(1, start_line or 1)
+    hi = min(total_lines, end_line if end_line is not None else total_lines)
+    if total_lines == 0 or lo > total_lines:
+        msg = f"(file has {total_lines} lines; requested range {lo}-{hi} is empty)"
+        return msg, False, 0, total_lines
+
+    selected = all_lines[lo - 1 : hi]
+    numbered = "\n".join(f"{idx}: {line}" for idx, line in enumerate(selected, start=lo))
+    header = f"[Lines {lo}-{hi} of {total_lines}]\n"
+    combined = header + numbered
+    encoded = combined.encode("utf-8")
+    if len(encoded) > max_bytes:
+        max_tokens = max(1, max_bytes // APPROX_BYTES_PER_TOKEN)
+        combined, _ = truncate_middle_out(combined, max_tokens=max_tokens)
+        return combined, True, max_bytes, total_lines
+    return combined, False, len(encoded), total_lines
 
 
 def _list_dir_sync(target: Path, max_entries: int) -> tuple[list[str], bool]:
@@ -159,6 +190,59 @@ def _write_file_sync(target: Path, content: str, rel_posix: str) -> tuple[str, s
     return kind, diff
 
 
+_UNICODE_PUNCT_TRANS = str.maketrans(
+    {
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201a": "'",
+        "\u201b": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u201e": '"',
+        "\u201f": '"',
+        "\u2010": "-",
+        "\u2011": "-",
+        "\u2012": "-",
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u2015": "-",
+        "\u2212": "-",
+        "\u00a0": " ",
+        "\u2002": " ",
+        "\u2003": " ",
+        "\u2009": " ",
+        "\u202f": " ",
+    }
+)
+
+
+def _normalize_line_unicode(line: str) -> str:
+    return line.strip().translate(_UNICODE_PUNCT_TRANS)
+
+
+def _find_line_span_matches(
+    file_lines: list[str],
+    pattern_lines: list[str],
+    normalizer: Any,
+) -> list[tuple[int, int]]:
+    """Find all non-overlapping ``(start_idx, end_idx)`` line spans matching ``pattern_lines``."""
+    p_len = len(pattern_lines)
+    if p_len == 0 or p_len > len(file_lines):
+        return []
+    norm_pat = [normalizer(line) for line in pattern_lines]
+    norm_file = [normalizer(line) for line in file_lines]
+    matches: list[tuple[int, int]] = []
+    idx = 0
+    limit = len(file_lines) - p_len
+    while idx <= limit:
+        if norm_file[idx : idx + p_len] == norm_pat:
+            matches.append((idx, idx + p_len))
+            idx += p_len
+        else:
+            idx += 1
+    return matches
+
+
 def _apply_patch_sync(
     target: Path,
     old_text: str,
@@ -167,22 +251,68 @@ def _apply_patch_sync(
     rel_posix: str,
 ) -> tuple[str | None, int, str]:
     original = target.read_text(encoding="utf-8")
-    occurrences = original.count(old_text)
-    if occurrences == 0:
-        return f"Patch failed: 'old_text' not found in '{rel_posix}'.", 0, ""
-    if occurrences > 1 and not replace_all:
-        return (
-            f"Patch failed: 'old_text' matched {occurrences} times in '{rel_posix}' "
-            "(set replace_all=true to replace all occurrences).",
-            0,
-            "",
-        )
 
-    updated = (
-        original.replace(old_text, new_text)
-        if replace_all
-        else original.replace(old_text, new_text, 1)
-    )
+    # Tier 1: Exact substring match (fast path)
+    occurrences = original.count(old_text)
+    if occurrences > 0:
+        if occurrences > 1 and not replace_all:
+            return (
+                f"Patch failed: 'old_text' matched {occurrences} times in '{rel_posix}' "
+                "(set replace_all=true to replace all occurrences).",
+                0,
+                "",
+            )
+        updated = (
+            original.replace(old_text, new_text)
+            if replace_all
+            else original.replace(old_text, new_text, 1)
+        )
+        replacements = occurrences if replace_all else 1
+    else:
+        # Tiers 2-4 (official Codex seek_sequence fallback):
+        # rstrip whitespace -> strip whitespace -> Unicode punctuation normalization
+        file_lines = original.splitlines(keepends=True)
+        old_lines = old_text.splitlines()
+        new_lines = new_text.splitlines()
+        eol = "\r\n" if "\r\n" in original else "\n"
+        had_trailing_nl = original.endswith(("\n", "\r\n"))
+
+        spans: list[tuple[int, int]] = []
+        for normalizer in (
+            lambda s: s.rstrip("\r\n").rstrip(),
+            lambda s: s.strip(),
+            _normalize_line_unicode,
+        ):
+            spans = _find_line_span_matches(file_lines, old_lines, normalizer)
+            if spans:
+                break
+
+        if not spans:
+            return f"Patch failed: 'old_text' not found in '{rel_posix}'.", 0, ""
+        if len(spans) > 1 and not replace_all:
+            return (
+                f"Patch failed: 'old_text' matched {len(spans)} times in '{rel_posix}' "
+                "(set replace_all=true to replace all occurrences).",
+                0,
+                "",
+            )
+
+        target_spans = spans if replace_all else spans[:1]
+        out_lines = list(file_lines)
+        for start, end in reversed(target_spans):
+            # Preserve line ending on the last line of the replacement block
+            block_had_nl = out_lines[end - 1].endswith(("\n", "\r\n")) if end > start else True
+            replacement_lines = [
+                f"{line}{eol}" if (i < len(new_lines) - 1 or block_had_nl) else line
+                for i, line in enumerate(new_lines)
+            ]
+            out_lines[start:end] = replacement_lines
+
+        updated = "".join(out_lines)
+        if had_trailing_nl and updated and not updated.endswith(("\n", "\r\n")):
+            updated += eol
+        replacements = len(target_spans)
+
     target.write_text(updated, encoding="utf-8")
     diff = "".join(
         difflib.unified_diff(
@@ -192,7 +322,6 @@ def _apply_patch_sync(
             tofile=f"b/{rel_posix}",
         )
     )
-    replacements = occurrences if replace_all else 1
     return None, replacements, diff
 
 
@@ -200,7 +329,10 @@ class ReadFileTool:
     """Safely reads UTF-8 text files inside the workspace root."""
 
     name: str = "read_file"
-    description: str = "Read UTF-8 text content of a file inside the workspace."
+    description: str = (
+        "Read UTF-8 text content of a file inside the workspace. "
+        "Optionally pass 1-indexed start_line/end_line to read a specific slice with line numbers."
+    )
     is_mutating: bool = False
 
     def __init__(self, config: CodexConfig | None = None) -> None:
@@ -213,6 +345,16 @@ class ReadFileTool:
                 "path": {
                     "type": "string",
                     "description": "Path to the file to read (must stay inside workspace).",
+                },
+                "start_line": {
+                    "type": "integer",
+                    "description": "Optional 1-indexed starting line number.",
+                    "minimum": 1,
+                },
+                "end_line": {
+                    "type": "integer",
+                    "description": "Optional 1-indexed inclusive ending line number.",
+                    "minimum": 1,
                 },
                 "max_bytes": {
                     "type": "integer",
@@ -230,6 +372,30 @@ class ReadFileTool:
         if not isinstance(raw_path, str) or not raw_path.strip():
             return ToolResult(
                 output="Invalid argument 'path': expected a non-empty string.",
+                is_error=True,
+            )
+
+        raw_start = arguments.get("start_line")
+        if raw_start is not None and (
+            isinstance(raw_start, bool) or not isinstance(raw_start, int) or raw_start < 1
+        ):
+            return ToolResult(
+                output="Invalid argument 'start_line': expected a positive integer.",
+                is_error=True,
+            )
+
+        raw_end = arguments.get("end_line")
+        if raw_end is not None and (
+            isinstance(raw_end, bool) or not isinstance(raw_end, int) or raw_end < 1
+        ):
+            return ToolResult(
+                output="Invalid argument 'end_line': expected a positive integer.",
+                is_error=True,
+            )
+
+        if raw_start is not None and raw_end is not None and raw_end < raw_start:
+            return ToolResult(
+                output="Invalid line range: 'end_line' must be >= 'start_line'.",
                 is_error=True,
             )
 
@@ -257,22 +423,23 @@ class ReadFileTool:
             return ToolResult(output=f"Path is not a file: {raw_path}", is_error=True)
 
         try:
-            raw_bytes, truncated = await asyncio.to_thread(
-                _read_file_bytes_sync, target, raw_max_bytes
+            text, truncated, bytes_read, total_lines = await asyncio.to_thread(
+                _read_file_lines_sync,
+                target,
+                start_line=raw_start,
+                end_line=raw_end,
+                max_bytes=raw_max_bytes,
             )
         except OSError as exc:
             return ToolResult(output=f"Failed to read '{raw_path}': {exc}", is_error=True)
-
-        text = raw_bytes.decode("utf-8", errors="replace")
-        if truncated:
-            text += f"\n...[truncated at {raw_max_bytes} bytes]"
 
         return ToolResult(
             output=text,
             is_error=False,
             metadata={
                 "path": _relative_posix(target, guard.workspace_root),
-                "bytes_read": len(raw_bytes),
+                "bytes_read": bytes_read,
+                "total_lines": total_lines,
                 "truncated": truncated,
             },
         )

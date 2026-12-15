@@ -5,15 +5,23 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import platform
+import sys
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
-from codex_core.compaction import ContextCompactor
+from codex_core.compaction import (
+    DEFAULT_MAX_TOOL_OUTPUT_TOKENS,
+    ContextCompactor,
+    is_context_overflow_error,
+    truncate_middle_out,
+)
 from codex_core.config_loader import load_config
 from codex_core.execpolicy import ExecPolicyEngine
+from codex_core.fake_provider import FakeModelProvider
 from codex_core.instructions import load_agents_instructions
 from codex_core.interfaces import ApprovalGate, ModelProvider, ToolResult
 from codex_core.process import run_command_bounded
@@ -98,7 +106,18 @@ def _normalize_workspace_key(cwd: str | Path) -> str:
     return os.path.normcase(os.path.realpath(cwd))
 
 
-_PROGRESS_UPDATE_GUIDANCE = (
+_CODEX_AGENT_GUIDANCE = (
+    "Engineering & execution discipline:\n"
+    "- Keep working autonomously until the user's request is completely solved and verified "
+    "before ending your turn. Do not guess file contents, APIs, or test results — "
+    "inspect and verify.\n"
+    "- Use `read_file` with `start_line`/`end_line` for large files, `list_dir` and `grep_search` "
+    "to explore, and issue independent read-only calls in parallel.\n"
+    "- Prefer `apply_patch` for targeted edits to existing files and `write_file` for new files. "
+    "Do not re-read a file immediately after `write_file` or `apply_patch` succeeded.\n"
+    "- After making changes, run targeted checks/tests to verify they work. If a tool call or "
+    "command fails, read the exact error and fix the root cause instead of repeating the call.\n"
+    "- Always use shell commands compatible with the current OS/shell shown above.\n\n"
     "Communication & progress updates:\n"
     "- Before starting a group of tool calls (especially before creating/editing files or "
     "running commands), write a brief 1-2 sentence progress update summarizing what you just "
@@ -111,12 +130,19 @@ _PROGRESS_UPDATE_GUIDANCE = (
 )
 
 
+def _runtime_environment_summary() -> str:
+    os_name = platform.system() or sys.platform
+    shell_hint = "cmd.exe / PowerShell (Windows)" if sys.platform == "win32" else "POSIX sh"
+    return f"OS: {os_name} ({platform.machine() or 'unknown'}) | Shell: {shell_hint}"
+
+
 def _build_system_prompt(cwd: str, instructions: str) -> str:
-    """Assemble the initial system prompt with workspace context and AGENTS.md instructions."""
+    """Assemble the initial system prompt with workspace, OS/shell context, and AGENTS.md."""
     base = (
         f"You are Codex, a software engineering agent.\n"
-        f"Workspace: {cwd}\n\n"
-        f"{_PROGRESS_UPDATE_GUIDANCE}"
+        f"Workspace: {cwd}\n"
+        f"Environment: {_runtime_environment_summary()}\n\n"
+        f"{_CODEX_AGENT_GUIDANCE}"
     )
     stripped = instructions.strip()
     if stripped:
@@ -442,6 +468,7 @@ class CodexEngine:
         self._pending_steers: dict[tuple[str, str], list[list[InputItem]]] = {}
         self._idempotency: dict[tuple[str, str], Turn] = {}
         self._thread_messages: dict[str, list[dict[str, Any]]] = {}
+        self._thread_last_usage: dict[str, tuple[int, int]] = {}
         self._thread_body_parts: dict[str, list[str]] = {}
 
         self._thread_configs: dict[str, CodexConfig] = {}
@@ -1561,11 +1588,18 @@ class CodexEngine:
             on_event=on_event,
         )
 
+        # Official Codex double-truncation safety net: full output is persisted in JSONL above,
+        # while in-memory conversation history caps each tool output to 10k tokens (head+tail)
+        # so a single verbose build/test cannot blow the context window.
+        history_output, _ = truncate_middle_out(
+            result.output,
+            max_tokens=DEFAULT_MAX_TOOL_OUTPUT_TOKENS,
+        )
         return item, {
             "role": "tool",
             "tool_call_id": tool_call_id,
             "name": tool_name,
-            "content": result.output,
+            "content": history_output,
         }
 
     async def _drain_pending_steers(
@@ -1781,6 +1815,41 @@ class CodexEngine:
                     base_limit * effective_max_goal_rounds if goal_mode_active else base_limit
                 )
 
+            async def _run_compaction_step() -> None:
+                # Use LLM handoff compaction for real providers; keep FakeModelProvider
+                # deterministic so scripted unit-test responses are never consumed unexpectedly.
+                llm_provider = None if isinstance(provider, FakeModelProvider) else provider
+                compacted_messages, compaction_item = await self._compactor.compact(
+                    messages,
+                    provider=llm_provider,
+                    model=thread.model if llm_provider is not None else None,
+                )
+                messages[:] = compacted_messages
+                self._thread_last_usage.pop(thread.id, None)
+                await self._emit(
+                    thread,
+                    ItemStartedEvent(
+                        thread_id=thread.id,
+                        turn_id=turn.id,
+                        item=compaction_item.model_copy(
+                            update={"status": ItemStatus.IN_PROGRESS},
+                            deep=True,
+                        ),
+                    ),
+                    on_event=on_event,
+                )
+                turn.items.append(compaction_item)
+                await self._emit(
+                    thread,
+                    ItemCompletedEvent(
+                        thread_id=thread.id,
+                        turn_id=turn.id,
+                        item=compaction_item.model_copy(deep=True),
+                    ),
+                    fsync=True,
+                    on_event=on_event,
+                )
+
             iteration = 0
             hit_iteration_limit = False
             while True:
@@ -1788,139 +1857,150 @@ class CodexEngine:
                     hit_iteration_limit = True
                     break
                 iteration += 1
-                if self._compactor.should_compact(messages, cfg, provider_id=thread.provider):
-                    compacted_messages, compaction_item = await self._compactor.compact(messages)
-                    messages[:] = compacted_messages
-                    await self._emit(
-                        thread,
-                        ItemStartedEvent(
-                            thread_id=thread.id,
-                            turn_id=turn.id,
-                            item=compaction_item.model_copy(
-                                update={"status": ItemStatus.IN_PROGRESS},
-                                deep=True,
-                            ),
-                        ),
-                        on_event=on_event,
-                    )
-                    turn.items.append(compaction_item)
-                    await self._emit(
-                        thread,
-                        ItemCompletedEvent(
-                            thread_id=thread.id,
-                            turn_id=turn.id,
-                            item=compaction_item.model_copy(deep=True),
-                        ),
-                        fsync=True,
-                        on_event=on_event,
-                    )
 
-                reasoning_item: ReasoningItem | None = None
-                reasoning_parts: list[str] = []
-                agent_item: AgentMessageItem | None = None
-                text_parts: list[str] = []
-                tool_calls: list[dict[str, Any]] = []
-                partial_text = ""
-
-                request_messages = list(messages)
-                if turn.mode == WorkMode.PLAN:
-                    request_messages = _inject_system_instruction(
-                        request_messages, _PLAN_MODE_INSTRUCTION
-                    )
-                if output_schema is not None:
-                    request_messages = _inject_output_schema_instruction(
-                        request_messages, output_schema
-                    )
-
-                stream = provider.stream(
-                    model=thread.model,
-                    messages=request_messages,
-                    tools=tool_schemas,
-                    reasoning_effort=cfg.model_reasoning_effort.value,
+                last_usage_entry = self._thread_last_usage.get(thread.id)
+                last_reported_tokens = last_usage_entry[0] if last_usage_entry else None
+                msgs_since_report = (
+                    messages[last_usage_entry[1] :] if last_usage_entry else None
                 )
+                compacted_this_step = False
+                if self._compactor.should_compact(
+                    messages,
+                    cfg,
+                    provider_id=thread.provider,
+                    last_reported_input_tokens=last_reported_tokens,
+                    messages_since_report=msgs_since_report,
+                ):
+                    await _run_compaction_step()
+                    compacted_this_step = True
 
-                async for chunk in stream:
-                    if chunk.reasoning_delta:
-                        if reasoning_item is None:
-                            reasoning_item = ReasoningItem(
-                                summary="",
-                                status=ItemStatus.IN_PROGRESS,
-                            )
-                            await self._emit(
-                                thread,
-                                ItemStartedEvent(
-                                    thread_id=thread.id,
-                                    turn_id=turn.id,
-                                    item=reasoning_item.model_copy(deep=True),
-                                ),
-                                on_event=on_event,
-                            )
-                        reasoning_parts.append(chunk.reasoning_delta)
-                        await self._emit(
-                            thread,
-                            ItemDeltaEvent(
-                                thread_id=thread.id,
-                                turn_id=turn.id,
-                                item_id=reasoning_item.id,
-                                field="summary",
-                                delta=chunk.reasoning_delta,
-                            ),
-                            on_event=on_event,
+                while True:
+                    reasoning_item: ReasoningItem | None = None
+                    reasoning_parts: list[str] = []
+                    agent_item: AgentMessageItem | None = None
+                    text_parts: list[str] = []
+                    tool_calls: list[dict[str, Any]] = []
+                    partial_text = ""
+
+                    request_messages = list(messages)
+                    if turn.mode == WorkMode.PLAN:
+                        request_messages = _inject_system_instruction(
+                            request_messages, _PLAN_MODE_INSTRUCTION
+                        )
+                    if output_schema is not None:
+                        request_messages = _inject_output_schema_instruction(
+                            request_messages, output_schema
                         )
 
-                    if chunk.text_delta:
-                        if reasoning_item is not None:
-                            reasoning_item.summary = "".join(reasoning_parts)
-                            reasoning_item.status = ItemStatus.COMPLETED
-                            turn.items.append(reasoning_item)
-                            await self._emit(
-                                thread,
-                                ItemCompletedEvent(
-                                    thread_id=thread.id,
-                                    turn_id=turn.id,
-                                    item=reasoning_item.model_copy(deep=True),
-                                ),
-                                on_event=on_event,
-                            )
-                            reasoning_item = None
-                            reasoning_parts = []
-
-                        if agent_item is None:
-                            agent_item = AgentMessageItem(
-                                text="",
-                                status=ItemStatus.IN_PROGRESS,
-                            )
-                            await self._emit(
-                                thread,
-                                ItemStartedEvent(
-                                    thread_id=thread.id,
-                                    turn_id=turn.id,
-                                    item=agent_item.model_copy(deep=True),
-                                ),
-                                on_event=on_event,
-                            )
-                        text_parts.append(chunk.text_delta)
-                        partial_text = "".join(text_parts)
-                        await self._emit(
-                            thread,
-                            ItemDeltaEvent(
-                                thread_id=thread.id,
-                                turn_id=turn.id,
-                                item_id=agent_item.id,
-                                field="text",
-                                delta=chunk.text_delta,
-                            ),
-                            on_event=on_event,
+                    try:
+                        stream = provider.stream(
+                            model=thread.model,
+                            messages=request_messages,
+                            tools=tool_schemas,
+                            reasoning_effort=cfg.model_reasoning_effort.value,
                         )
 
-                    if chunk.tool_calls:
-                        tool_calls.extend(chunk.tool_calls)
+                        async for chunk in stream:
+                            if chunk.reasoning_delta:
+                                if reasoning_item is None:
+                                    reasoning_item = ReasoningItem(
+                                        summary="",
+                                        status=ItemStatus.IN_PROGRESS,
+                                    )
+                                    await self._emit(
+                                        thread,
+                                        ItemStartedEvent(
+                                            thread_id=thread.id,
+                                            turn_id=turn.id,
+                                            item=reasoning_item.model_copy(deep=True),
+                                        ),
+                                        on_event=on_event,
+                                    )
+                                reasoning_parts.append(chunk.reasoning_delta)
+                                await self._emit(
+                                    thread,
+                                    ItemDeltaEvent(
+                                        thread_id=thread.id,
+                                        turn_id=turn.id,
+                                        item_id=reasoning_item.id,
+                                        field="summary",
+                                        delta=chunk.reasoning_delta,
+                                    ),
+                                    on_event=on_event,
+                                )
 
-                    if chunk.usage is not None:
-                        total_usage.input_tokens += chunk.usage.input_tokens
-                        total_usage.cached_input_tokens += chunk.usage.cached_input_tokens
-                        total_usage.output_tokens += chunk.usage.output_tokens
-                        total_usage.reasoning_tokens += chunk.usage.reasoning_tokens
+                            if chunk.text_delta:
+                                if reasoning_item is not None:
+                                    reasoning_item.summary = "".join(reasoning_parts)
+                                    reasoning_item.status = ItemStatus.COMPLETED
+                                    turn.items.append(reasoning_item)
+                                    await self._emit(
+                                        thread,
+                                        ItemCompletedEvent(
+                                            thread_id=thread.id,
+                                            turn_id=turn.id,
+                                            item=reasoning_item.model_copy(deep=True),
+                                        ),
+                                        on_event=on_event,
+                                    )
+                                    reasoning_item = None
+                                    reasoning_parts = []
+
+                                if agent_item is None:
+                                    agent_item = AgentMessageItem(
+                                        text="",
+                                        status=ItemStatus.IN_PROGRESS,
+                                    )
+                                    await self._emit(
+                                        thread,
+                                        ItemStartedEvent(
+                                            thread_id=thread.id,
+                                            turn_id=turn.id,
+                                            item=agent_item.model_copy(deep=True),
+                                        ),
+                                        on_event=on_event,
+                                    )
+                                text_parts.append(chunk.text_delta)
+                                partial_text = "".join(text_parts)
+                                await self._emit(
+                                    thread,
+                                    ItemDeltaEvent(
+                                        thread_id=thread.id,
+                                        turn_id=turn.id,
+                                        item_id=agent_item.id,
+                                        field="text",
+                                        delta=chunk.text_delta,
+                                    ),
+                                    on_event=on_event,
+                                )
+
+                            if chunk.tool_calls:
+                                tool_calls.extend(chunk.tool_calls)
+
+                            if chunk.usage is not None:
+                                total_usage.input_tokens += chunk.usage.input_tokens
+                                total_usage.cached_input_tokens += chunk.usage.cached_input_tokens
+                                total_usage.output_tokens += chunk.usage.output_tokens
+                                total_usage.reasoning_tokens += chunk.usage.reasoning_tokens
+                                if chunk.usage.input_tokens > 0:
+                                    self._thread_last_usage[thread.id] = (
+                                        chunk.usage.input_tokens,
+                                        len(messages),
+                                    )
+                        break
+                    except Exception as exc:
+                        # Official Codex one-shot ContextWindowExceeded recovery
+                        if (
+                            not compacted_this_step
+                            and not text_parts
+                            and not tool_calls
+                            and is_context_overflow_error(exc)
+                            and len(messages) > 2
+                        ):
+                            await _run_compaction_step()
+                            compacted_this_step = True
+                            continue
+                        raise
 
                 if reasoning_item is not None:
                     reasoning_item.summary = "".join(reasoning_parts)
