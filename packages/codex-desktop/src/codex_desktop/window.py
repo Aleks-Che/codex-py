@@ -537,6 +537,7 @@ class CodexMainWindow(QMainWindow):
         """Open the native API Provider & Settings dialog and apply accepted changes live."""
         dialog = SettingsDialog(
             self._controller.config,
+            cwd=self._active_workspace_cwd(),
             initial_tab=initial_tab,
             parent=self,
         )

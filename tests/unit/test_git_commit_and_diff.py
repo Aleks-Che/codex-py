@@ -17,10 +17,13 @@ from PySide6.QtWidgets import QApplication
 
 from codex_core import (
     COMMIT_PROMPT_PRESETS,
+    CodexEngine,
     CommitMessage,
     DiffLineType,
     GitCommitError,
+    JsonlRolloutStore,
     ModelChunk,
+    ToolRegistry,
     apply_branch_tag,
     cluster_indices_to_blocks,
     count_diff_line_stats,
@@ -37,7 +40,7 @@ from codex_core import (
 )
 from codex_desktop.widgets.diff_viewer import DiffViewMode, NativeDiffPanelWidget
 from codex_desktop.widgets.settings_dialog import SettingsDialog
-from codex_protocol import CodexConfig, CommitConfig, FileChangeEntry
+from codex_protocol import CodexConfig, CommitConfig, FileChangeEntry, TextInput
 
 
 def _ensure_qapp() -> QApplication:
@@ -234,17 +237,40 @@ def test_commit_config_toml_roundtrip_and_settings_dialog_tab(tmp_path: Path) ->
     app = _ensure_qapp()
     codex_home = tmp_path / "codex_home"
 
-    dialog = SettingsDialog(CodexConfig())
+    dialog = SettingsDialog(CodexConfig(), cwd=tmp_path, skills_home=codex_home)
     try:
-        assert dialog.tabs.count() == 3
+        assert dialog.tabs.count() == 4
         assert dialog.tabs.tabText(2) == "Commit Prompts"
+        assert dialog.tabs.tabText(3) == "Skills"
 
         dialog.commit_language_combo.setCurrentText("English")
         dialog._apply_commit_preset("git_flow")
         dialog.commit_include_branch_checkbox.setChecked(True)
         dialog.commit_branch_summary_checkbox.setChecked(True)
         dialog.commit_branch_description_checkbox.setChecked(True)
+
+        # Verify Skills tab: built-ins listed, auto-commit unchecked by default, toggle + CRUD.
+        assert dialog.select_skill("auto-commit")
+        assert "auto-commit" in dialog.result_config().disabled_skills
+        assert dialog.set_skill_enabled("auto-commit", True)
+        assert "auto-commit" not in dialog.result_config().disabled_skills
+
+        # Create a new custom user skill via UI.
+        dialog.add_skill_button.click()
+        dialog.skill_name_edit.setText("release-notes")
+        dialog.skill_description_edit.setText("Generate concise release notes")
+        dialog.skill_always_apply_checkbox.setChecked(True)
+        dialog.skill_body_edit.setPlainText("Summarize user-facing changes by category.")
+        dialog.save_skill_button.click()
         app.processEvents()
+        assert (codex_home / "skills" / "release-notes" / "SKILL.md").is_file()
+        assert dialog.select_skill("release-notes")
+        assert dialog.delete_skill_button.isEnabled()
+
+        # Delete the custom user skill via UI.
+        dialog.delete_skill_button.click()
+        app.processEvents()
+        assert not (codex_home / "skills" / "release-notes").exists()
 
         result_cfg = dialog.result_config()
         assert result_cfg.commit.language == "English"
@@ -253,6 +279,7 @@ def test_commit_config_toml_roundtrip_and_settings_dialog_tab(tmp_path: Path) ->
         assert result_cfg.commit.include_branch_name is True
         assert result_cfg.commit.branch_in_summary is True
         assert result_cfg.commit.branch_in_description is True
+        assert "auto-commit" not in result_cfg.disabled_skills
     finally:
         dialog.close()
         app.processEvents()
@@ -260,6 +287,7 @@ def test_commit_config_toml_roundtrip_and_settings_dialog_tab(tmp_path: Path) ->
     save_user_config(result_cfg, home=codex_home)
     reloaded = load_config(cwd=tmp_path, home=codex_home).config
     assert reloaded.commit == result_cfg.commit
+    assert reloaded.disabled_skills == []
 
 
 async def test_native_diff_panel_minimap_stats_autoscroll_and_commit_signals() -> None:
@@ -342,3 +370,59 @@ async def test_native_diff_panel_minimap_stats_autoscroll_and_commit_signals() -
     finally:
         widget.close()
         app.processEvents()
+
+
+async def test_engine_injects_enabled_skills_and_auto_commit_toggle(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    # 1) Default config disables auto-commit; /code-review triggers on-demand body injection.
+    default_cfg = CodexConfig()
+    provider_default = _FakeCommitProvider("Reviewed OK.")
+    engine_default = CodexEngine(
+        provider=provider_default,
+        store=JsonlRolloutStore(sessions_dir=tmp_path / "sessions_default"),
+        tools=ToolRegistry.default(config=default_cfg),
+        config=default_cfg,
+    )
+    t1 = await engine_default.start_thread(cwd=str(workspace), provider="fake-commit")
+    await engine_default.run_turn(
+        thread_id=t1.id,
+        inputs=[TextInput(text="Please run /code-review on recent changes")],
+    )
+    sys_default = "\n".join(
+        str(m.get("content", ""))
+        for m in provider_default.calls[0]["messages"]
+        if m.get("role") == "system"
+    )
+    assert "# Available Skills" in sys_default
+    assert '<active_skill name="code-review">' in sys_default
+    assert '<active_skill name="auto-commit">' not in sys_default
+    assert "- auto-commit:" not in sys_default
+
+    # 2) Enabling auto-commit injects <active_skill name="auto-commit"> automatically with
+    #    the user's configured commit language & prompt preferences.
+    enabled_cfg = CodexConfig(
+        disabled_skills=[],
+        commit=CommitConfig(language="Русский", include_branch_name=True),
+    )
+    provider_auto = _FakeCommitProvider("Done and committed.")
+    engine_auto = CodexEngine(
+        provider=provider_auto,
+        store=JsonlRolloutStore(sessions_dir=tmp_path / "sessions_auto"),
+        tools=ToolRegistry.default(config=enabled_cfg),
+        config=enabled_cfg,
+    )
+    t2 = await engine_auto.start_thread(cwd=str(workspace), provider="fake-commit")
+    await engine_auto.run_turn(
+        thread_id=t2.id,
+        inputs=[TextInput(text="Fix typo in README")],
+    )
+    sys_auto = "\n".join(
+        str(m.get("content", ""))
+        for m in provider_auto.calls[0]["messages"]
+        if m.get("role") == "system"
+    )
+    assert '<active_skill name="auto-commit">' in sys_auto
+    assert "Language: Русский" in sys_auto
+    assert "Include `[<branch>]` tag" in sys_auto

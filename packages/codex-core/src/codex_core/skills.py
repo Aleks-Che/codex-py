@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import shutil
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,11 +19,12 @@ from codex_core.paths import get_codex_home
 
 logger = logging.getLogger(__name__)
 
-SkillScope = Literal["project", "user", "plugin"]
+SkillScope = Literal["builtin", "project", "user", "plugin"]
 
 SKILL_FILENAME = "SKILL.md"
 _KEY_VALUE_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$")
 _BLOCK_SCALAR_RE = re.compile(r"^([>|])[0-9]*[-+]?$")
+_VALID_SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 
 @dataclass(slots=True)
@@ -31,6 +35,109 @@ class SkillMetadata:
     description: str
     path: Path
     scope: SkillScope
+    always_apply: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class BuiltinSkillSpec:
+    """Built-in skill bundled with codex-py (toggleable and overridable by user skills)."""
+
+    name: str
+    description: str
+    body: str
+    always_apply: bool = False
+    default_enabled: bool = True
+
+
+BUILTIN_SKILLS: dict[str, BuiltinSkillSpec] = {
+    "auto-commit": BuiltinSkillSpec(
+        name="auto-commit",
+        description=(
+            "Automatically stage and commit verified changes in Git using clean commit messages "
+            "(disabled by default; enable in Settings -> Skills)."
+        ),
+        body=(
+            "When you finish implementing and verifying code changes inside a Git repository, "
+            "automatically create a clean Git commit:\n"
+            "1. Run `git status --short` and `git diff --stat` to verify only intended files "
+            "changed and no secrets, temp files, or unrelated edits are included.\n"
+            "2. Stage only the relevant files (never `git add` untracked secrets or build noise).\n"
+            "3. Write a commit message strictly backed by the actual diff:\n"
+            "   - Single-line summary (<= 72 chars, no trailing period).\n"
+            "   - Concise bullet-point description explaining what changed and why.\n"
+            "   - Never invent tests, issue numbers, or changes absent from the diff.\n"
+            "4. Run `git commit` and report the resulting short commit hash in your final summary."
+        ),
+        always_apply=True,
+        default_enabled=False,
+    ),
+    "code-review": BuiltinSkillSpec(
+        name="code-review",
+        description=(
+            "Review diffs and code changes for bugs, edge cases, security risks, and missing tests."
+        ),
+        body=(
+            "Perform a rigorous code review of the requested changes or current `git diff`:\n"
+            "1. Inspect the diff and surrounding code before commenting.\n"
+            "2. Prioritize real issues: correctness bugs, regressions, race conditions, security "
+            "flaws, and missing edge-case tests.\n"
+            "3. Cite exact `path:line` references for every finding and propose concrete fixes.\n"
+            "4. Skip stylistic nitpicks unless they affect readability or violate project lint."
+        ),
+        always_apply=False,
+        default_enabled=True,
+    ),
+    "git-conflict-resolver": BuiltinSkillSpec(
+        name="git-conflict-resolver",
+        description=(
+            "Resolve Git merge/rebase conflicts while preserving independent changes from both "
+            "sides."
+        ),
+        body=(
+            "When resolving Git merge or rebase conflicts:\n"
+            "1. Inspect `git status` and examine every conflicted file (base, ours, theirs).\n"
+            "2. Preserve independent changes from both sides and all unchanged lines.\n"
+            "3. Combine overlapping edits accurately without introducing unrelated modifications.\n"
+            "4. Ensure zero conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`) remain.\n"
+            "5. Run linters/tests after resolving to verify the merged result."
+        ),
+        always_apply=False,
+        default_enabled=True,
+    ),
+    "debug-root-cause": BuiltinSkillSpec(
+        name="debug-root-cause",
+        description=(
+            "Systematically reproduce bugs, isolate root causes from evidence, fix minimally, "
+            "and add regression tests."
+        ),
+        body=(
+            "Follow a strict root-cause debugging workflow:\n"
+            "1. Reproduce the failure first with a targeted command or failing test.\n"
+            "2. Read exact tracebacks, logs, and relevant code paths — never guess.\n"
+            "3. Fix the underlying root cause cleanly rather than patching symptoms.\n"
+            "4. Add or update a regression test proving the fix and re-run checks."
+        ),
+        always_apply=False,
+        default_enabled=True,
+    ),
+    "skill-creator": BuiltinSkillSpec(
+        name="skill-creator",
+        description=(
+            "Create or update reusable codex-py SKILL.md skills with valid YAML frontmatter."
+        ),
+        body=(
+            "To create a new reusable skill for codex-py:\n"
+            "1. Choose a lowercase kebab-case slug name (e.g. `my-skill`).\n"
+            "2. Save it to `~/.codex-py/skills/<name>/SKILL.md` (user-global) or "
+            "`<project>/.agents/skills/<name>/SKILL.md` (project-scoped).\n"
+            "3. Start the file with YAML frontmatter containing `name`, `description`, and "
+            "optionally `always_apply: true` if it should inject automatically whenever enabled.\n"
+            "4. Keep the markdown body concise, actionable, and focused on repeatable steps."
+        ),
+        always_apply=False,
+        default_enabled=True,
+    ),
+}
 
 
 @dataclass(slots=True)
@@ -189,6 +296,20 @@ def _read_frontmatter_lines(path: Path) -> list[str]:
     raise ValueError(f"Skill file {path} has unterminated YAML frontmatter")
 
 
+def _parse_skill_header(path: Path) -> tuple[str, str, bool]:
+    fm_lines = _read_frontmatter_lines(path)
+    fields = _parse_frontmatter_mapping(fm_lines)
+    name = fields.get("name", "").strip()
+    description = fields.get("description", "").strip()
+    if not name or not description:
+        raise ValueError(
+            f"Skill frontmatter in {path} must define non-empty 'name' and 'description'"
+        )
+    raw_always = fields.get("always_apply", "").strip().lower()
+    always_apply = raw_always in {"true", "yes", "1", "on"}
+    return name, description, always_apply
+
+
 def parse_skill_frontmatter(path: Path) -> tuple[str, str]:
     """Parse ``name`` and ``description`` from a ``SKILL.md`` YAML frontmatter header.
 
@@ -199,14 +320,7 @@ def parse_skill_frontmatter(path: Path) -> tuple[str, str]:
     Raises ``ValueError`` if frontmatter is missing/unterminated or if ``name`` or
     ``description`` is missing or empty.
     """
-    fm_lines = _read_frontmatter_lines(path)
-    fields = _parse_frontmatter_mapping(fm_lines)
-    name = fields.get("name", "").strip()
-    description = fields.get("description", "").strip()
-    if not name or not description:
-        raise ValueError(
-            f"Skill frontmatter in {path} must define non-empty 'name' and 'description'"
-        )
+    name, description, _always = _parse_skill_header(path)
     return name, description
 
 
@@ -234,11 +348,14 @@ def discover_skills(
     home: Path | None = None,
     root_markers: Sequence[str] = (".git",),
     extra_dirs: Sequence[tuple[Path, SkillScope]] = (),
+    include_builtins: bool = False,
+    disabled_skills: Sequence[str] = (),
 ) -> list[SkillMetadata]:
     """Discover ``SKILL.md`` metadata with progressive disclosure and scope precedence.
 
     Scans:
-      1. Plugin directories from ``extra_dirs`` (lowest precedence)
+      0. Built-in skills bundled in ``BUILTIN_SKILLS`` (when ``include_builtins=True``)
+      1. Plugin directories from ``extra_dirs``
       2. User skills in ``<home>/skills/*/SKILL.md`` and user ``extra_dirs``
       3. Project skills in ``<dir>/.agents/skills/*/SKILL.md`` walking from project root
          down to ``cwd`` (closer directory overrides parent), plus project ``extra_dirs``
@@ -250,9 +367,20 @@ def discover_skills(
     resolved_home = (home or get_codex_home()).resolve()
     project_root = find_project_root(resolved_cwd, root_markers)
 
+    by_name: dict[str, SkillMetadata] = {}
+    if include_builtins:
+        for spec in BUILTIN_SKILLS.values():
+            by_name[spec.name] = SkillMetadata(
+                name=spec.name,
+                description=spec.description,
+                path=Path(f"<builtin>/{spec.name}/{SKILL_FILENAME}"),
+                scope="builtin",
+                always_apply=spec.always_apply,
+            )
+
     scan_sources: list[tuple[Path, SkillScope]] = []
 
-    # 1. Plugin extra dirs (lowest precedence)
+    # 1. Plugin extra dirs (lowest filesystem precedence)
     for directory, scope in extra_dirs:
         if scope == "plugin":
             scan_sources.append((directory.resolve(), "plugin"))
@@ -270,11 +398,10 @@ def discover_skills(
         if scope == "project":
             scan_sources.append((directory.resolve(), "project"))
 
-    by_name: dict[str, SkillMetadata] = {}
     for skills_root, scope in scan_sources:
         for skill_file in _iter_skill_files(skills_root):
             try:
-                name, description = parse_skill_frontmatter(skill_file)
+                name, description, always_apply = _parse_skill_header(skill_file)
             except (OSError, ValueError) as exc:
                 logger.warning("Skipping invalid skill %s: %s", skill_file, exc)
                 continue
@@ -283,7 +410,13 @@ def discover_skills(
                 description=description,
                 path=skill_file,
                 scope=scope,
+                always_apply=always_apply,
             )
+
+    disabled_set = {item.strip() for item in disabled_skills if item.strip()}
+    if disabled_set:
+        for disabled_name in disabled_set:
+            by_name.pop(disabled_name, None)
 
     return sorted(by_name.values(), key=lambda s: s.name)
 
@@ -360,6 +493,16 @@ def _extract_skill_body(raw_text: str) -> str:
 
 def load_skill_body(skill: SkillMetadata) -> LoadedSkill:
     """Read a skill's full markdown body on demand and detect sibling resource directories."""
+    if skill.scope == "builtin":
+        spec = BUILTIN_SKILLS.get(skill.name)
+        body = spec.body if spec is not None else ""
+        return LoadedSkill(
+            metadata=skill,
+            body=body,
+            scripts_dir=None,
+            references_dir=None,
+        )
+
     raw = skill.path.read_text(encoding="utf-8-sig")
     body = _extract_skill_body(raw)
 
@@ -373,6 +516,67 @@ def load_skill_body(skill: SkillMetadata) -> LoadedSkill:
         scripts_dir=scripts_candidate.resolve() if scripts_candidate.is_dir() else None,
         references_dir=references_candidate.resolve() if references_candidate.is_dir() else None,
     )
+
+
+def save_user_skill(
+    *,
+    name: str,
+    description: str,
+    body: str,
+    always_apply: bool = False,
+    home: Path | None = None,
+) -> Path:
+    """Atomically write a user skill to ``<home>/skills/<name>/SKILL.md``."""
+    slug = name.strip().lower()
+    if not _VALID_SKILL_NAME_RE.match(slug):
+        raise ValueError(
+            "Invalid skill name: use lowercase letters, digits, hyphens, or underscores "
+            "(starting with a letter or digit)."
+        )
+    cleaned_desc = " ".join(description.split()).strip()
+    if not cleaned_desc:
+        raise ValueError("Skill description must be non-empty.")
+
+    resolved_home = (home or get_codex_home()).resolve()
+    skill_dir = resolved_home / "skills" / slug
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    target = skill_dir / SKILL_FILENAME
+
+    fm_lines = [
+        "---",
+        f"name: {json.dumps(slug, ensure_ascii=False)}",
+        f"description: {json.dumps(cleaned_desc, ensure_ascii=False)}",
+    ]
+    if always_apply:
+        fm_lines.append("always_apply: true")
+    fm_lines.append("---")
+    content = "\n".join(fm_lines) + "\n\n" + body.strip() + "\n"
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".skill.", suffix=".tmp", dir=skill_dir)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
+        os.replace(tmp_path, target)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+    return target
+
+
+def delete_user_skill(name: str, *, home: Path | None = None) -> bool:
+    """Delete a user skill directory under ``<home>/skills/<name>`` safely."""
+    slug = name.strip().lower()
+    if not _VALID_SKILL_NAME_RE.match(slug):
+        return False
+    resolved_home = (home or get_codex_home()).resolve()
+    skills_root = (resolved_home / "skills").resolve()
+    target_dir = (skills_root / slug).resolve()
+    if target_dir.parent != skills_root or not target_dir.exists():
+        return False
+    shutil.rmtree(target_dir)
+    return True
 
 
 def match_skills(prompt: str, skills: Sequence[SkillMetadata]) -> list[SkillMetadata]:

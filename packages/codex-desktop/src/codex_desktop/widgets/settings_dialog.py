@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QCloseEvent
@@ -33,10 +34,16 @@ from PySide6.QtWidgets import (
 )
 
 from codex_core import (
+    BUILTIN_SKILLS,
     COMMIT_LANGUAGES,
     COMMIT_PROMPT_PRESETS,
     ProviderProbeResult,
+    SkillMetadata,
+    delete_user_skill,
+    discover_skills,
     has_api_key,
+    load_skill_body,
+    save_user_skill,
     test_provider_connection,
 )
 from codex_protocol import (
@@ -156,16 +163,20 @@ class SettingsDialog(QDialog):
         config: CodexConfig,
         *,
         probe_fn: ProbeFn | None = None,
+        cwd: Path | str | None = None,
+        skills_home: Path | None = None,
         initial_tab: int = 0,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Settings — API Providers & Defaults")
-        self.resize(860, 620)
+        self.setWindowTitle("Settings — API Providers, Skills & Defaults")
+        self.resize(880, 640)
         self.setMinimumSize(740, 520)
 
         self._original_config = config.model_copy(deep=True)
         self._probe_fn: ProbeFn = probe_fn if probe_fn is not None else _default_probe_provider
+        self._skills_cwd: Path = Path(cwd).expanduser() if cwd is not None else Path.cwd()
+        self._skills_home: Path | None = skills_home
 
         self._providers: dict[str, ModelProviderConfig] = {
             pid: cfg.model_copy(deep=True) for pid, cfg in config.model_providers.items()
@@ -173,6 +184,12 @@ class SettingsDialog(QDialog):
         self._new_provider_ids: set[str] = set()
         self._current_provider_id: str | None = None
         self._loading_form: bool = False
+
+        self._disabled_skills: set[str] = set(config.disabled_skills)
+        self._skills_by_name: dict[str, SkillMetadata] = {}
+        self._current_skill_name: str | None = None
+        self._creating_new_skill: bool = False
+        self._loading_skill_form: bool = False
 
         self._pending_keys: dict[str, str] = {}
         self._cleared_keys: set[str] = set()
@@ -186,6 +203,7 @@ class SettingsDialog(QDialog):
         self._populate_provider_list()
         self._sync_default_provider_combo(select_provider=self._original_config.model_provider)
         self._load_general_defaults()
+        self._refresh_skills_list()
 
         initial_provider = self._original_config.model_provider
         if initial_provider in self._providers:
@@ -214,9 +232,11 @@ class SettingsDialog(QDialog):
         self._providers_tab = self._build_providers_tab()
         self._general_tab = self._build_general_tab()
         self._commit_tab = self._build_commit_prompts_tab()
+        self._skills_tab = self._build_skills_tab()
         self.tabs.addTab(self._providers_tab, "API Providers")
         self.tabs.addTab(self._general_tab, "General Defaults")
         self.tabs.addTab(self._commit_tab, "Commit Prompts")
+        self.tabs.addTab(self._skills_tab, "Skills")
 
         self.button_box = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel,
@@ -631,6 +651,108 @@ class SettingsDialog(QDialog):
         layout.addWidget(hint)
         return tab
 
+    def _build_skills_tab(self) -> QWidget:
+        tab = QWidget(self.tabs)
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(8)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal, tab)
+
+        # Left pane: checkable skills list + add/delete buttons
+        left_pane = QWidget(splitter)
+        left_layout = QVBoxLayout(left_pane)
+        left_layout.setContentsMargins(0, 0, 6, 0)
+        left_layout.setSpacing(8)
+
+        list_header = QLabel("Skills (check to enable)", left_pane)
+        list_header.setProperty("secondary", True)
+        left_layout.addWidget(list_header)
+
+        self.skills_list = QListWidget(left_pane)
+        self.skills_list.setObjectName("skillsList")
+        self.skills_list.setMinimumWidth(220)
+        left_layout.addWidget(self.skills_list, stretch=1)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+        self.add_skill_button = QPushButton("+ New Skill", left_pane)
+        self.add_skill_button.setObjectName("addSkillButton")
+        btn_row.addWidget(self.add_skill_button, stretch=1)
+
+        self.delete_skill_button = QPushButton("Delete", left_pane)
+        self.delete_skill_button.setObjectName("deleteSkillButton")
+        self.delete_skill_button.setProperty("role", "danger")
+        btn_row.addWidget(self.delete_skill_button)
+        left_layout.addLayout(btn_row)
+
+        # Right pane: skill editor
+        right_pane = QWidget(splitter)
+        right_layout = QVBoxLayout(right_pane)
+        right_layout.setContentsMargins(8, 2, 4, 4)
+        right_layout.setSpacing(8)
+
+        form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        form.setSpacing(8)
+
+        self.skill_name_edit = QLineEdit(right_pane)
+        self.skill_name_edit.setObjectName("skillNameEdit")
+        self.skill_name_edit.setPlaceholderText("e.g. my-deploy-skill (lowercase kebab-case)")
+        form.addRow("Skill Name:", self.skill_name_edit)
+
+        self.skill_scope_label = QLabel("", right_pane)
+        self.skill_scope_label.setObjectName("skillScopeLabel")
+        self.skill_scope_label.setProperty("muted", True)
+        form.addRow("Source:", self.skill_scope_label)
+
+        self.skill_description_edit = QLineEdit(right_pane)
+        self.skill_description_edit.setObjectName("skillDescriptionEdit")
+        self.skill_description_edit.setPlaceholderText(
+            "Short summary shown to the agent in the skills index"
+        )
+        form.addRow("Description:", self.skill_description_edit)
+
+        self.skill_always_apply_checkbox = QCheckBox(
+            "Always active when enabled (inject automatically without /skill)",
+            right_pane,
+        )
+        self.skill_always_apply_checkbox.setObjectName("skillAlwaysApplyCheckbox")
+        form.addRow("", self.skill_always_apply_checkbox)
+        right_layout.addLayout(form)
+
+        body_label = QLabel("Instructions (SKILL.md body):", right_pane)
+        body_label.setProperty("secondary", True)
+        right_layout.addWidget(body_label)
+
+        self.skill_body_edit = QPlainTextEdit(right_pane)
+        self.skill_body_edit.setObjectName("skillBodyEdit")
+        self.skill_body_edit.setPlaceholderText(
+            "Markdown instructions executed by the agent when this skill is active."
+        )
+        right_layout.addWidget(self.skill_body_edit, stretch=1)
+
+        save_row = QHBoxLayout()
+        save_row.setSpacing(8)
+        self.save_skill_button = QPushButton("Save Skill", right_pane)
+        self.save_skill_button.setObjectName("saveSkillButton")
+        save_row.addWidget(self.save_skill_button)
+
+        self.skill_status_label = QLabel("", right_pane)
+        self.skill_status_label.setObjectName("skillStatusLabel")
+        self.skill_status_label.setWordWrap(True)
+        self.skill_status_label.setProperty("muted", True)
+        save_row.addWidget(self.skill_status_label, stretch=1)
+        right_layout.addLayout(save_row)
+
+        splitter.addWidget(left_pane)
+        splitter.addWidget(right_pane)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 2)
+        splitter.setSizes([250, 580])
+        layout.addWidget(splitter, stretch=1)
+        return tab
+
     def _wire_signals(self) -> None:
         self.provider_list.currentItemChanged.connect(self._on_provider_list_changed)
         self.add_preset_button.clicked.connect(self._on_add_preset_clicked)
@@ -665,6 +787,12 @@ class SettingsDialog(QDialog):
         self.unlimited_iterations_checkbox.toggled.connect(self._on_unlimited_iterations_toggled)
         self.commit_prompt_edit.textChanged.connect(self._sync_commit_preset_buttons)
         self.commit_include_branch_checkbox.toggled.connect(self._on_commit_include_branch_toggled)
+
+        self.skills_list.currentItemChanged.connect(self._on_skill_list_changed)
+        self.skills_list.itemChanged.connect(self._on_skill_item_check_changed)
+        self.add_skill_button.clicked.connect(self._on_add_skill_clicked)
+        self.delete_skill_button.clicked.connect(self._on_delete_skill_clicked)
+        self.save_skill_button.clicked.connect(self._on_save_skill_clicked)
 
         self.button_box.accepted.connect(self._on_save_clicked)
         self.button_box.rejected.connect(self.reject)
@@ -836,6 +964,7 @@ class SettingsDialog(QDialog):
             branch_in_description=self.commit_branch_description_checkbox.isChecked(),
             max_diff_chars=updated.commit.max_diff_chars,
         )
+        updated.disabled_skills = sorted(self._disabled_skills)
         return CodexConfig.model_validate(updated.model_dump(mode="json"))
 
     def pending_api_keys(self) -> dict[str, str]:
@@ -988,6 +1117,209 @@ class SettingsDialog(QDialog):
 
     def _on_commit_include_branch_toggled(self, checked: bool) -> None:
         self._commit_branch_targets.setVisible(checked)
+
+    # ------------------------------------------------------------------
+    # Skills Management
+    # ------------------------------------------------------------------
+
+    def _refresh_skills_list(self, *, select_name: str | None = None) -> None:
+        try:
+            all_skills = discover_skills(
+                cwd=self._skills_cwd,
+                home=self._skills_home,
+                root_markers=self._original_config.project_root_markers,
+                include_builtins=True,
+                disabled_skills=(),
+            )
+        except OSError:
+            all_skills = []
+
+        self._skills_by_name = {s.name: s for s in all_skills}
+        target_name = select_name or self._current_skill_name
+
+        self.skills_list.blockSignals(True)
+        try:
+            self.skills_list.clear()
+            selected_row = -1
+            for row_idx, skill in enumerate(all_skills):
+                scope_tag = (
+                    "user override"
+                    if skill.scope == "user" and skill.name in BUILTIN_SKILLS
+                    else skill.scope
+                )
+                item = QListWidgetItem(f"{skill.name}  [{scope_tag}]")
+                item.setData(Qt.ItemDataRole.UserRole, skill.name)
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                enabled = skill.name not in self._disabled_skills
+                item.setCheckState(
+                    Qt.CheckState.Checked if enabled else Qt.CheckState.Unchecked
+                )
+                item.setToolTip(f"{skill.description}\n({skill.path})")
+                self.skills_list.addItem(item)
+                if target_name is not None and skill.name == target_name:
+                    selected_row = row_idx
+        finally:
+            self.skills_list.blockSignals(False)
+
+        if selected_row >= 0:
+            self.skills_list.setCurrentRow(selected_row)
+            if target_name is not None:
+                self._load_skill_into_form(target_name)
+        elif self.skills_list.count() > 0:
+            self.skills_list.setCurrentRow(0)
+            first_item = self.skills_list.item(0)
+            if first_item is not None:
+                first_name = first_item.data(Qt.ItemDataRole.UserRole)
+                if isinstance(first_name, str):
+                    self._load_skill_into_form(first_name)
+
+    def select_skill(self, name: str) -> bool:
+        """Select a skill by ``name`` in the Skills tab."""
+        for idx in range(self.skills_list.count()):
+            item = self.skills_list.item(idx)
+            if item is not None and item.data(Qt.ItemDataRole.UserRole) == name:
+                self.skills_list.setCurrentRow(idx)
+                return True
+        return False
+
+    def set_skill_enabled(self, name: str, enabled: bool) -> bool:
+        """Toggle enabled/disabled state for skill ``name``."""
+        for idx in range(self.skills_list.count()):
+            item = self.skills_list.item(idx)
+            if item is not None and item.data(Qt.ItemDataRole.UserRole) == name:
+                item.setCheckState(
+                    Qt.CheckState.Checked if enabled else Qt.CheckState.Unchecked
+                )
+                return True
+        return False
+
+    def _load_skill_into_form(self, name: str) -> None:
+        skill = self._skills_by_name.get(name)
+        if skill is None:
+            return
+        self._loading_skill_form = True
+        self._creating_new_skill = False
+        self._current_skill_name = name
+        try:
+            self.skill_name_edit.setText(skill.name)
+            self.skill_name_edit.setReadOnly(True)
+            self.skill_description_edit.setText(skill.description)
+            self.skill_always_apply_checkbox.setChecked(skill.always_apply)
+            try:
+                loaded = load_skill_body(skill)
+                self.skill_body_edit.setPlainText(loaded.body)
+            except OSError as exc:
+                self.skill_body_edit.setPlainText(f"(failed to read skill body: {exc})")
+
+            if skill.scope == "builtin":
+                self.skill_scope_label.setText("Built-in (bundled with codex-py)")
+                self.save_skill_button.setText("Customize as User Skill")
+                self.save_skill_button.setEnabled(True)
+                self.delete_skill_button.setEnabled(False)
+                self.delete_skill_button.setText("Delete")
+            elif skill.scope == "user":
+                self.skill_scope_label.setText(f"User ({skill.path})")
+                self.save_skill_button.setText("Save Skill")
+                self.save_skill_button.setEnabled(True)
+                self.delete_skill_button.setEnabled(True)
+                self.delete_skill_button.setText(
+                    "Reset to Built-in" if skill.name in BUILTIN_SKILLS else "Delete"
+                )
+            else:
+                self.skill_scope_label.setText(f"{skill.scope.title()} ({skill.path})")
+                self.save_skill_button.setText("Copy to User Skill")
+                self.save_skill_button.setEnabled(True)
+                self.delete_skill_button.setEnabled(False)
+                self.delete_skill_button.setText("Delete")
+            self.skill_status_label.setText("")
+        finally:
+            self._loading_skill_form = False
+
+    def _on_skill_list_changed(
+        self,
+        current: QListWidgetItem | None,
+        _previous: QListWidgetItem | None,
+    ) -> None:
+        if current is None:
+            return
+        raw_name = current.data(Qt.ItemDataRole.UserRole)
+        if isinstance(raw_name, str):
+            self._load_skill_into_form(raw_name)
+
+    def _on_skill_item_check_changed(self, item: QListWidgetItem) -> None:
+        raw_name = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(raw_name, str):
+            return
+        if item.checkState() == Qt.CheckState.Checked:
+            self._disabled_skills.discard(raw_name)
+        else:
+            self._disabled_skills.add(raw_name)
+
+    def _on_add_skill_clicked(self) -> None:
+        self._loading_skill_form = True
+        self._creating_new_skill = True
+        self._current_skill_name = None
+        try:
+            self.skills_list.clearSelection()
+            self.skill_name_edit.setReadOnly(False)
+            self.skill_name_edit.setText("")
+            self.skill_name_edit.setFocus()
+            self.skill_scope_label.setText("New user skill (~/.codex-py/skills/<name>/SKILL.md)")
+            self.skill_description_edit.setText("")
+            self.skill_always_apply_checkbox.setChecked(False)
+            self.skill_body_edit.setPlainText("")
+            self.save_skill_button.setText("Create Skill")
+            self.save_skill_button.setEnabled(True)
+            self.delete_skill_button.setEnabled(False)
+            self.delete_skill_button.setText("Delete")
+            self.skill_status_label.setText(
+                "Fill in name, description, and instructions, then click Create Skill."
+            )
+        finally:
+            self._loading_skill_form = False
+
+    def _on_save_skill_clicked(self) -> None:
+        name = self.skill_name_edit.text().strip().lower()
+        description = self.skill_description_edit.text().strip()
+        body = self.skill_body_edit.toPlainText().strip()
+        always_apply = self.skill_always_apply_checkbox.isChecked()
+
+        try:
+            saved_path = save_user_skill(
+                name=name,
+                description=description,
+                body=body or "Follow these instructions carefully.",
+                always_apply=always_apply,
+                home=self._skills_home,
+            )
+        except (ValueError, OSError) as exc:
+            self.skill_status_label.setText(f"Error: {exc}")
+            return
+
+        if self._creating_new_skill:
+            self._disabled_skills.discard(name)
+        self._creating_new_skill = False
+        self._refresh_skills_list(select_name=name)
+        self.skill_status_label.setText(f"Saved: {saved_path}")
+
+    def _on_delete_skill_clicked(self) -> None:
+        name = self._current_skill_name
+        if not name:
+            return
+        skill = self._skills_by_name.get(name)
+        if skill is None or skill.scope != "user":
+            return
+        removed = delete_user_skill(name, home=self._skills_home)
+        if not removed:
+            return
+        if name not in BUILTIN_SKILLS:
+            self._disabled_skills.discard(name)
+            self._current_skill_name = None
+        self._refresh_skills_list(select_name=name if name in BUILTIN_SKILLS else None)
+        if name in BUILTIN_SKILLS:
+            self.skill_status_label.setText(f"Reset '{name}' to built-in definition.")
+        else:
+            self.skill_status_label.setText(f"Deleted skill '{name}'.")
 
     def _refresh_default_model_combo_options(self, *, initial_model: str | None = None) -> None:
         current_text = (

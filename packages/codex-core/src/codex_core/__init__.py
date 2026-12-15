@@ -130,13 +130,17 @@ from codex_core.security import (
     build_sanitized_env,
 )
 from codex_core.skills import (
+    BUILTIN_SKILLS,
+    BuiltinSkillSpec,
     LoadedSkill,
     SkillMetadata,
     build_skills_index_prompt,
+    delete_user_skill,
     discover_skills,
     load_skill_body,
     match_skills,
     parse_skill_frontmatter,
+    save_user_skill,
 )
 from codex_core.sqlite_index import SqliteThreadIndex
 from codex_core.subagents import (
@@ -175,6 +179,7 @@ from codex_core.worktrees import (
 
 __all__ = [
     "BUILTIN_PERMISSION_PROFILES",
+    "BUILTIN_SKILLS",
     "BUILTIN_SUBAGENT_ROLES",
     "COMMIT_LANGUAGES",
     "COMMIT_PROMPT_PRESETS",
@@ -184,6 +189,7 @@ __all__ = [
     "ApplyPatchTool",
     "ApprovalGate",
     "AutoReviewGate",
+    "BuiltinSkillSpec",
     "CheckpointManager",
     "CheckpointRecord",
     "CloseAgentTool",
@@ -277,6 +283,7 @@ __all__ = [
     "create_provider",
     "deep_merge",
     "delete_api_key",
+    "delete_user_skill",
     "discover_skills",
     "estimate_messages_tokens",
     "estimate_tokens",
@@ -312,6 +319,7 @@ __all__ = [
     "save_api_key",
     "save_project_trust",
     "save_user_config",
+    "save_user_skill",
     "select_sandbox_backend",
     "split_shell_chain",
     "strip_inline_thinking",

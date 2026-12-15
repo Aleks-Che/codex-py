@@ -295,6 +295,7 @@ def save_user_config(config: CodexConfig, *, home: Path | None = None) -> Path:
         f"sandbox_mode = {_toml_value(config.sandbox_mode.value)}",
         f"max_command_output_bytes = {_toml_value(config.max_command_output_bytes)}",
         f"project_doc_max_bytes = {_toml_value(config.project_doc_max_bytes)}",
+        f"disabled_skills = {_toml_value(sorted(set(config.disabled_skills)))}",
         "",
         "[commit]",
         f"language = {_toml_value(config.commit.language)}",

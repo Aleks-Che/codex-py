@@ -180,6 +180,7 @@ class CodexConfig(BaseModel):
     )
 
     commit: CommitConfig = Field(default_factory=CommitConfig)
+    disabled_skills: list[str] = Field(default_factory=lambda: ["auto-commit"])
     projects: dict[str, ProjectConfigEntry] = Field(default_factory=dict)
 
     def effective_context_window(self, provider_id: str | None = None) -> int:

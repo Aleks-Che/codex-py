@@ -32,6 +32,12 @@ from codex_core.process import run_command_bounded
 from codex_core.providers import create_provider
 from codex_core.rollout import JsonlRolloutStore
 from codex_core.security import build_sanitized_env
+from codex_core.skills import (
+    build_skills_index_prompt,
+    discover_skills,
+    load_skill_body,
+    match_skills,
+)
 from codex_core.sqlite_index import SqliteThreadIndex, extract_body_text, extract_event_text
 from codex_core.tools import ToolRegistry
 from codex_protocol import (
@@ -1967,6 +1973,72 @@ class CodexEngine:
                     roles=available_roles,
                 )
 
+            skills_instruction: str | None = None
+            try:
+                enabled_skills = discover_skills(
+                    cwd=Path(thread.cwd),
+                    root_markers=cfg.project_root_markers,
+                    include_builtins=True,
+                    disabled_skills=cfg.disabled_skills,
+                )
+            except OSError:
+                enabled_skills = []
+
+            if enabled_skills:
+                skill_blocks: list[str] = []
+                index_prompt = build_skills_index_prompt(enabled_skills)
+                if index_prompt:
+                    skill_blocks.append(index_prompt)
+
+                rendered_prompt = _render_inputs(inputs)
+                by_name = {s.name: s for s in enabled_skills}
+                active_skill_list = [s for s in enabled_skills if s.always_apply]
+                seen_skill_names = {s.name for s in active_skill_list}
+
+                for inp in inputs:
+                    if (
+                        isinstance(inp, SkillInput)
+                        and inp.name in by_name
+                        and inp.name not in seen_skill_names
+                    ):
+                        active_skill_list.append(by_name[inp.name])
+                        seen_skill_names.add(inp.name)
+
+                for matched in match_skills(rendered_prompt, enabled_skills):
+                    if matched.name not in seen_skill_names:
+                        active_skill_list.append(matched)
+                        seen_skill_names.add(matched.name)
+
+                for active_skill in active_skill_list:
+                    try:
+                        loaded_skill = load_skill_body(active_skill)
+                    except OSError:
+                        continue
+                    body_text = loaded_skill.body
+                    if active_skill.name == "auto-commit":
+                        commit_cfg = cfg.commit
+                        extra_commit = (
+                            f"\n\nConfigured commit preferences:\n"
+                            f"- Language: {commit_cfg.language}\n"
+                            f"- Style instructions: {commit_cfg.prompt}\n"
+                        )
+                        if commit_cfg.include_branch_name:
+                            extra_commit += (
+                                "- Include `[<branch>]` tag "
+                                f"(summary={commit_cfg.branch_in_summary}, "
+                                f"description={commit_cfg.branch_in_description}).\n"
+                            )
+                        body_text = f"{body_text}{extra_commit}".strip()
+                    if body_text:
+                        skill_blocks.append(
+                            f'<active_skill name="{active_skill.name}">\n'
+                            f"{body_text}\n"
+                            "</active_skill>"
+                        )
+
+                if skill_blocks:
+                    skills_instruction = "\n\n".join(skill_blocks)
+
             if cfg.unlimited_turn_iterations:
                 max_iterations: int | None = None
             else:
@@ -2044,6 +2116,10 @@ class CodexEngine:
                     partial_text = ""
 
                     request_messages = list(messages)
+                    if skills_instruction is not None:
+                        request_messages = _inject_system_instruction(
+                            request_messages, skills_instruction
+                        )
                     if multi_agent_instruction is not None:
                         request_messages = _inject_system_instruction(
                             request_messages, multi_agent_instruction
