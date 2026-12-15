@@ -329,3 +329,131 @@ def test_main_window_cascading_provider_model_reasoning_menu(tmp_path: Path) -> 
     assert window.provider_combo.currentText() == "openai"
     assert window.model_input.text() == "gpt-5.3-codex"
     window.close()
+
+
+@pytest.mark.asyncio
+async def test_chat_composer_mounts_provider_model_and_pins_per_chat_across_restart(
+    tmp_path: Path,
+) -> None:
+    _ensure_qapp()
+    cfg = CodexConfig(model_provider="minimax", model="MiniMax-M3.1-Flash")
+    cfg.model_providers["minimax"] = ModelProviderConfig(
+        name="MiniMax",
+        base_url="https://api.minimax.io/v1",
+        wire_api=WireApi.CHAT_COMPLETIONS,
+        require_api_key=False,
+        capabilities=ProviderCapabilities(reasoning=True),
+        models=[
+            ProviderModelConfig(
+                id="MiniMax-M3.1-Flash",
+                display_name="MiniMax Flash",
+                context_window=384_000,
+                reasoning_supported=True,
+                default_reasoning_effort=ReasoningEffort.HIGH,
+            ),
+        ],
+    )
+    cfg.model_providers["openai"].models = [
+        ProviderModelConfig(
+            id="gpt-5.3-codex",
+            context_window=256_000,
+            reasoning_supported=True,
+            default_reasoning_effort=ReasoningEffort.MEDIUM,
+        )
+    ]
+
+    state_file = tmp_path / "desktop_state.json"
+    sessions_dir = tmp_path / "sessions"
+    engine1 = CodexEngine(
+        store=JsonlRolloutStore(sessions_dir),
+        config=cfg,
+        enable_subagents=False,
+    )
+    controller1 = DesktopBackendController(
+        engine=engine1,
+        config=cfg,
+        state_file=state_file,
+        persist_state=True,
+    )
+    await controller1.start()
+    window = CodexMainWindow(controller=controller1, cwd=str(tmp_path))
+    try:
+        # Both Provider combo and Model/Reasoning button live inside ChatPanelWidget!
+        assert window.chat_panel.isAncestorOf(window.provider_combo) is True
+        assert window.chat_panel.isAncestorOf(window.model_picker_button) is True
+
+        chat_a = await controller1.create_thread(
+            cwd=str(tmp_path),
+            provider="minimax",
+            model="MiniMax-M3.1-Flash",
+            reasoning_effort=ReasoningEffort.HIGH,
+            title="Chat A",
+        )
+        chat_b = await controller1.create_thread(
+            cwd=str(tmp_path),
+            provider="minimax",
+            model="MiniMax-M3.1-Flash",
+            reasoning_effort=ReasoningEffort.HIGH,
+            title="Chat B",
+        )
+
+        # Pin Chat A -> MiniMax Flash (LOW)
+        window.select_thread(chat_a.thread.id)
+        window.select_provider_model(
+            "minimax",
+            "MiniMax-M3.1-Flash",
+            reasoning_effort=ReasoningEffort.LOW,
+        )
+
+        # Pin Chat B -> OpenAI gpt-5.3-codex (EXTRA_HIGH)
+        window.select_thread(chat_b.thread.id)
+        window.select_provider_model(
+            "openai",
+            "gpt-5.3-codex",
+            reasoning_effort=ReasoningEffort.EXTRA_HIGH,
+        )
+
+        # Switching back to Chat A restores Chat A's pinned provider/model/reasoning & context
+        window.select_thread(chat_a.thread.id)
+        assert window.selected_provider() == "minimax"
+        assert window.selected_model() == "MiniMax-M3.1-Flash"
+        assert window.selected_reasoning_effort() == ReasoningEffort.LOW
+        assert "384,000" in window.token_label.text()
+
+        # Switching to Chat B restores Chat B's pinned provider/model/reasoning & context
+        window.select_thread(chat_b.thread.id)
+        assert window.selected_provider() == "openai"
+        assert window.selected_model() == "gpt-5.3-codex"
+        assert window.selected_reasoning_effort() == ReasoningEffort.EXTRA_HIGH
+        assert "256,000" in window.token_label.text()
+    finally:
+        window.close()
+        await controller1.close()
+
+    # Simulate fresh app restart: pins from desktop_state.json restore per-chat settings!
+    engine2 = CodexEngine(
+        store=JsonlRolloutStore(sessions_dir),
+        config=cfg,
+        enable_subagents=False,
+    )
+    controller2 = DesktopBackendController(
+        engine=engine2,
+        config=cfg,
+        state_file=state_file,
+        persist_state=True,
+    )
+    await controller2.start()
+    try:
+        await controller2.refresh_threads()
+        restored_a = controller2.get_thread_model(chat_a.thread.id)
+        restored_b = controller2.get_thread_model(chat_b.thread.id)
+        assert restored_a is not None
+        assert restored_b is not None
+        assert restored_a.thread.provider == "minimax"
+        assert restored_a.thread.model == "MiniMax-M3.1-Flash"
+        assert restored_a.thread.reasoning_effort == ReasoningEffort.LOW
+        assert restored_b.thread.provider == "openai"
+        assert restored_b.thread.model == "gpt-5.3-codex"
+        assert restored_b.thread.reasoning_effort == ReasoningEffort.EXTRA_HIGH
+    finally:
+        await controller2.close()

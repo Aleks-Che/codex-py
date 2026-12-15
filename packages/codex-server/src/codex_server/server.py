@@ -657,6 +657,7 @@ class CodexAppServer:
             cwd=parsed.cwd,
             model=parsed.model,
             provider=parsed.provider,
+            reasoning_effort=parsed.reasoning_effort,
             title=parsed.title,
             worktree_path=parsed.worktree_path,
             ephemeral=parsed.ephemeral,

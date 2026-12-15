@@ -311,45 +311,12 @@ class CodexMainWindow(QMainWindow):
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.setSpacing(0)
 
-        # Top toolbar
+        # Top toolbar (global controls: Mode, Settings, Theme; Provider/Model live in chat!)
         top_bar = QFrame(central)
         top_bar.setObjectName("topBar")
         top_layout = QHBoxLayout(top_bar)
         top_layout.setContentsMargins(10, 6, 10, 6)
         top_layout.setSpacing(10)
-
-        top_layout.addWidget(QLabel("Provider:", top_bar))
-        self._provider_combo = QComboBox(top_bar)
-        self._provider_combo.setObjectName("providerCombo")
-        self._populate_provider_combo(select_provider=provider)
-        top_layout.addWidget(self._provider_combo)
-
-        top_layout.addWidget(QLabel("Model:", top_bar))
-        self._model_picker_button = QToolButton(top_bar)
-        self._model_picker_button.setObjectName("modelPickerButton")
-        self._model_picker_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self._model_picker_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-        self._model_picker_button.setMinimumWidth(220)
-        self._model_picker_button.setMaximumWidth(360)
-        self._model_picker_menu = QMenu(self._model_picker_button)
-        self._model_picker_menu.aboutToShow.connect(self._rebuild_model_picker_menu)
-        self._model_picker_button.setMenu(self._model_picker_menu)
-        top_layout.addWidget(self._model_picker_button)
-
-        # Hidden synced QLineEdit preserved for programmatic access & autocomplete tests.
-        self._model_input = QLineEdit(top_bar)
-        self._model_input.setObjectName("modelInput")
-        self._model_input.setVisible(False)
-        self._model_completer_model = QStringListModel(self)
-        self._model_completer = QCompleter(self._model_completer_model, self)
-        self._model_completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
-        self._model_completer.setFilterMode(Qt.MatchFlag.MatchContains)
-        self._model_input.setCompleter(self._model_completer)
-        resolved_model = model or _DEFAULT_MODELS.get(provider, self._controller.config.model)
-        self._model_input.setText(resolved_model)
-        self.set_available_models([resolved_model])
-        self._refresh_model_picker_label()
-        self._rebuild_model_picker_menu()
 
         top_layout.addWidget(QLabel("Mode:", top_bar))
         self._mode_combo = QComboBox(top_bar)
@@ -378,6 +345,42 @@ class CodexMainWindow(QMainWindow):
         self._sidebar = ProjectSidebarWidget(self._splitter)
         self._chat_panel = ChatPanelWidget(self._splitter)
         self._diff_viewer = NativeDiffPanelWidget(self._splitter)
+
+        # Chat-scoped Provider + Cascading Model/Reasoning selector inside the chat composer
+        self._provider_combo = QComboBox(self._chat_panel)
+        self._provider_combo.setObjectName("providerCombo")
+        self._provider_combo.setToolTip("Provider pinned to this chat")
+        self._populate_provider_combo(select_provider=provider)
+
+        self._model_picker_button = QToolButton(self._chat_panel)
+        self._model_picker_button.setObjectName("modelPickerButton")
+        self._model_picker_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self._model_picker_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self._model_picker_button.setMinimumWidth(190)
+        self._model_picker_button.setMaximumWidth(340)
+        self._model_picker_menu = QMenu(self._model_picker_button)
+        self._model_picker_menu.aboutToShow.connect(self._rebuild_model_picker_menu)
+        self._model_picker_button.setMenu(self._model_picker_menu)
+
+        # Hidden synced QLineEdit preserved for programmatic access & autocomplete tests.
+        self._model_input = QLineEdit(self._chat_panel)
+        self._model_input.setObjectName("modelInput")
+        self._model_input.setVisible(False)
+        self._model_completer_model = QStringListModel(self)
+        self._model_completer = QCompleter(self._model_completer_model, self)
+        self._model_completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self._model_completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        self._model_input.setCompleter(self._model_completer)
+        resolved_model = model or _DEFAULT_MODELS.get(provider, self._controller.config.model)
+        self._model_input.setText(resolved_model)
+        self.set_available_models([resolved_model])
+        self._refresh_model_picker_label()
+        self._rebuild_model_picker_menu()
+
+        self._chat_panel.attach_model_controls(
+            self._provider_combo,
+            self._model_picker_button,
+        )
 
         self._splitter.addWidget(self._sidebar)
         self._splitter.addWidget(self._chat_panel)
@@ -700,8 +703,9 @@ class CodexMainWindow(QMainWindow):
         model_id: str,
         *,
         reasoning_effort: ReasoningEffort | None = None,
+        pin_to_active_thread: bool = True,
     ) -> None:
-        """Switch active provider, model, and reasoning effort live from the main screen."""
+        """Switch active chat's provider, model, and reasoning effort live from the composer."""
         cleaned_provider = provider_id.strip() or self.selected_provider()
         cleaned_model = model_id.strip() or self.selected_model()
 
@@ -739,23 +743,18 @@ class CodexMainWindow(QMainWindow):
                 else cfg.model_reasoning_effort
             )
 
-        # Keep controller config aligned so new threads and next turns inherit the selection.
-        updated_cfg = cfg.model_copy(deep=True)
-        updated_cfg.model_provider = cleaned_provider
-        updated_cfg.model = cleaned_model
-        if self._selected_reasoning_effort is not None:
-            updated_cfg.model_reasoning_effort = self._selected_reasoning_effort
-        self._controller._config = updated_cfg
-        if self._controller.is_started:
-            self._schedule_task(self._controller.update_config(updated_cfg, persist=False))
-
-        eff_window = updated_cfg.effective_context_window(cleaned_provider, cleaned_model)
-        if self._active_thread_id is not None:
-            active_model = self._controller.get_thread_model(self._active_thread_id)
-            if active_model is not None:
-                active_model.context_window = eff_window
-                self._update_context_status(active_model)
+        if pin_to_active_thread and self._active_thread_id is not None:
+            # Pin provider + model + reasoning specifically to THIS chat thread!
+            pinned = self._controller.pin_thread_model(
+                self._active_thread_id,
+                provider=cleaned_provider,
+                model=cleaned_model,
+                reasoning_effort=self._selected_reasoning_effort,
+            )
+            if pinned is not None:
+                self._update_context_status(pinned)
         else:
+            eff_window = cfg.effective_context_window(cleaned_provider, cleaned_model)
             self._token_label.setText(f"0 / {eff_window:,} tokens")
 
         self._refresh_model_picker_label()
@@ -766,7 +765,18 @@ class CodexMainWindow(QMainWindow):
             else ""
         )
         self._status_message.setText(
-            f"Selected {cleaned_provider} / {cleaned_model}{effort_tag}"
+            f"Pinned {cleaned_provider} / {cleaned_model}{effort_tag} to chat"
+            if (pin_to_active_thread and self._active_thread_id is not None)
+            else f"Selected {cleaned_provider} / {cleaned_model}{effort_tag}"
+        )
+
+    def _sync_composer_selection_from_thread(self, model: ThreadUiModel) -> None:
+        """Restore the chat composer's provider/model/reasoning picker from ``model.thread``."""
+        self.select_provider_model(
+            model.thread.provider,
+            model.thread.model,
+            reasoning_effort=model.thread.reasoning_effort,
+            pin_to_active_thread=False,
         )
 
     def selected_mode(self) -> WorkMode:
@@ -1062,6 +1072,7 @@ class CodexMainWindow(QMainWindow):
         model = self._controller.get_thread_model(thread_id)
         if model is None:
             return
+        self._sync_composer_selection_from_thread(model)
         self._chat_panel.render_thread(model, parent_title=self._parent_title_for(model))
         self._diff_viewer.set_changes(model.changed_files)
         self._schedule_git_diff_refresh(model.thread.worktree_path or model.thread.cwd)
@@ -1254,6 +1265,7 @@ class CodexMainWindow(QMainWindow):
             cwd=cwd,
             provider=self.selected_provider(),
             model=self.selected_model(),
+            reasoning_effort=self.selected_reasoning_effort(),
             approval_policy=self._controller.config.approval_policy,
         )
         if model.thread.id not in self._thread_order:

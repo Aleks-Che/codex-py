@@ -122,6 +122,7 @@ class ThreadStartParams(BaseModel):
     cwd: str
     model: str | None = None
     provider: str | None = None
+    reasoning_effort: ReasoningEffort | None = None
     title: str = "New thread"
     worktree_path: str | None = None
     ephemeral: bool = False

@@ -209,6 +209,7 @@ class DesktopBackendController:
         self._selected_project_cwd: str | None = None
         self._saved_active_thread_id: str | None = None
         self._auto_approve: bool = False
+        self._thread_pins: dict[str, dict[str, str | None]] = {}
         self._threads: dict[str, ThreadUiModel] = {}
         self._hydrated_threads: set[str] = set()
         self._active_turns: dict[str, TurnHandle] = {}
@@ -290,6 +291,21 @@ class DesktopBackendController:
         if isinstance(auto_app, bool):
             self._auto_approve = auto_app
 
+        raw_pins = raw.get("thread_pins")
+        if isinstance(raw_pins, dict):
+            for tid, pin in raw_pins.items():
+                if not isinstance(tid, str) or not isinstance(pin, dict):
+                    continue
+                prov = pin.get("provider")
+                mod = pin.get("model")
+                eff = pin.get("reasoning_effort")
+                if isinstance(prov, str) and isinstance(mod, str):
+                    self._thread_pins[tid] = {
+                        "provider": prov,
+                        "model": mod,
+                        "reasoning_effort": str(eff) if isinstance(eff, str) and eff else None,
+                    }
+
     def _save_desktop_state(self) -> None:
         if not self._persist_state:
             return
@@ -301,6 +317,7 @@ class DesktopBackendController:
             "selected_project_cwd": self._selected_project_cwd,
             "active_thread_id": self._saved_active_thread_id,
             "auto_approve": self._auto_approve,
+            "thread_pins": dict(self._thread_pins),
         }
         try:
             self._state_file.parent.mkdir(parents=True, exist_ok=True)
@@ -657,6 +674,7 @@ class DesktopBackendController:
         cwd: str,
         provider: str | None = None,
         model: str | None = None,
+        reasoning_effort: ReasoningEffort | None = None,
         title: str = "New thread",
         worktree_path: str | None = None,
         approval_policy: ApprovalPolicy | None = None,
@@ -672,14 +690,46 @@ class DesktopBackendController:
             cwd=cwd,
             provider=resolved_provider,
             model=resolved_model,
+            reasoning_effort=reasoning_effort,
             title=title,
             worktree_path=worktree_path,
             approval_policy=resolved_policy,
         )
+        self._thread_pins[thread.id] = {
+            "provider": resolved_provider,
+            "model": resolved_model,
+            "reasoning_effort": reasoning_effort.value if reasoning_effort is not None else None,
+        }
+        self._save_desktop_state()
         model_obj = self._ensure_thread_model(thread)
         self._hydrated_threads.add(thread.id)
         self._notify_state_changed(thread.id)
         return model_obj
+
+    def pin_thread_model(
+        self,
+        thread_id: str,
+        *,
+        provider: str,
+        model: str,
+        reasoning_effort: ReasoningEffort | None = None,
+    ) -> ThreadUiModel | None:
+        """Pin a specific ``(provider, model, reasoning_effort)`` to ``thread_id``."""
+        self._thread_pins[thread_id] = {
+            "provider": provider,
+            "model": model,
+            "reasoning_effort": reasoning_effort.value if reasoning_effort is not None else None,
+        }
+        self._save_desktop_state()
+        ui_model = self._threads.get(thread_id)
+        if ui_model is None:
+            return None
+        ui_model.thread.provider = provider
+        ui_model.thread.model = model
+        ui_model.thread.reasoning_effort = reasoning_effort
+        ui_model.context_window = self._default_context_window(provider, model)
+        self._notify_state_changed(thread_id)
+        return ui_model
 
     async def is_git_repo(self, cwd: str | Path) -> bool:
         """Return True if ``cwd`` belongs to a Git repository."""
@@ -919,6 +969,15 @@ class DesktopBackendController:
                 ui_model.thread.provider = provider
             if model is not None:
                 ui_model.thread.model = model
+            ui_model.thread.reasoning_effort = reasoning_effort
+            self._thread_pins[thread_id] = {
+                "provider": ui_model.thread.provider,
+                "model": ui_model.thread.model,
+                "reasoning_effort": (
+                    reasoning_effort.value if reasoning_effort is not None else None
+                ),
+            }
+            self._save_desktop_state()
             ui_model.context_window = self._default_context_window(
                 ui_model.thread.provider,
                 ui_model.thread.model,
@@ -1087,7 +1146,25 @@ class DesktopBackendController:
             return self._server._engine.config.effective_context_window(provider_id, model_id)
         return _DEFAULT_CONTEXT_WINDOW
 
+    def _apply_thread_pin(self, thread: Thread) -> None:
+        pin = self._thread_pins.get(thread.id)
+        if pin is None:
+            return
+        prov = pin.get("provider")
+        mod = pin.get("model")
+        if isinstance(prov, str) and prov.strip():
+            thread.provider = prov
+        if isinstance(mod, str) and mod.strip():
+            thread.model = mod
+        raw_eff = pin.get("reasoning_effort")
+        if isinstance(raw_eff, str) and raw_eff:
+            with contextlib.suppress(ValueError):
+                thread.reasoning_effort = ReasoningEffort(raw_eff)
+        else:
+            thread.reasoning_effort = None
+
     def _ensure_thread_model(self, thread: Thread) -> ThreadUiModel:
+        self._apply_thread_pin(thread)
         existing = self._threads.get(thread.id)
         if existing is not None:
             existing.thread = thread

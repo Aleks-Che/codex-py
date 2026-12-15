@@ -1310,6 +1310,8 @@ class ChatPanelWidget(QWidget):
         controls_row = QHBoxLayout()
         controls_row.setContentsMargins(0, 0, 0, 0)
         controls_row.setSpacing(6)
+        self._composer_frame = composer_frame
+        self._composer_controls_row = controls_row
 
         self._attach_btn = QPushButton("", composer_frame)
         self._attach_btn.setObjectName("iconButton")
@@ -1328,6 +1330,11 @@ class ChatPanelWidget(QWidget):
         )
         self._yolo_btn.toggled.connect(self._on_yolo_toggled)
         controls_row.addWidget(self._yolo_btn)
+
+        self._model_controls_layout = QHBoxLayout()
+        self._model_controls_layout.setContentsMargins(2, 0, 2, 0)
+        self._model_controls_layout.setSpacing(6)
+        controls_row.addLayout(self._model_controls_layout)
 
         self._clear_attachments_btn = QPushButton("Clear Attachments", composer_frame)
         self._clear_attachments_btn.setObjectName("secondaryButton")
@@ -1422,6 +1429,12 @@ class ChatPanelWidget(QWidget):
     def set_workspace_cwd(self, cwd: str | None) -> None:
         self._workspace_cwd = cwd
 
+    def attach_model_controls(self, *widgets: QWidget) -> None:
+        """Mount chat-scoped provider/model picker widgets inside the chat composer bar."""
+        for widget in widgets:
+            widget.setParent(self._composer_frame)
+            self._model_controls_layout.addWidget(widget)
+
     def set_auto_approve(self, enabled: bool) -> None:
         """Programmatically sync the YOLO auto-approve button state without re-emitting."""
         self._yolo_btn.blockSignals(True)
@@ -1492,7 +1505,12 @@ class ChatPanelWidget(QWidget):
             self._workspace_cwd = model.thread.cwd
 
         self._active_thread_id = thread_id
-        header_meta = f"{model.thread.provider} / {model.thread.model}"
+        effort_suffix = (
+            f" · {model.thread.reasoning_effort.value}"
+            if model.thread.reasoning_effort is not None
+            else ""
+        )
+        header_meta = f"{model.thread.provider} / {model.thread.model}{effort_suffix}"
         self._thread_header.setText(f"{title}  •  {header_meta}")
 
         # Update Fork lineage banner & isolated Git Worktree bar

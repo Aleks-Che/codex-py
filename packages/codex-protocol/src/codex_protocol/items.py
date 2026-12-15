@@ -264,6 +264,7 @@ class Thread(BaseModel):
     cwd: str
     model: str
     provider: str = "ollama"
+    reasoning_effort: ReasoningEffort | None = None
     worktree_path: str | None = None
     parent_thread_id: str | None = None
     last_seq: int = 0

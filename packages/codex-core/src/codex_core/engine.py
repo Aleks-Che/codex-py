@@ -803,6 +803,7 @@ class CodexEngine:
         cwd: str,
         model: str | None = None,
         provider: str | None = None,
+        reasoning_effort: ReasoningEffort | None = None,
         title: str = "New thread",
         worktree_path: str | None = None,
         ephemeral: bool = False,
@@ -828,6 +829,7 @@ class CodexEngine:
             cwd=effective_cwd,
             model=resolved_model,
             provider=resolved_provider,
+            reasoning_effort=reasoning_effort,
             title=title,
             worktree_path=worktree_path,
             ephemeral=ephemeral,
@@ -1437,6 +1439,9 @@ class CodexEngine:
             thread_updated = True
         if model is not None and model != thread.model:
             thread.model = model
+            thread_updated = True
+        if reasoning_effort is not None and reasoning_effort != thread.reasoning_effort:
+            thread.reasoning_effort = reasoning_effort
             thread_updated = True
         if thread_updated:
             await self._store.save_thread(thread)
@@ -2238,7 +2243,7 @@ class CodexEngine:
                         effective_effort = cfg.effective_reasoning_effort(
                             thread.provider,
                             thread.model,
-                            override=reasoning_effort,
+                            override=reasoning_effort or thread.reasoning_effort,
                         )
                         raw_stream = provider.stream(
                             model=thread.model,
