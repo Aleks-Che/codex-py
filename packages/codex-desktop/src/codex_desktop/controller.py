@@ -47,6 +47,7 @@ from codex_protocol import (
     ItemStatusChangedEvent,
     McpToolCallItem,
     ProtocolEvent,
+    ReasoningEffort,
     ReasoningItem,
     ServerRequestResolvedEvent,
     TextInput,
@@ -901,6 +902,7 @@ class DesktopBackendController:
         mode: WorkMode = WorkMode.DEFAULT,
         provider: str | None = None,
         model: str | None = None,
+        reasoning_effort: ReasoningEffort | None = None,
         attachments: list[InputItem] | None = None,
     ) -> TurnHandle:
         """Start a turn on ``thread_id`` concurrently without blocking other threads."""
@@ -917,6 +919,10 @@ class DesktopBackendController:
                 ui_model.thread.provider = provider
             if model is not None:
                 ui_model.thread.model = model
+            ui_model.context_window = self._default_context_window(
+                ui_model.thread.provider,
+                ui_model.thread.model,
+            )
             if ui_model.thread.title in {"", "New thread", "New chat"} and text.strip():
                 ui_model.thread.title = _summarize_prompt_title(text)
             ui_model.run_state = "running"
@@ -937,6 +943,7 @@ class DesktopBackendController:
                 mode=mode,
                 provider=provider,
                 model=model,
+                reasoning_effort=reasoning_effort,
             )
         except BaseException as exc:
             if ui_model is not None:
@@ -964,6 +971,7 @@ class DesktopBackendController:
         mode: WorkMode = WorkMode.DEFAULT,
         provider: str | None = None,
         model: str | None = None,
+        reasoning_effort: ReasoningEffort | None = None,
     ) -> TurnHandle:
         """Revert thread history before ``user_item_id``'s turn and re-run without duplicating."""
         client = self._require_client()
@@ -1008,6 +1016,7 @@ class DesktopBackendController:
             mode=mode,
             provider=provider,
             model=model,
+            reasoning_effort=reasoning_effort,
         )
 
     async def interrupt_thread(self, thread_id: str) -> bool:
@@ -1065,24 +1074,31 @@ class DesktopBackendController:
             raise RuntimeError("DesktopBackendController is not started. Call await start() first.")
         return self._client
 
-    def _default_context_window(self, provider_id: str | None = None) -> int:
+    def _default_context_window(
+        self,
+        provider_id: str | None = None,
+        model_id: str | None = None,
+    ) -> int:
         if self._config.model_context_window > 0:
-            return self._config.effective_context_window(provider_id)
+            return self._config.effective_context_window(provider_id, model_id)
         if self._engine is not None:
-            return self._engine.config.effective_context_window(provider_id)
+            return self._engine.config.effective_context_window(provider_id, model_id)
         if self._server is not None and self._server._engine is not None:
-            return self._server._engine.config.effective_context_window(provider_id)
+            return self._server._engine.config.effective_context_window(provider_id, model_id)
         return _DEFAULT_CONTEXT_WINDOW
 
     def _ensure_thread_model(self, thread: Thread) -> ThreadUiModel:
         existing = self._threads.get(thread.id)
         if existing is not None:
             existing.thread = thread
-            existing.context_window = self._default_context_window(thread.provider)
+            existing.context_window = self._default_context_window(
+                thread.provider,
+                thread.model,
+            )
             return existing
         model = ThreadUiModel(
             thread=thread,
-            context_window=self._default_context_window(thread.provider),
+            context_window=self._default_context_window(thread.provider, thread.model),
         )
         # Attach any approvals that arrived before the thread model was registered.
         for key in list(self._orphan_approvals):

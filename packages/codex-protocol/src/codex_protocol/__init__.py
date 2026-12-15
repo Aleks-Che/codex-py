@@ -8,6 +8,7 @@ from codex_protocol.config import (
     ModelProviderConfig,
     ProjectConfigEntry,
     ProviderCapabilities,
+    ProviderModelConfig,
     WireApi,
 )
 from codex_protocol.events import (
@@ -155,6 +156,7 @@ __all__ = [
     "ProjectTrustLevel",
     "ProtocolEvent",
     "ProviderCapabilities",
+    "ProviderModelConfig",
     "ReasoningEffort",
     "ReasoningItem",
     "RequestId",

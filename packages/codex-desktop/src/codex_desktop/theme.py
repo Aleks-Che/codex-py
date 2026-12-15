@@ -886,12 +886,45 @@ QMenu {{
 }}
 
 QMenu::item {{
-    padding: 6px 16px;
+    padding: 6px 22px 6px 14px;
     border-radius: 4px;
 }}
 
 QMenu::item:selected {{
     background-color: {p.bg_selected};
+}}
+
+QMenu::item:disabled {{
+    color: {p.fg_muted};
+    font-weight: 600;
+    padding: 4px 12px;
+}}
+
+QMenu::separator {{
+    height: 1px;
+    background-color: {p.border_subtle};
+    margin: 4px 8px;
+}}
+
+QToolButton#modelPickerButton {{
+    background-color: {p.bg_elevated};
+    color: {p.fg_primary};
+    border: 1px solid {p.border_subtle};
+    border-radius: 6px;
+    padding: 4px 12px;
+    min-height: 24px;
+    text-align: left;
+}}
+
+QToolButton#modelPickerButton:hover {{
+    border-color: {p.border_strong};
+    background-color: {p.bg_hover};
+}}
+
+QToolButton#modelPickerButton::menu-indicator {{
+    subcontrol-origin: padding;
+    subcontrol-position: right center;
+    right: 6px;
 }}
 
 QToolTip {{

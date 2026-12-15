@@ -48,6 +48,7 @@ from codex_protocol import (
     CodexConfig,
     ModelProviderConfig,
     ProviderCapabilities,
+    ProviderModelConfig,
     ReasoningEffort,
     WireApi,
 )
@@ -180,6 +181,8 @@ class SettingsDialog(QDialog):
         self._new_provider_ids: set[str] = set()
         self._current_provider_id: str | None = None
         self._loading_form: bool = False
+        self._loading_model_form: bool = False
+        self._current_model_index: int = -1
 
         self._disabled_skills: set[str] = set(config.disabled_skills)
         self._skills_by_name: dict[str, SkillMetadata] = {}
@@ -445,6 +448,102 @@ class SettingsDialog(QDialog):
         caps_grid.addWidget(self.cap_cache_usage, 2, 1)
         editor_layout.addWidget(caps_group)
 
+        # Configured Models group (per-model context window & reasoning modes)
+        models_group = QGroupBox(
+            "Configured Models (Per-Model Context & Reasoning)",
+            self._editor_container,
+        )
+        models_group_layout = QVBoxLayout(models_group)
+        models_group_layout.setSpacing(8)
+
+        models_list_row = QHBoxLayout()
+        models_list_row.setSpacing(8)
+        self.provider_models_list = QListWidget(models_group)
+        self.provider_models_list.setObjectName("providerModelsList")
+        self.provider_models_list.setMaximumHeight(110)
+        models_list_row.addWidget(self.provider_models_list, stretch=1)
+
+        models_btn_col = QVBoxLayout()
+        models_btn_col.setSpacing(6)
+        self.add_provider_model_button = QPushButton("+ Add Model", models_group)
+        self.add_provider_model_button.setObjectName("addProviderModelButton")
+        models_btn_col.addWidget(self.add_provider_model_button)
+
+        self.remove_provider_model_button = QPushButton("Remove", models_group)
+        self.remove_provider_model_button.setObjectName("removeProviderModelButton")
+        self.remove_provider_model_button.setProperty("role", "danger")
+        self.remove_provider_model_button.setEnabled(False)
+        models_btn_col.addWidget(self.remove_provider_model_button)
+        models_btn_col.addStretch(1)
+        models_list_row.addLayout(models_btn_col)
+        models_group_layout.addLayout(models_list_row)
+
+        self._model_editor_widget = QWidget(models_group)
+        model_form = QFormLayout(self._model_editor_widget)
+        model_form.setContentsMargins(0, 2, 0, 0)
+        model_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        model_form.setSpacing(6)
+
+        self.model_id_edit = QLineEdit(self._model_editor_widget)
+        self.model_id_edit.setObjectName("providerModelIdEdit")
+        self.model_id_edit.setPlaceholderText("e.g. MiniMax-M3.1-Flash, gpt-5.3-codex")
+        model_form.addRow("Model ID:", self.model_id_edit)
+
+        self.model_display_name_edit = QLineEdit(self._model_editor_widget)
+        self.model_display_name_edit.setObjectName("providerModelDisplayNameEdit")
+        self.model_display_name_edit.setPlaceholderText("Optional friendly display name")
+        model_form.addRow("Display Name:", self.model_display_name_edit)
+
+        self.model_context_window_spin = QSpinBox(self._model_editor_widget)
+        self.model_context_window_spin.setObjectName("providerModelContextWindowSpin")
+        self.model_context_window_spin.setRange(0, 2_000_000)
+        self.model_context_window_spin.setSingleStep(8_192)
+        self.model_context_window_spin.setSuffix(" tokens")
+        self.model_context_window_spin.setSpecialValueText("Inherit provider/default")
+        self.model_context_window_spin.setToolTip(
+            "Override the context window for this model (0 = inherit provider/default)"
+        )
+        model_form.addRow("Model Context Window:", self.model_context_window_spin)
+
+        reasoning_row = QHBoxLayout()
+        reasoning_row.setSpacing(10)
+        self.model_reasoning_supported_checkbox = QCheckBox(
+            "Supports reasoning",
+            self._model_editor_widget,
+        )
+        self.model_reasoning_supported_checkbox.setObjectName("providerModelReasoningCheckbox")
+        reasoning_row.addWidget(self.model_reasoning_supported_checkbox)
+
+        reasoning_row.addWidget(QLabel("Default:", self._model_editor_widget))
+        self.model_default_reasoning_combo = QComboBox(self._model_editor_widget)
+        self.model_default_reasoning_combo.setObjectName("providerModelDefaultReasoningCombo")
+        for label, effort in _REASONING_EFFORT_OPTIONS:
+            self.model_default_reasoning_combo.addItem(label, effort.value)
+        reasoning_row.addWidget(self.model_default_reasoning_combo, stretch=1)
+        model_form.addRow("Reasoning:", reasoning_row)
+
+        efforts_row = QHBoxLayout()
+        efforts_row.setSpacing(10)
+        self.model_effort_low_cb = QCheckBox("Low", self._model_editor_widget)
+        self.model_effort_medium_cb = QCheckBox("Medium", self._model_editor_widget)
+        self.model_effort_high_cb = QCheckBox("High", self._model_editor_widget)
+        self.model_effort_extra_high_cb = QCheckBox("Extra High", self._model_editor_widget)
+        self._model_effort_cbs: dict[ReasoningEffort, QCheckBox] = {
+            ReasoningEffort.LOW: self.model_effort_low_cb,
+            ReasoningEffort.MEDIUM: self.model_effort_medium_cb,
+            ReasoningEffort.HIGH: self.model_effort_high_cb,
+            ReasoningEffort.EXTRA_HIGH: self.model_effort_extra_high_cb,
+        }
+        for cb in self._model_effort_cbs.values():
+            cb.setChecked(True)
+            efforts_row.addWidget(cb)
+        efforts_row.addStretch(1)
+        model_form.addRow("Allowed Modes:", efforts_row)
+
+        self._model_editor_widget.setEnabled(False)
+        models_group_layout.addWidget(self._model_editor_widget)
+        editor_layout.addWidget(models_group)
+
         # Connection test & model discovery group
         probe_group = QGroupBox("Connection Test & Model Discovery", self._editor_container)
         probe_layout = QVBoxLayout(probe_group)
@@ -469,6 +568,11 @@ class SettingsDialog(QDialog):
         self.discovered_models_combo.setObjectName("discoveredModelsCombo")
         self.discovered_models_combo.setPlaceholderText("No models fetched yet")
         models_row.addWidget(self.discovered_models_combo, stretch=1)
+
+        self.add_discovered_model_button = QPushButton("+ Add to Provider", probe_group)
+        self.add_discovered_model_button.setObjectName("addDiscoveredModelButton")
+        self.add_discovered_model_button.setEnabled(False)
+        models_row.addWidget(self.add_discovered_model_button)
 
         self.use_default_model_button = QPushButton("Use as Default Model", probe_group)
         self.use_default_model_button.setObjectName("useDefaultModelButton")
@@ -720,7 +824,19 @@ class SettingsDialog(QDialog):
         ):
             cb.toggled.connect(self._on_provider_field_changed)
 
+        self.provider_models_list.currentRowChanged.connect(self._on_provider_model_row_changed)
+        self.add_provider_model_button.clicked.connect(self._on_add_provider_model_clicked)
+        self.remove_provider_model_button.clicked.connect(self._on_remove_provider_model_clicked)
+        self.model_id_edit.textChanged.connect(self._on_model_field_changed)
+        self.model_display_name_edit.textChanged.connect(self._on_model_field_changed)
+        self.model_context_window_spin.valueChanged.connect(self._on_model_field_changed)
+        self.model_reasoning_supported_checkbox.toggled.connect(self._on_model_reasoning_toggled)
+        self.model_default_reasoning_combo.currentIndexChanged.connect(self._on_model_field_changed)
+        for effort_cb in self._model_effort_cbs.values():
+            effort_cb.toggled.connect(self._on_model_field_changed)
+
         self.test_connection_button.clicked.connect(self._on_test_connection_clicked)
+        self.add_discovered_model_button.clicked.connect(self._on_add_discovered_model_clicked)
         self.use_default_model_button.clicked.connect(self._on_use_default_model_clicked)
         self.unlimited_iterations_checkbox.toggled.connect(self._on_unlimited_iterations_toggled)
 
@@ -834,6 +950,9 @@ class SettingsDialog(QDialog):
         self.discovered_models_combo.clear()
         for model_name in models:
             self.discovered_models_combo.addItem(model_name, model_name)
+        if models:
+            self.discovered_models_combo.setCurrentIndex(0)
+        self.add_discovered_model_button.setEnabled(bool(models))
         self.use_default_model_button.setEnabled(bool(models))
 
         self._refresh_default_model_combo_options()
@@ -1224,10 +1343,17 @@ class SettingsDialog(QDialog):
             if initial_model is not None
             else self.default_model_combo.currentText().strip()
         )
+        configured_models = [
+            m.id.strip()
+            for cfg in self._providers.values()
+            for m in cfg.models
+            if m.id.strip()
+        ]
         options: list[str] = []
         for candidate in [
             current_text,
             self._original_config.model,
+            *configured_models,
             *self._all_discovered_models,
         ]:
             if candidate and candidate not in options:
@@ -1242,6 +1368,240 @@ class SettingsDialog(QDialog):
                 self.default_model_combo.setCurrentText(current_text)
         finally:
             self.default_model_combo.blockSignals(False)
+
+    @staticmethod
+    def _format_provider_model_label(model_cfg: ProviderModelConfig) -> str:
+        title = (
+            f"{model_cfg.display_name} ({model_cfg.id})"
+            if model_cfg.display_name.strip()
+            and model_cfg.display_name.strip() != model_cfg.id.strip()
+            else (model_cfg.id.strip() or "(unnamed model)")
+        )
+        ctx_tag = (
+            f"{model_cfg.context_window // 1000}k ctx"
+            if model_cfg.context_window is not None
+            else "inherit ctx"
+        )
+        if model_cfg.reasoning_supported:
+            reasoning_tag = f"reasoning: {model_cfg.default_reasoning_effort.value}"
+        else:
+            reasoning_tag = "no reasoning"
+        return f"{title}  ·  {ctx_tag}  ·  {reasoning_tag}"
+
+    def add_provider_model(self, model_cfg: ProviderModelConfig | None = None) -> int:
+        """Append a manual model entry to the currently selected provider and select it."""
+        self._commit_current_model()
+        pid = self._current_provider_id
+        if pid is None or pid not in self._providers:
+            return -1
+        provider_cfg = self._providers[pid]
+        if model_cfg is None:
+            idx = len(provider_cfg.models) + 1
+            model_cfg = ProviderModelConfig(
+                id=f"model-{idx}",
+                context_window=provider_cfg.context_window,
+                reasoning_supported=provider_cfg.capabilities.reasoning,
+                default_reasoning_effort=self._original_config.model_reasoning_effort,
+            )
+        else:
+            model_cfg = model_cfg.model_copy(deep=True)
+        provider_cfg.models.append(model_cfg)
+        new_idx = len(provider_cfg.models) - 1
+        self._populate_provider_models(provider_cfg, select_index=new_idx)
+        self._refresh_default_model_combo_options()
+        return new_idx
+
+    def remove_selected_provider_model(self) -> bool:
+        """Remove the currently selected model from the active provider."""
+        pid = self._current_provider_id
+        if pid is None or pid not in self._providers:
+            return False
+        provider_cfg = self._providers[pid]
+        row = self.provider_models_list.currentRow()
+        if not (0 <= row < len(provider_cfg.models)):
+            return False
+        provider_cfg.models.pop(row)
+        self._current_model_index = -1
+        next_idx = min(row, len(provider_cfg.models) - 1) if provider_cfg.models else -1
+        self._populate_provider_models(provider_cfg, select_index=next_idx)
+        self._refresh_default_model_combo_options()
+        return True
+
+    def select_provider_model(self, index: int) -> bool:
+        """Select a configured model row by ``index`` in the active provider editor."""
+        if 0 <= index < self.provider_models_list.count():
+            self.provider_models_list.setCurrentRow(index)
+            return True
+        return False
+
+    def _populate_provider_models(
+        self,
+        cfg: ModelProviderConfig,
+        *,
+        select_index: int = -1,
+    ) -> None:
+        self.provider_models_list.blockSignals(True)
+        try:
+            self.provider_models_list.clear()
+            for model_cfg in cfg.models:
+                self.provider_models_list.addItem(self._format_provider_model_label(model_cfg))
+            target = select_index if 0 <= select_index < len(cfg.models) else (
+                0 if cfg.models else -1
+            )
+            if target >= 0:
+                self.provider_models_list.setCurrentRow(target)
+        finally:
+            self.provider_models_list.blockSignals(False)
+
+        if 0 <= (
+            chosen := (
+                select_index
+                if 0 <= select_index < len(cfg.models)
+                else (0 if cfg.models else -1)
+            )
+        ) < len(cfg.models):
+            self._load_model_into_form(chosen)
+        else:
+            self._clear_model_form()
+
+    def _clear_model_form(self) -> None:
+        self._loading_model_form = True
+        self._current_model_index = -1
+        try:
+            self.model_id_edit.clear()
+            self.model_display_name_edit.clear()
+            self.model_context_window_spin.setValue(0)
+            self.model_reasoning_supported_checkbox.setChecked(True)
+            self.model_default_reasoning_combo.setCurrentIndex(1)
+            for cb in self._model_effort_cbs.values():
+                cb.setChecked(True)
+            self._model_editor_widget.setEnabled(False)
+            self.remove_provider_model_button.setEnabled(False)
+        finally:
+            self._loading_model_form = False
+
+    def _sync_model_reasoning_controls_enabled(self) -> None:
+        enabled = self.model_reasoning_supported_checkbox.isChecked()
+        self.model_default_reasoning_combo.setEnabled(enabled)
+        for cb in self._model_effort_cbs.values():
+            cb.setEnabled(enabled)
+
+    def _load_model_into_form(self, index: int) -> None:
+        pid = self._current_provider_id
+        cfg = self._providers.get(pid) if pid is not None else None
+        if cfg is None or not (0 <= index < len(cfg.models)):
+            self._clear_model_form()
+            return
+        model_cfg = cfg.models[index]
+        self._loading_model_form = True
+        self._current_model_index = index
+        try:
+            self._model_editor_widget.setEnabled(True)
+            self.remove_provider_model_button.setEnabled(True)
+            self.model_id_edit.setText(model_cfg.id)
+            self.model_display_name_edit.setText(model_cfg.display_name)
+            self.model_context_window_spin.setValue(model_cfg.context_window or 0)
+            self.model_reasoning_supported_checkbox.setChecked(model_cfg.reasoning_supported)
+
+            effort_idx = self.model_default_reasoning_combo.findData(
+                model_cfg.default_reasoning_effort.value
+            )
+            if effort_idx >= 0:
+                self.model_default_reasoning_combo.setCurrentIndex(effort_idx)
+
+            allowed = set(model_cfg.supported_reasoning_efforts)
+            for effort, cb in self._model_effort_cbs.items():
+                cb.setChecked(effort in allowed)
+            self._sync_model_reasoning_controls_enabled()
+        finally:
+            self._loading_model_form = False
+
+    def _commit_current_model(self) -> None:
+        if self._loading_model_form or self._current_provider_id is None:
+            return
+        cfg = self._providers.get(self._current_provider_id)
+        idx = self._current_model_index
+        if cfg is None or not (0 <= idx < len(cfg.models)):
+            return
+
+        raw_default = self.model_default_reasoning_combo.currentData()
+        default_effort = (
+            ReasoningEffort(raw_default)
+            if isinstance(raw_default, str)
+            else ReasoningEffort.MEDIUM
+        )
+        reasoning_supported = self.model_reasoning_supported_checkbox.isChecked()
+        allowed_efforts = [
+            effort
+            for effort, cb in self._model_effort_cbs.items()
+            if cb.isChecked()
+        ]
+        if reasoning_supported and not allowed_efforts:
+            allowed_efforts = [default_effort]
+        if reasoning_supported and default_effort not in allowed_efforts:
+            default_effort = allowed_efforts[0]
+
+        ctx_val = int(self.model_context_window_spin.value())
+        updated_model = ProviderModelConfig(
+            id=self.model_id_edit.text().strip(),
+            display_name=self.model_display_name_edit.text().strip(),
+            context_window=ctx_val if ctx_val >= 1_024 else None,
+            reasoning_supported=reasoning_supported,
+            default_reasoning_effort=default_effort,
+            supported_reasoning_efforts=allowed_efforts,
+        )
+        cfg.models[idx] = updated_model
+        item = self.provider_models_list.item(idx)
+        if item is not None:
+            item.setText(self._format_provider_model_label(updated_model))
+
+    def _on_provider_model_row_changed(self, row: int) -> None:
+        if self._loading_form:
+            return
+        self._commit_current_model()
+        if row < 0:
+            self._clear_model_form()
+            return
+        self._load_model_into_form(row)
+
+    def _on_add_provider_model_clicked(self) -> None:
+        self.add_provider_model()
+        self.model_id_edit.setFocus()
+        self.model_id_edit.selectAll()
+
+    def _on_remove_provider_model_clicked(self) -> None:
+        self.remove_selected_provider_model()
+
+    def _on_model_reasoning_toggled(self, _checked: bool) -> None:
+        if self._loading_model_form:
+            return
+        self._sync_model_reasoning_controls_enabled()
+        self._commit_current_model()
+
+    def _on_model_field_changed(self) -> None:
+        if self._loading_model_form:
+            return
+        self._commit_current_model()
+        self._refresh_default_model_combo_options()
+
+    def _on_add_discovered_model_clicked(self) -> None:
+        selected_model = self.discovered_models_combo.currentText().strip()
+        pid = self._current_provider_id
+        if not selected_model or pid is None or pid not in self._providers:
+            return
+        cfg = self._providers[pid]
+        for idx, existing in enumerate(cfg.models):
+            if existing.id == selected_model:
+                self.select_provider_model(idx)
+                return
+        self.add_provider_model(
+            ProviderModelConfig(
+                id=selected_model,
+                context_window=cfg.context_window,
+                reasoning_supported=cfg.capabilities.reasoning,
+                default_reasoning_effort=self._original_config.model_reasoning_effort,
+            )
+        )
 
     def _load_provider_into_form(self, provider_id: str) -> None:
         cfg = self._providers.get(provider_id)
@@ -1282,12 +1642,14 @@ class SettingsDialog(QDialog):
             self.cap_usage.setChecked(caps.usage)
             self.cap_cache_usage.setChecked(caps.cache_usage)
 
+            self._populate_provider_models(cfg)
             self._refresh_key_status_label(provider_id, cfg)
 
             models = self._discovered_models_by_provider.get(provider_id, [])
             self.discovered_models_combo.clear()
             for model_name in models:
                 self.discovered_models_combo.addItem(model_name, model_name)
+            self.add_discovered_model_button.setEnabled(bool(models))
             self.use_default_model_button.setEnabled(bool(models))
             if models:
                 self.probe_status_label.setText(f"{len(models)} discovered model(s)")
@@ -1316,6 +1678,7 @@ class SettingsDialog(QDialog):
     def _commit_current_provider(self) -> None:
         if self._loading_form or self._current_provider_id is None:
             return
+        self._commit_current_model()
         pid = self._current_provider_id
         existing = self._providers.get(pid)
         if existing is None:
@@ -1350,6 +1713,7 @@ class SettingsDialog(QDialog):
             context_window=prov_ctx if prov_ctx >= 1_024 else None,
             max_concurrent_sessions=int(self.provider_max_sessions_spin.value()),
             default_headers=dict(existing.default_headers),
+            models=[m.model_copy(deep=True) for m in existing.models],
             capabilities=ProviderCapabilities(
                 streaming_tools=self.cap_streaming_tools.isChecked(),
                 images=self.cap_images.isChecked(),

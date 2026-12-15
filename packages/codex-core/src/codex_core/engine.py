@@ -72,6 +72,7 @@ from codex_protocol import (
     MentionInput,
     PlanItem,
     ProtocolEvent,
+    ReasoningEffort,
     ReasoningItem,
     SkillInput,
     TextInput,
@@ -1403,6 +1404,7 @@ class CodexEngine:
         mode: WorkMode = WorkMode.DEFAULT,
         provider: str | None = None,
         model: str | None = None,
+        reasoning_effort: ReasoningEffort | None = None,
         idempotency_key: str | None = None,
         output_schema: dict[str, Any] | None = None,
         goal_verify_command: str | None = None,
@@ -1458,6 +1460,7 @@ class CodexEngine:
                 thread=thread,
                 turn=turn,
                 inputs=list(inputs),
+                reasoning_effort=reasoning_effort,
                 output_schema=output_schema,
                 goal_verify_command=goal_verify_command,
                 max_goal_rounds=max_goal_rounds,
@@ -1476,6 +1479,7 @@ class CodexEngine:
         mode: WorkMode = WorkMode.DEFAULT,
         provider: str | None = None,
         model: str | None = None,
+        reasoning_effort: ReasoningEffort | None = None,
         idempotency_key: str | None = None,
         output_schema: dict[str, Any] | None = None,
         goal_verify_command: str | None = None,
@@ -1489,6 +1493,7 @@ class CodexEngine:
             mode=mode,
             provider=provider,
             model=model,
+            reasoning_effort=reasoning_effort,
             idempotency_key=idempotency_key,
             output_schema=output_schema,
             goal_verify_command=goal_verify_command,
@@ -1955,6 +1960,7 @@ class CodexEngine:
         thread: Thread,
         turn: Turn,
         inputs: list[InputItem],
+        reasoning_effort: ReasoningEffort | None = None,
         output_schema: dict[str, Any] | None = None,
         goal_verify_command: str | None = None,
         max_goal_rounds: int = 3,
@@ -2191,6 +2197,7 @@ class CodexEngine:
                     messages,
                     cfg,
                     provider_id=thread.provider,
+                    model_id=thread.model,
                     last_reported_input_tokens=last_reported_tokens,
                     messages_since_report=msgs_since_report,
                 ):
@@ -2228,11 +2235,16 @@ class CodexEngine:
                         )
 
                     try:
+                        effective_effort = cfg.effective_reasoning_effort(
+                            thread.provider,
+                            thread.model,
+                            override=reasoning_effort,
+                        )
                         raw_stream = provider.stream(
                             model=thread.model,
                             messages=request_messages,
                             tools=tool_schemas,
-                            reasoning_effort=cfg.model_reasoning_effort.value,
+                            reasoning_effort=effective_effort,
                         )
                         guarded_stream = _iter_with_idle_timeout(
                             raw_stream,

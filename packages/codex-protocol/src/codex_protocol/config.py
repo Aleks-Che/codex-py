@@ -49,6 +49,24 @@ class ProviderCapabilities(BaseModel):
     cancellation: bool = True
 
 
+class ProviderModelConfig(BaseModel):
+    """Per-model configuration attached to a provider (context window & reasoning modes)."""
+
+    id: str
+    display_name: str = ""
+    context_window: int | None = Field(default=None, ge=1_024)
+    reasoning_supported: bool = True
+    default_reasoning_effort: ReasoningEffort = ReasoningEffort.MEDIUM
+    supported_reasoning_efforts: list[ReasoningEffort] = Field(
+        default_factory=lambda: [
+            ReasoningEffort.LOW,
+            ReasoningEffort.MEDIUM,
+            ReasoningEffort.HIGH,
+            ReasoningEffort.EXTRA_HIGH,
+        ]
+    )
+
+
 class ModelProviderConfig(BaseModel):
     """Configuration for a model provider (Ollama, LM Studio, vLLM, OpenAI, OpenRouter)."""
 
@@ -64,6 +82,17 @@ class ModelProviderConfig(BaseModel):
     stream_max_retries: int = Field(default=3, ge=0, le=10)
     context_window: int | None = Field(default=None, ge=1_024)
     max_concurrent_sessions: int = Field(default=4, ge=1, le=64)
+    models: list[ProviderModelConfig] = Field(default_factory=list)
+
+    def find_model(self, model_id: str) -> ProviderModelConfig | None:
+        """Return matching ``ProviderModelConfig`` by ID, or ``None`` if not configured."""
+        cleaned = model_id.strip()
+        if not cleaned:
+            return None
+        for entry in self.models:
+            if entry.id == cleaned:
+                return entry
+        return None
 
 
 DEFAULT_COMMIT_PROMPT = (
@@ -185,17 +214,67 @@ class CodexConfig(BaseModel):
     disabled_skills: list[str] = Field(default_factory=lambda: ["auto-commit"])
     projects: dict[str, ProjectConfigEntry] = Field(default_factory=dict)
 
-    def effective_context_window(self, provider_id: str | None = None) -> int:
-        """Return active context window for ``provider_id``, or the global default."""
+    def get_provider_model(
+        self,
+        provider_id: str | None = None,
+        model_id: str | None = None,
+    ) -> ProviderModelConfig | None:
+        """Return matching ``ProviderModelConfig`` for ``(provider_id, model_id)``, if saved."""
         pid = provider_id or self.model_provider
+        mid = model_id or self.model
         provider = self.model_providers.get(pid)
-        if (
-            provider is not None
-            and provider.context_window is not None
-            and provider.context_window > 0
-        ):
-            return provider.context_window
+        if provider is None:
+            return None
+        return provider.find_model(mid)
+
+    def effective_context_window(
+        self,
+        provider_id: str | None = None,
+        model_id: str | None = None,
+    ) -> int:
+        """Return active context window: model override -> provider override -> global default."""
+        pid = provider_id or self.model_provider
+        mid = model_id or self.model
+        provider = self.model_providers.get(pid)
+        if provider is not None:
+            model_cfg = provider.find_model(mid)
+            if (
+                model_cfg is not None
+                and model_cfg.context_window is not None
+                and model_cfg.context_window > 0
+            ):
+                return model_cfg.context_window
+            if provider.context_window is not None and provider.context_window > 0:
+                return provider.context_window
         return self.model_context_window
+
+    def effective_reasoning_effort(
+        self,
+        provider_id: str | None = None,
+        model_id: str | None = None,
+        *,
+        override: ReasoningEffort | None = None,
+    ) -> str | None:
+        """Return effective reasoning effort value for ``(provider_id, model_id)`` or ``None``."""
+        pid = provider_id or self.model_provider
+        mid = model_id or self.model
+        provider = self.model_providers.get(pid)
+        model_cfg = provider.find_model(mid) if provider is not None else None
+        if model_cfg is not None:
+            if not model_cfg.reasoning_supported:
+                return None
+            if override is not None:
+                if (
+                    not model_cfg.supported_reasoning_efforts
+                    or override in model_cfg.supported_reasoning_efforts
+                ):
+                    return override.value
+                return model_cfg.default_reasoning_effort.value
+            return model_cfg.default_reasoning_effort.value
+        if provider is not None and not provider.capabilities.reasoning:
+            return None
+        chosen = override or self.model_reasoning_effort
+        return chosen.value
 
     def effective_max_concurrent_sessions(self, provider_id: str | None = None) -> int:
         """Return total concurrent API sessions allowed for ``provider_id`` (including root)."""

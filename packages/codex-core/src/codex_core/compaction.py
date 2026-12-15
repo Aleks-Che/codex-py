@@ -281,13 +281,14 @@ class ContextCompactor:
         config: CodexConfig,
         *,
         provider_id: str | None = None,
+        model_id: str | None = None,
         last_reported_input_tokens: int | None = None,
         messages_since_report: list[dict[str, Any]] | None = None,
     ) -> bool:
         """Return ``True`` when effective tokens meet/exceed the compaction threshold."""
         if len(messages) <= 4:
             return False
-        window = config.effective_context_window(provider_id)
+        window = config.effective_context_window(provider_id, model_id)
         threshold = int(window * config.compact_threshold_ratio)
         effective = self.estimate_effective_tokens(
             messages,

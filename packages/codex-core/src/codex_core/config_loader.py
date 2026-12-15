@@ -347,6 +347,22 @@ def save_user_config(config: CodexConfig, *, home: Path | None = None) -> Path:
                 lines.append(f"{_toml_key(header_name)} = {_toml_value(header_val)}")
             lines.append("")
 
+        for model_cfg in provider.models:
+            if not model_cfg.id.strip():
+                continue
+            lines.append(f"[[model_providers.{provider_key}.models]]")
+            lines.append(f"id = {_toml_value(model_cfg.id)}")
+            if model_cfg.display_name:
+                lines.append(f"display_name = {_toml_value(model_cfg.display_name)}")
+            if model_cfg.context_window is not None:
+                lines.append(f"context_window = {_toml_value(model_cfg.context_window)}")
+            lines.append(f"reasoning_supported = {_toml_value(model_cfg.reasoning_supported)}")
+            effort_val = _toml_value(model_cfg.default_reasoning_effort.value)
+            lines.append(f"default_reasoning_effort = {effort_val}")
+            efforts = [e.value for e in model_cfg.supported_reasoning_efforts]
+            lines.append(f"supported_reasoning_efforts = {_toml_value(efforts)}")
+            lines.append("")
+
     payload = "\n".join(lines)
     tomllib.loads(payload)
 

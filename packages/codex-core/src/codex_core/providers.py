@@ -761,7 +761,11 @@ class OpenAICompatibleProvider:
             payload["tools"] = _format_chat_tools(tools)
         if self.capabilities.usage:
             payload["stream_options"] = {"include_usage": True}
-        if self.capabilities.reasoning and reasoning_effort:
+        model_cfg = self._config.find_model(model)
+        allow_reasoning = (
+            model_cfg.reasoning_supported if model_cfg is not None else self.capabilities.reasoning
+        )
+        if allow_reasoning and reasoning_effort:
             payload["reasoning_effort"] = reasoning_effort
 
         url = f"{self._config.base_url.rstrip('/')}/chat/completions"
@@ -958,7 +962,11 @@ class OpenAIResponsesProvider:
         }
         if tools:
             payload["tools"] = _format_responses_tools(tools)
-        if self.capabilities.reasoning and reasoning_effort:
+        model_cfg = self._config.find_model(model)
+        allow_reasoning = (
+            model_cfg.reasoning_supported if model_cfg is not None else self.capabilities.reasoning
+        )
+        if allow_reasoning and reasoning_effort:
             payload["reasoning"] = {"effort": reasoning_effort}
 
         url = f"{self._config.base_url.rstrip('/')}/responses"

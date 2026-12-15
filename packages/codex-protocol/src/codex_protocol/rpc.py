@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from codex_protocol.items import (
     ContextCompactionItem,
     InputItem,
+    ReasoningEffort,
     Thread,
     Turn,
     WorkMode,
@@ -141,6 +142,7 @@ class TurnStartParams(BaseModel):
     mode: WorkMode = WorkMode.DEFAULT
     provider: str | None = None
     model: str | None = None
+    reasoning_effort: ReasoningEffort | None = None
     idempotency_key: str | None = None
     output_schema: dict[str, Any] | None = None
 

@@ -22,6 +22,7 @@ from codex_protocol import (
     InitializeResult,
     InputItem,
     ProtocolEvent,
+    ReasoningEffort,
     RpcError,
     RpcNotification,
     RpcRequest,
@@ -423,6 +424,7 @@ class AsyncCodex:
         mode: WorkMode = WorkMode.DEFAULT,
         provider: str | None = None,
         model: str | None = None,
+        reasoning_effort: ReasoningEffort | None = None,
         idempotency_key: str | None = None,
         output_schema: dict[str, Any] | None = None,
     ) -> TurnHandle:
@@ -435,6 +437,7 @@ class AsyncCodex:
             mode=mode,
             provider=provider,
             model=model,
+            reasoning_effort=reasoning_effort,
             idempotency_key=idempotency_key,
             output_schema=output_schema,
         )

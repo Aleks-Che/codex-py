@@ -784,6 +784,7 @@ class CodexAppServer:
             mode=parsed.mode,
             provider=parsed.provider,
             model=parsed.model,
+            reasoning_effort=parsed.reasoning_effort,
             idempotency_key=parsed.idempotency_key,
             output_schema=parsed.output_schema,
             on_event=self._emit_event,

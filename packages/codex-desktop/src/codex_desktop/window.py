@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import Callable, Coroutine
+from functools import partial
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -17,14 +18,17 @@ from PySide6.QtWidgets import (
     QDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
     QSplitter,
     QStatusBar,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -64,10 +68,24 @@ from codex_protocol import (
     InputItem,
     LocalImageInput,
     MentionInput,
+    ReasoningEffort,
     WorkMode,
 )
 
 _T = TypeVar("_T")
+
+_REASONING_LABELS: dict[ReasoningEffort, str] = {
+    ReasoningEffort.LOW: "Low",
+    ReasoningEffort.MEDIUM: "Medium",
+    ReasoningEffort.HIGH: "High",
+    ReasoningEffort.EXTRA_HIGH: "Extra High",
+}
+_ALL_REASONING_EFFORTS: tuple[ReasoningEffort, ...] = (
+    ReasoningEffort.LOW,
+    ReasoningEffort.MEDIUM,
+    ReasoningEffort.HIGH,
+    ReasoningEffort.EXTRA_HIGH,
+)
 
 _DEFAULT_MODELS: dict[str, str] = {
     "ollama": "qwen2.5-coder:14b",
@@ -181,12 +199,28 @@ class CodexMainWindow(QMainWindow):
 
         cfg = self._controller.config
         resolved_provider = provider if provider is not None else cfg.model_provider
+        prov_cfg = cfg.model_providers.get(resolved_provider)
         if model is not None:
             resolved_model = model
         elif provider is None or provider == cfg.model_provider:
             resolved_model = cfg.model
+        elif prov_cfg is not None and prov_cfg.models:
+            resolved_model = prov_cfg.models[0].id
         else:
             resolved_model = _DEFAULT_MODELS.get(resolved_provider, cfg.model)
+
+        saved_model_cfg = cfg.get_provider_model(resolved_provider, resolved_model)
+        if saved_model_cfg is not None:
+            self._selected_reasoning_effort: ReasoningEffort | None = (
+                saved_model_cfg.default_reasoning_effort
+                if saved_model_cfg.reasoning_supported
+                else None
+            )
+        elif prov_cfg is not None and not prov_cfg.capabilities.reasoning:
+            self._selected_reasoning_effort = None
+        else:
+            self._selected_reasoning_effort = cfg.model_reasoning_effort
+        self._model_submenus: list[QMenu] = []
 
         self._build_ui(provider=resolved_provider, model=resolved_model)
         self._wire_signals()
@@ -226,6 +260,14 @@ class CodexMainWindow(QMainWindow):
     @property
     def model_input(self) -> QLineEdit:
         return self._model_input
+
+    @property
+    def model_picker_button(self) -> QToolButton:
+        return self._model_picker_button
+
+    @property
+    def model_picker_menu(self) -> QMenu:
+        return self._model_picker_menu
 
     @property
     def mode_combo(self) -> QComboBox:
@@ -283,10 +325,21 @@ class CodexMainWindow(QMainWindow):
         top_layout.addWidget(self._provider_combo)
 
         top_layout.addWidget(QLabel("Model:", top_bar))
+        self._model_picker_button = QToolButton(top_bar)
+        self._model_picker_button.setObjectName("modelPickerButton")
+        self._model_picker_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self._model_picker_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self._model_picker_button.setMinimumWidth(220)
+        self._model_picker_button.setMaximumWidth(360)
+        self._model_picker_menu = QMenu(self._model_picker_button)
+        self._model_picker_menu.aboutToShow.connect(self._rebuild_model_picker_menu)
+        self._model_picker_button.setMenu(self._model_picker_menu)
+        top_layout.addWidget(self._model_picker_button)
+
+        # Hidden synced QLineEdit preserved for programmatic access & autocomplete tests.
         self._model_input = QLineEdit(top_bar)
         self._model_input.setObjectName("modelInput")
-        self._model_input.setMinimumWidth(200)
-        self._model_input.setMaximumWidth(280)
+        self._model_input.setVisible(False)
         self._model_completer_model = QStringListModel(self)
         self._model_completer = QCompleter(self._model_completer_model, self)
         self._model_completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
@@ -295,7 +348,8 @@ class CodexMainWindow(QMainWindow):
         resolved_model = model or _DEFAULT_MODELS.get(provider, self._controller.config.model)
         self._model_input.setText(resolved_model)
         self.set_available_models([resolved_model])
-        top_layout.addWidget(self._model_input)
+        self._refresh_model_picker_label()
+        self._rebuild_model_picker_menu()
 
         top_layout.addWidget(QLabel("Mode:", top_bar))
         self._mode_combo = QComboBox(top_bar)
@@ -351,7 +405,7 @@ class CodexMainWindow(QMainWindow):
         self._context_progress.setFormat("Context: %p%")
         status_bar.addPermanentWidget(self._context_progress)
 
-        ctx_window = self._controller.config.effective_context_window(provider)
+        ctx_window = self._controller.config.effective_context_window(provider, resolved_model)
         self._token_label = QPushButton(f"0 / {ctx_window:,} tokens", status_bar)
         self._token_label.setObjectName("statusTokenButton")
         self._token_label.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -363,6 +417,7 @@ class CodexMainWindow(QMainWindow):
 
     def _wire_signals(self) -> None:
         self._provider_combo.currentTextChanged.connect(self._on_provider_changed)
+        self._model_input.textChanged.connect(lambda _text: self._refresh_model_picker_label())
         self._settings_button.clicked.connect(lambda _checked=False: self.open_settings_dialog())
         self._settings_shortcut.activated.connect(lambda: self.open_settings_dialog())
         self._theme_button.clicked.connect(self.toggle_theme)
@@ -404,6 +459,315 @@ class CodexMainWindow(QMainWindow):
     def selected_model(self) -> str:
         text = self._model_input.text().strip()
         return text or _DEFAULT_MODELS.get(self.selected_provider(), "qwen2.5-coder:14b")
+
+    def selected_reasoning_effort(self) -> ReasoningEffort | None:
+        """Return currently selected reasoning effort, or ``None`` if disabled for this model."""
+        cfg = self._controller.config
+        prov_id = self.selected_provider()
+        model_id = self.selected_model()
+        saved = cfg.get_provider_model(prov_id, model_id)
+        if saved is not None:
+            if not saved.reasoning_supported:
+                return None
+            if (
+                self._selected_reasoning_effort is not None
+                and (
+                    not saved.supported_reasoning_efforts
+                    or self._selected_reasoning_effort in saved.supported_reasoning_efforts
+                )
+            ):
+                return self._selected_reasoning_effort
+            return saved.default_reasoning_effort
+        prov_cfg = cfg.model_providers.get(prov_id)
+        if prov_cfg is not None and not prov_cfg.capabilities.reasoning:
+            return None
+        return self._selected_reasoning_effort or cfg.model_reasoning_effort
+
+    def _refresh_model_picker_label(self) -> None:
+        prov_id = self.selected_provider()
+        model_id = self.selected_model()
+        cfg = self._controller.config
+        saved = cfg.get_provider_model(prov_id, model_id)
+        label = (
+            saved.display_name.strip()
+            if saved is not None and saved.display_name.strip()
+            else model_id
+        )
+        effort = self.selected_reasoning_effort()
+        if effort is not None:
+            effort_text = _REASONING_LABELS.get(effort, effort.value)
+            self._model_picker_button.setText(f"{label}  ·  {effort_text}")
+        else:
+            self._model_picker_button.setText(label)
+        ctx_window = cfg.effective_context_window(prov_id, model_id)
+        self._model_picker_button.setToolTip(
+            f"Provider: {prov_id}\n"
+            f"Model: {model_id}\n"
+            f"Context window: {ctx_window:,} tokens\n"
+            f"Reasoning: {effort.value if effort is not None else 'off'}\n"
+            "Click to switch provider, model, or reasoning mode"
+        )
+
+    def _add_model_menu_entry(
+        self,
+        parent_menu: QMenu,
+        *,
+        provider_id: str,
+        model_id: str,
+        display_name: str = "",
+        context_window: int | None = None,
+        reasoning_supported: bool = True,
+        default_effort: ReasoningEffort = ReasoningEffort.MEDIUM,
+        allowed_efforts: list[ReasoningEffort] | None = None,
+    ) -> None:
+        cur_provider = self.selected_provider()
+        cur_model = self.selected_model()
+        cur_effort = self.selected_reasoning_effort()
+        is_active = provider_id == cur_provider and model_id == cur_model
+
+        base_name = (
+            f"{display_name.strip()} ({model_id})"
+            if display_name.strip() and display_name.strip() != model_id
+            else model_id
+        )
+        ctx_suffix = f" · {context_window // 1000}k" if context_window else ""
+        prefix = "✓ " if is_active else ""
+
+        if reasoning_supported:
+            efforts = list(allowed_efforts) if allowed_efforts else list(_ALL_REASONING_EFFORTS)
+            submenu = parent_menu.addMenu(f"{prefix}{base_name}{ctx_suffix}")
+            self._model_submenus.append(submenu)
+            for effort in efforts:
+                effort_label = _REASONING_LABELS.get(effort, effort.value)
+                if effort == default_effort:
+                    effort_label = f"{effort_label} (default)"
+                act = submenu.addAction(effort_label)
+                act.setCheckable(True)
+                act.setChecked(is_active and cur_effort == effort)
+                act.triggered.connect(
+                    partial(
+                        self._on_model_menu_triggered,
+                        provider_id,
+                        model_id,
+                        effort,
+                    )
+                )
+        else:
+            act = parent_menu.addAction(f"{prefix}{base_name}{ctx_suffix} · no reasoning")
+            act.setCheckable(True)
+            act.setChecked(is_active)
+            act.triggered.connect(
+                partial(
+                    self._on_model_menu_triggered,
+                    provider_id,
+                    model_id,
+                    None,
+                )
+            )
+
+    def _on_model_menu_triggered(
+        self,
+        provider_id: str,
+        model_id: str,
+        effort: ReasoningEffort | None,
+        _checked: bool = False,
+    ) -> None:
+        self.select_provider_model(provider_id, model_id, reasoning_effort=effort)
+
+    def _rebuild_model_picker_menu(self) -> None:
+        self._model_picker_menu.clear()
+        self._model_submenus.clear()
+
+        cfg = self._controller.config
+        cur_provider = self.selected_provider()
+        cur_model = self.selected_model()
+        prov_cfg = cfg.model_providers.get(cur_provider)
+
+        header_title = (
+            f"{prov_cfg.name} ({cur_provider})" if prov_cfg is not None else cur_provider
+        )
+        header_act = self._model_picker_menu.addAction(header_title)
+        header_act.setEnabled(False)
+
+        listed_ids: set[str] = set()
+        if prov_cfg is not None:
+            for model_cfg in prov_cfg.models:
+                if not model_cfg.id.strip() or model_cfg.id in listed_ids:
+                    continue
+                listed_ids.add(model_cfg.id)
+                self._add_model_menu_entry(
+                    self._model_picker_menu,
+                    provider_id=cur_provider,
+                    model_id=model_cfg.id,
+                    display_name=model_cfg.display_name,
+                    context_window=model_cfg.context_window or prov_cfg.context_window,
+                    reasoning_supported=model_cfg.reasoning_supported,
+                    default_effort=model_cfg.default_reasoning_effort,
+                    allowed_efforts=list(model_cfg.supported_reasoning_efforts),
+                )
+
+        # Ensure current model and any discovered models for this provider remain selectable.
+        fallback_reasoning = prov_cfg.capabilities.reasoning if prov_cfg is not None else False
+        fallback_ctx = prov_cfg.context_window if prov_cfg is not None else None
+        extra_models: list[str] = []
+        if cur_model and cur_model not in listed_ids:
+            extra_models.append(cur_model)
+        if not listed_ids:
+            for discovered in self._available_models:
+                if discovered and discovered not in listed_ids and discovered not in extra_models:
+                    extra_models.append(discovered)
+        for extra_id in extra_models:
+            listed_ids.add(extra_id)
+            self._add_model_menu_entry(
+                self._model_picker_menu,
+                provider_id=cur_provider,
+                model_id=extra_id,
+                context_window=fallback_ctx,
+                reasoning_supported=fallback_reasoning,
+                default_effort=cfg.model_reasoning_effort,
+            )
+
+        # Other saved providers as cascading submenus (provider -> model -> reasoning effort).
+        other_providers = [
+            (pid, pcfg)
+            for pid, pcfg in cfg.model_providers.items()
+            if pid != cur_provider
+        ]
+        if other_providers:
+            self._model_picker_menu.addSeparator()
+            other_hdr = self._model_picker_menu.addAction("Other Providers")
+            other_hdr.setEnabled(False)
+            for other_pid, other_cfg in other_providers:
+                prov_submenu = self._model_picker_menu.addMenu(
+                    f"{other_cfg.name} ({other_pid})"
+                )
+                self._model_submenus.append(prov_submenu)
+                if other_cfg.models:
+                    for model_cfg in other_cfg.models:
+                        if not model_cfg.id.strip():
+                            continue
+                        self._add_model_menu_entry(
+                            prov_submenu,
+                            provider_id=other_pid,
+                            model_id=model_cfg.id,
+                            display_name=model_cfg.display_name,
+                            context_window=model_cfg.context_window or other_cfg.context_window,
+                            reasoning_supported=model_cfg.reasoning_supported,
+                            default_effort=model_cfg.default_reasoning_effort,
+                            allowed_efforts=list(model_cfg.supported_reasoning_efforts),
+                        )
+                else:
+                    default_id = _DEFAULT_MODELS.get(other_pid, cfg.model)
+                    self._add_model_menu_entry(
+                        prov_submenu,
+                        provider_id=other_pid,
+                        model_id=default_id,
+                        context_window=other_cfg.context_window,
+                        reasoning_supported=other_cfg.capabilities.reasoning,
+                        default_effort=cfg.model_reasoning_effort,
+                    )
+
+        self._model_picker_menu.addSeparator()
+        custom_act = self._model_picker_menu.addAction("Custom model ID...")
+        custom_act.triggered.connect(lambda _checked=False: self._prompt_custom_model())
+        configure_act = self._model_picker_menu.addAction("Configure provider models...")
+        configure_act.triggered.connect(
+            lambda _checked=False: self.open_settings_dialog(
+                initial_tab=0,
+                initial_provider=cur_provider,
+            )
+        )
+
+    def _prompt_custom_model(self) -> None:
+        current = self.selected_model()
+        text, accepted = QInputDialog.getText(
+            self,
+            "Custom Model ID",
+            f"Enter model ID for provider '{self.selected_provider()}':",
+            text=current,
+        )
+        cleaned = text.strip()
+        if accepted and cleaned:
+            self.select_provider_model(
+                self.selected_provider(),
+                cleaned,
+                reasoning_effort=self._selected_reasoning_effort,
+            )
+
+    def select_provider_model(
+        self,
+        provider_id: str,
+        model_id: str,
+        *,
+        reasoning_effort: ReasoningEffort | None = None,
+    ) -> None:
+        """Switch active provider, model, and reasoning effort live from the main screen."""
+        cleaned_provider = provider_id.strip() or self.selected_provider()
+        cleaned_model = model_id.strip() or self.selected_model()
+
+        if self._provider_combo.findText(cleaned_provider) < 0:
+            self._populate_provider_combo(select_provider=cleaned_provider)
+        else:
+            self._provider_combo.blockSignals(True)
+            try:
+                self._provider_combo.setCurrentText(cleaned_provider)
+            finally:
+                self._provider_combo.blockSignals(False)
+
+        self._model_input.blockSignals(True)
+        try:
+            self._model_input.setText(cleaned_model)
+        finally:
+            self._model_input.blockSignals(False)
+
+        cfg = self._controller.config
+        saved = cfg.get_provider_model(cleaned_provider, cleaned_model)
+        prov_cfg = cfg.model_providers.get(cleaned_provider)
+        if saved is not None:
+            if not saved.reasoning_supported:
+                self._selected_reasoning_effort = None
+            elif reasoning_effort is not None:
+                self._selected_reasoning_effort = reasoning_effort
+            else:
+                self._selected_reasoning_effort = saved.default_reasoning_effort
+        elif prov_cfg is not None and not prov_cfg.capabilities.reasoning:
+            self._selected_reasoning_effort = None
+        else:
+            self._selected_reasoning_effort = (
+                reasoning_effort
+                if reasoning_effort is not None
+                else cfg.model_reasoning_effort
+            )
+
+        # Keep controller config aligned so new threads and next turns inherit the selection.
+        updated_cfg = cfg.model_copy(deep=True)
+        updated_cfg.model_provider = cleaned_provider
+        updated_cfg.model = cleaned_model
+        if self._selected_reasoning_effort is not None:
+            updated_cfg.model_reasoning_effort = self._selected_reasoning_effort
+        self._controller._config = updated_cfg
+        if self._controller.is_started:
+            self._schedule_task(self._controller.update_config(updated_cfg, persist=False))
+
+        eff_window = updated_cfg.effective_context_window(cleaned_provider, cleaned_model)
+        if self._active_thread_id is not None:
+            active_model = self._controller.get_thread_model(self._active_thread_id)
+            if active_model is not None:
+                active_model.context_window = eff_window
+                self._update_context_status(active_model)
+        else:
+            self._token_label.setText(f"0 / {eff_window:,} tokens")
+
+        self._refresh_model_picker_label()
+        self._rebuild_model_picker_menu()
+        effort_tag = (
+            f" ({self._selected_reasoning_effort.value})"
+            if self._selected_reasoning_effort is not None
+            else ""
+        )
+        self._status_message.setText(
+            f"Selected {cleaned_provider} / {cleaned_model}{effort_tag}"
+        )
 
     def selected_mode(self) -> WorkMode:
         raw = self._mode_combo.currentData()
@@ -507,9 +871,30 @@ class CodexMainWindow(QMainWindow):
         if config.model:
             self._model_input.setText(config.model)
 
+        saved_model = config.get_provider_model(config.model_provider, config.model)
+        if saved_model is not None:
+            self._selected_reasoning_effort = (
+                saved_model.default_reasoning_effort
+                if saved_model.reasoning_supported
+                else None
+            )
+        else:
+            prov_cfg = config.model_providers.get(config.model_provider)
+            if prov_cfg is not None and not prov_cfg.capabilities.reasoning:
+                self._selected_reasoning_effort = None
+            else:
+                self._selected_reasoning_effort = config.model_reasoning_effort
+
+        configured_models = [
+            m.id.strip()
+            for pcfg in config.model_providers.values()
+            for m in pcfg.models
+            if m.id.strip()
+        ]
         merged_models: list[str] = []
         for candidate in [
             config.model,
+            *configured_models,
             *(discovered_models or []),
             *self._available_models,
         ]:
@@ -521,12 +906,19 @@ class CodexMainWindow(QMainWindow):
             active_model = self._controller.get_thread_model(self._active_thread_id)
             if active_model is not None:
                 active_model.context_window = config.effective_context_window(
-                    active_model.thread.provider
+                    active_model.thread.provider,
+                    active_model.thread.model,
                 )
                 self._update_context_status(active_model)
         else:
-            eff_window = config.effective_context_window(self.selected_provider())
+            eff_window = config.effective_context_window(
+                self.selected_provider(),
+                self.selected_model(),
+            )
             self._token_label.setText(f"0 / {eff_window:,} tokens")
+
+        self._refresh_model_picker_label()
+        self._rebuild_model_picker_menu()
 
         from codex_desktop.main import configure_desktop_logging
 
@@ -555,7 +947,12 @@ class CodexMainWindow(QMainWindow):
         self._apply_config_to_ui(updated, discovered_models=discovered_models)
         return updated
 
-    def open_settings_dialog(self, *, initial_tab: int = 0) -> None:
+    def open_settings_dialog(
+        self,
+        *,
+        initial_tab: int = 0,
+        initial_provider: str | None = None,
+    ) -> None:
         """Open the native API Provider & Settings dialog and apply accepted changes live."""
         dialog = SettingsDialog(
             self._controller.config,
@@ -563,6 +960,8 @@ class CodexMainWindow(QMainWindow):
             initial_tab=initial_tab,
             parent=self,
         )
+        if initial_provider:
+            dialog.select_provider(initial_provider)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
 
@@ -692,18 +1091,32 @@ class CodexMainWindow(QMainWindow):
             self._status_message.setText(f"Error: {exc}")
 
     def _on_provider_changed(self, provider: str) -> None:
-        if provider in _DEFAULT_MODELS and self._model_input.text().strip() in set(
-            _DEFAULT_MODELS.values()
+        cfg = self._controller.config
+        prov_cfg = cfg.model_providers.get(provider)
+        current_model = self._model_input.text().strip()
+
+        if prov_cfg is not None and prov_cfg.models:
+            saved_ids = [m.id for m in prov_cfg.models if m.id.strip()]
+            if saved_ids and current_model not in saved_ids:
+                next_model = saved_ids[0]
+            else:
+                next_model = current_model or saved_ids[0]
+            saved_entry = prov_cfg.find_model(next_model)
+            next_effort = (
+                saved_entry.default_reasoning_effort
+                if saved_entry is not None and saved_entry.reasoning_supported
+                else None
+            )
+            self.select_provider_model(provider, next_model, reasoning_effort=next_effort)
+            return
+
+        if provider in _DEFAULT_MODELS and (
+            not current_model or current_model in set(_DEFAULT_MODELS.values())
         ):
-            self._model_input.setText(_DEFAULT_MODELS[provider])
-        eff_window = self._controller.config.effective_context_window(provider)
-        if self._active_thread_id is not None:
-            active_model = self._controller.get_thread_model(self._active_thread_id)
-            if active_model is not None:
-                active_model.context_window = eff_window
-                self._update_context_status(active_model)
-                return
-        self._token_label.setText(f"0 / {eff_window:,} tokens")
+            next_model = _DEFAULT_MODELS[provider]
+        else:
+            next_model = current_model or _DEFAULT_MODELS.get(provider, cfg.model)
+        self.select_provider_model(provider, next_model)
 
     def _on_project_added(self, folder: str) -> None:
         workspace = self._controller.add_project(folder)
@@ -823,6 +1236,7 @@ class CodexMainWindow(QMainWindow):
                 mode=self.selected_mode(),
                 provider=self.selected_provider(),
                 model=self.selected_model(),
+                reasoning_effort=self.selected_reasoning_effort(),
             )
         except Exception as exc:
             self._chat_panel.set_running(False)
@@ -894,6 +1308,7 @@ class CodexMainWindow(QMainWindow):
                 mode=self.selected_mode(),
                 provider=self.selected_provider(),
                 model=self.selected_model(),
+                reasoning_effort=self.selected_reasoning_effort(),
                 attachments=attachments or None,
             )
             self._status_message.setText(f"Running turn on {thread_id}...")
