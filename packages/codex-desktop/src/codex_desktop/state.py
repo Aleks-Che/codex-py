@@ -64,6 +64,8 @@ class ThreadUiModel:
     pending_approvals: dict[str, PendingApprovalState] = field(default_factory=dict)
     usage: TokenUsage = field(default_factory=TokenUsage)
     context_window: int = 128_000
+    activity_text: str = ""
+    last_error: str | None = None
 
     @property
     def context_percent(self) -> float:

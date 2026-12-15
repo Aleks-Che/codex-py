@@ -394,12 +394,38 @@ QPushButton#sendButton, QPushButton[role="primary"] {{
     background-color: {p.accent_primary};
     color: {p.accent_on_primary};
     border: 1px solid {p.accent_primary};
+    border-radius: 8px;
+    padding: 4px;
     font-weight: 600;
 }}
 
 QPushButton#sendButton:hover, QPushButton[role="primary"]:hover {{
     background-color: {p.accent_primary_hover};
     border-color: {p.accent_primary_hover};
+}}
+
+QPushButton#sendButton:disabled {{
+    background-color: {p.bg_elevated};
+    color: {p.fg_muted};
+    border: 1px solid {p.border_subtle};
+}}
+
+QPushButton#iconButton {{
+    background-color: {p.bg_elevated};
+    color: {p.fg_primary};
+    border: 1px solid {p.border_subtle};
+    border-radius: 8px;
+    padding: 4px;
+}}
+
+QPushButton#iconButton:hover {{
+    background-color: {p.bg_hover};
+    border-color: {p.border_strong};
+}}
+
+QPushButton#iconButton:disabled {{
+    color: {p.fg_muted};
+    background-color: {p.bg_surface};
 }}
 
 QPushButton#approveButton, QPushButton[role="approve"] {{
@@ -442,6 +468,17 @@ QPushButton[role="decline"]:hover,
 QPushButton[role="danger"]:hover {{
     background-color: {p.decline_hover};
     border-color: {p.decline_hover};
+}}
+
+QPushButton#interruptButton {{
+    border-radius: 8px;
+    padding: 4px;
+}}
+
+QPushButton#interruptButton:disabled {{
+    background-color: {p.bg_elevated};
+    color: {p.fg_muted};
+    border: 1px solid {p.border_subtle};
 }}
 
 /* === Status Badges === */
@@ -502,6 +539,60 @@ QFrame#approvalCard {{
     border: 1px solid {p.status_approval_fg};
     border-radius: 8px;
     padding: 10px;
+}}
+
+QFrame#errorCard {{
+    background-color: {p.status_error_bg};
+    border: 1px solid {p.status_error_fg};
+    border-radius: 8px;
+    padding: 8px 10px;
+}}
+
+QFrame#activityBanner {{
+    background-color: {p.status_running_bg};
+    border: 1px solid {p.status_running_fg};
+    border-radius: 8px;
+    padding: 6px 10px;
+}}
+
+QFrame#activityBanner[state="needs_approval"] {{
+    background-color: {p.status_approval_bg};
+    border: 1px solid {p.status_approval_fg};
+}}
+
+QFrame#activityBanner[state="error"] {{
+    background-color: {p.status_error_bg};
+    border: 1px solid {p.status_error_fg};
+}}
+
+QLabel#activitySpinner {{
+    color: {p.status_running_fg};
+    font-size: 14px;
+    font-weight: 700;
+}}
+
+QLabel#activityText {{
+    color: {p.fg_primary};
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+QLabel#activityTimer {{
+    color: {p.fg_secondary};
+    font-size: 11px;
+}}
+
+QProgressBar#activityProgress {{
+    background-color: {p.bg_elevated};
+    border: none;
+    border-radius: 2px;
+    max-height: 4px;
+    min-height: 4px;
+}}
+
+QProgressBar#activityProgress::chunk {{
+    background-color: {p.accent_primary};
+    border-radius: 2px;
 }}
 
 QPushButton#cardHeader, QToolButton#collapseButton {{

@@ -3,10 +3,20 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QFontDatabase, QKeyEvent
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QColor,
+    QFontDatabase,
+    QIcon,
+    QKeyEvent,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
@@ -14,6 +24,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -22,7 +33,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from codex_desktop.state import ThreadUiModel
+from codex_desktop.state import ThreadRunState, ThreadUiModel
+from codex_desktop.theme import ThemeName
 from codex_protocol import (
     AgentMessageItem,
     ApprovalDecision,
@@ -40,21 +52,198 @@ from codex_protocol import (
     WebSearchItem,
 )
 
+_SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+
+
+def _make_paperclip_icon(color_hex: str) -> QIcon:
+    """Render a crisp antialiased vector paperclip icon."""
+    size = 36
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    pen = QPen(QColor(color_hex), 2.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+
+    path = QPainterPath()
+    path.moveTo(24.5, 13.5)
+    path.lineTo(13.5, 24.5)
+    path.cubicTo(11.0, 27.0, 7.2, 23.2, 9.7, 20.7)
+    path.lineTo(22.0, 8.4)
+    path.cubicTo(25.6, 4.8, 31.2, 10.4, 27.6, 14.0)
+    path.lineTo(15.2, 26.4)
+    path.cubicTo(10.6, 31.0, 3.6, 24.0, 8.2, 19.4)
+    path.lineTo(19.0, 8.6)
+    painter.drawPath(path)
+    painter.end()
+    return QIcon(pixmap)
+
+
+def _make_send_icon(color_hex: str) -> QIcon:
+    """Render a crisp antialiased upward-arrow send icon."""
+    size = 36
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    pen = QPen(QColor(color_hex), 3.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+
+    painter.drawLine(QPointF(18.0, 27.0), QPointF(18.0, 9.0))
+    arrow = QPainterPath()
+    arrow.moveTo(10.5, 16.5)
+    arrow.lineTo(18.0, 9.0)
+    arrow.lineTo(25.5, 16.5)
+    painter.drawPath(arrow)
+    painter.end()
+    return QIcon(pixmap)
+
+
+def _make_stop_icon(color_hex: str) -> QIcon:
+    """Render a crisp antialiased rounded-square stop icon."""
+    size = 36
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(color_hex))
+    painter.drawRoundedRect(QRectF(10.0, 10.0, 16.0, 16.0), 3.5, 3.5)
+    painter.end()
+    return QIcon(pixmap)
+
 
 class _PromptTextEdit(QPlainTextEdit):
-    """Multi-line prompt input that emits submit_requested on Ctrl+Enter / Cmd+Enter."""
+    """Multi-line prompt input: Enter sends, Shift+Enter inserts a newline."""
 
     submit_requested = Signal()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
-        modifiers = event.modifiers()
-        if event.key() in {Qt.Key.Key_Return, Qt.Key.Key_Enter} and (
-            modifiers & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier)
-        ):
+        if event.key() in {Qt.Key.Key_Return, Qt.Key.Key_Enter}:
+            modifiers = event.modifiers()
+            if modifiers & Qt.KeyboardModifier.ShiftModifier:
+                super().keyPressEvent(event)
+                return
             self.submit_requested.emit()
             event.accept()
             return
         super().keyPressEvent(event)
+
+
+class ActivityIndicatorWidget(QFrame):
+    """Animated status banner showing live agent phase, elapsed time, and errors."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("activityBanner")
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.setVisible(False)
+
+        self._state: ThreadRunState = "idle"
+        self._frame_idx = 0
+        self._started_at: float | None = None
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 6, 10, 6)
+        layout.setSpacing(4)
+
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(8)
+
+        self._spinner_label = QLabel(_SPINNER_FRAMES[0], self)
+        self._spinner_label.setObjectName("activitySpinner")
+        top_row.addWidget(self._spinner_label)
+
+        self._text_label = QLabel("", self)
+        self._text_label.setObjectName("activityText")
+        self._text_label.setWordWrap(True)
+        top_row.addWidget(self._text_label, stretch=1)
+
+        self._timer_label = QLabel("", self)
+        self._timer_label.setObjectName("activityTimer")
+        top_row.addWidget(self._timer_label)
+
+        layout.addLayout(top_row)
+
+        self._progress = QProgressBar(self)
+        self._progress.setObjectName("activityProgress")
+        self._progress.setRange(0, 0)  # Indeterminate smooth animation
+        self._progress.setTextVisible(False)
+        layout.addWidget(self._progress)
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(120)
+        self._timer.timeout.connect(self._on_tick)
+
+    @property
+    def state(self) -> ThreadRunState:
+        return self._state
+
+    @property
+    def status_text(self) -> str:
+        return self._text_label.text()
+
+    def set_activity(self, state: ThreadRunState, message: str = "") -> None:
+        """Update activity state and toggle animation cleanly."""
+        prev_state = self._state
+        self._state = state
+        self.setProperty("state", state)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+        if state == "idle":
+            self._timer.stop()
+            self._started_at = None
+            self._text_label.clear()
+            self._timer_label.clear()
+            self.setVisible(False)
+            return
+
+        if state == "error":
+            self._timer.stop()
+            self._started_at = None
+            self._spinner_label.setText("✖")
+            self._text_label.setText(message or "Agent turn failed")
+            self._timer_label.clear()
+            self._progress.setVisible(False)
+            self.setVisible(True)
+            return
+
+        # running or needs_approval
+        if prev_state not in {"running", "needs_approval"} or self._started_at is None:
+            self._started_at = time.monotonic()
+            self._frame_idx = 0
+
+        if state == "needs_approval":
+            self._spinner_label.setText("⚠")
+            self._text_label.setText(message or "Waiting for your approval...")
+            self._progress.setVisible(False)
+        else:
+            self._spinner_label.setText(_SPINNER_FRAMES[self._frame_idx])
+            self._text_label.setText(message or "Agent is working...")
+            self._progress.setVisible(True)
+
+        self._update_elapsed_label()
+        if not self._timer.isActive():
+            self._timer.start()
+        self.setVisible(True)
+
+    def _on_tick(self) -> None:
+        if self._state == "running":
+            self._frame_idx = (self._frame_idx + 1) % len(_SPINNER_FRAMES)
+            self._spinner_label.setText(_SPINNER_FRAMES[self._frame_idx])
+        self._update_elapsed_label()
+
+    def _update_elapsed_label(self) -> None:
+        if self._started_at is None:
+            self._timer_label.clear()
+            return
+        elapsed = max(0, int(time.monotonic() - self._started_at))
+        mins, secs = divmod(elapsed, 60)
+        self._timer_label.setText(f"{mins:02d}:{secs:02d}")
 
 
 class CollapsibleItemWidget(QFrame):
@@ -158,6 +347,7 @@ class MessageCardWidget(QFrame):
             "user": "userMessageCard",
             "agent": "agentMessageCard",
             "plan": "planCard",
+            "error": "errorCard",
         }
         self.setObjectName(card_names.get(card_kind, "timelineCard"))
         self.setFrameShape(QFrame.Shape.StyledPanel)
@@ -430,6 +620,8 @@ class ChatPanelWidget(QWidget):
         self._workspace_cwd: str | None = None
         self._attachments: list[str] = []
         self._item_widgets: dict[str, QWidget] = {}
+        self._is_running = False
+        self._theme_mode: ThemeName = "dark"
 
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
@@ -455,6 +647,10 @@ class ChatPanelWidget(QWidget):
         self._scroll_area.setWidget(self._messages_container)
         root.addWidget(self._scroll_area, stretch=1)
 
+        # Live activity indicator banner (animated spinner + status + elapsed timer)
+        self._activity_banner = ActivityIndicatorWidget(self)
+        root.addWidget(self._activity_banner)
+
         # Dedicated approval card
         self._approval_card = ApprovalCardWidget(self)
         self._approval_card.decision_made.connect(self._on_approval_decision)
@@ -477,7 +673,7 @@ class ChatPanelWidget(QWidget):
         self._prompt_edit = _PromptTextEdit(composer_frame)
         self._prompt_edit.setObjectName("promptInput")
         self._prompt_edit.setPlaceholderText(
-            "Ask Codex anything... (Ctrl+Enter to send, @file to reference files)"
+            "Ask Codex anything... (Enter to send, Shift+Enter for new line, @file)"
         )
         self._prompt_edit.setFixedHeight(88)
         self._prompt_edit.submit_requested.connect(self._on_send_clicked)
@@ -487,8 +683,11 @@ class ChatPanelWidget(QWidget):
         controls_row.setContentsMargins(0, 0, 0, 0)
         controls_row.setSpacing(6)
 
-        self._attach_btn = QPushButton("+ Attach File/Image", composer_frame)
-        self._attach_btn.setObjectName("secondaryButton")
+        self._attach_btn = QPushButton("", composer_frame)
+        self._attach_btn.setObjectName("iconButton")
+        self._attach_btn.setFixedSize(34, 34)
+        self._attach_btn.setIconSize(QSize(18, 18))
+        self._attach_btn.setToolTip("Attach file or image")
         self._attach_btn.clicked.connect(self._on_attach_clicked)
         controls_row.addWidget(self._attach_btn)
 
@@ -506,16 +705,24 @@ class ChatPanelWidget(QWidget):
 
         controls_row.addStretch(1)
 
-        self._stop_btn = QPushButton("Stop", composer_frame)
+        self._stop_btn = QPushButton("", composer_frame)
         self._stop_btn.setObjectName("interruptButton")
+        self._stop_btn.setFixedSize(34, 34)
+        self._stop_btn.setIconSize(QSize(16, 16))
+        self._stop_btn.setToolTip("Stop agent")
         self._stop_btn.setEnabled(False)
         self._stop_btn.clicked.connect(self.interrupt_requested.emit)
         controls_row.addWidget(self._stop_btn)
 
-        self._send_btn = QPushButton("Send", composer_frame)
+        self._send_btn = QPushButton("", composer_frame)
         self._send_btn.setObjectName("sendButton")
+        self._send_btn.setFixedSize(34, 34)
+        self._send_btn.setIconSize(QSize(18, 18))
+        self._send_btn.setToolTip("Send message (Enter)")
         self._send_btn.clicked.connect(self._on_send_clicked)
         controls_row.addWidget(self._send_btn)
+
+        self._refresh_action_icons()
 
         composer_layout.addLayout(controls_row)
         root.addWidget(composer_frame)
@@ -527,6 +734,14 @@ class ChatPanelWidget(QWidget):
     @property
     def approval_card(self) -> ApprovalCardWidget:
         return self._approval_card
+
+    @property
+    def attach_button(self) -> QPushButton:
+        return self._attach_btn
+
+    @property
+    def activity_banner(self) -> ActivityIndicatorWidget:
+        return self._activity_banner
 
     @property
     def send_button(self) -> QPushButton:
@@ -543,8 +758,31 @@ class ChatPanelWidget(QWidget):
     def set_workspace_cwd(self, cwd: str | None) -> None:
         self._workspace_cwd = cwd
 
+    def set_theme_mode(self, theme: ThemeName) -> None:
+        self._theme_mode = theme
+        self._refresh_action_icons()
+
+    def _refresh_action_icons(self) -> None:
+        attach_color = "#E6EDF3" if self._theme_mode == "dark" else "#1F2328"
+        muted_color = "#6E7681" if self._theme_mode == "dark" else "#8C959F"
+        self._attach_btn.setIcon(_make_paperclip_icon(attach_color))
+        self._send_btn.setIcon(
+            _make_send_icon("#FFFFFF" if self._send_btn.isEnabled() else muted_color)
+        )
+        self._stop_btn.setIcon(
+            _make_stop_icon("#FFFFFF" if self._stop_btn.isEnabled() else muted_color)
+        )
+
     def set_running(self, running: bool) -> None:
+        """Mutually exclusive controls: Stop enabled only while running; Send only while idle."""
+        self._is_running = running
         self._stop_btn.setEnabled(running)
+        self._send_btn.setEnabled(not running)
+        self._refresh_action_icons()
+
+    def set_activity(self, state: ThreadRunState, message: str = "") -> None:
+        """Update the live animated activity banner directly."""
+        self._activity_banner.set_activity(state, message)
 
     def clear_conversation(self) -> None:
         """Remove all rendered item widgets from the conversation log."""
@@ -565,12 +803,31 @@ class ChatPanelWidget(QWidget):
 
         self._active_thread_id = thread_id
         self._thread_header.setText(f"{title}  ({thread_id})" if thread_id else title)
-        self.set_running(model.run_state in {"running", "needs_approval"})
+        is_active = model.run_state in {"running", "needs_approval"}
+        self.set_running(is_active)
+
+        if model.run_state == "error":
+            self._activity_banner.set_activity(
+                "error",
+                f"Error: {model.last_error}" if model.last_error else "Agent turn failed",
+            )
+        else:
+            self._activity_banner.set_activity(model.run_state, model.activity_text)
 
         self.clear_conversation()
         for item in _extract_model_items(model):
             widget = self._build_item_widget(item)
             self._insert_item_widget(item.id, widget)
+
+        if model.last_error:
+            err_widget = MessageCardWidget(
+                "Error",
+                model.last_error,
+                use_markdown=False,
+                card_kind="error",
+                parent=self._messages_container,
+            )
+            self._insert_item_widget("__last_error__", err_widget)
 
         pending_event = _extract_pending_approval_event(model)
         if pending_event is not None:
@@ -822,6 +1079,8 @@ class ChatPanelWidget(QWidget):
         self._clear_attachments_btn.setVisible(True)
 
     def _on_send_clicked(self) -> None:
+        if self._is_running:
+            return
         text = self._prompt_edit.toPlainText().strip()
         attachments = list(self._attachments)
         if not text and not attachments:

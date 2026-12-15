@@ -374,6 +374,7 @@ class CodexMainWindow(QMainWindow):
         if isinstance(app, QApplication):
             app.setStyleSheet(qss)
         self._theme_button.setText("Theme: Dark" if theme == "dark" else "Theme: Light")
+        self._chat_panel.set_theme_mode(theme)
 
     def toggle_theme(self) -> None:
         next_theme: ThemeName = "light" if self._current_theme == "dark" else "dark"
@@ -618,25 +619,39 @@ class CodexMainWindow(QMainWindow):
 
     def _on_prompt_submitted(self, text: str, raw_attachments: list[object]) -> None:
         attachments = _convert_attachments(raw_attachments)
+        self._chat_panel.set_running(True)
+        self._chat_panel.set_activity(
+            "running",
+            f"Sending prompt ({self.selected_provider()} / {self.selected_model()})...",
+        )
+        self._status_message.setText(
+            f"Working ({self.selected_provider()} / {self.selected_model()})..."
+        )
         self._schedule_task(self._send_prompt_async(text, attachments))
 
     async def _send_prompt_async(self, text: str, attachments: list[InputItem]) -> None:
-        if not self._controller.is_started:
-            await self._controller.start()
+        try:
+            if not self._controller.is_started:
+                await self._controller.start()
 
-        thread_id = self._active_thread_id
-        if thread_id is None:
-            cwd = self._sidebar.selected_project_cwd() or self._default_cwd
-            created = await self._create_and_select_thread(cwd)
-            thread_id = created.thread.id
+            thread_id = self._active_thread_id
+            if thread_id is None:
+                cwd = self._sidebar.selected_project_cwd() or self._default_cwd
+                created = await self._create_and_select_thread(cwd)
+                thread_id = created.thread.id
 
-        await self._controller.send_prompt(
-            thread_id,
-            text,
-            mode=self.selected_mode(),
-            attachments=attachments or None,
-        )
-        self._status_message.setText(f"Running turn on {thread_id}...")
+            await self._controller.send_prompt(
+                thread_id,
+                text,
+                mode=self.selected_mode(),
+                attachments=attachments or None,
+            )
+            self._status_message.setText(f"Running turn on {thread_id}...")
+        except Exception as exc:
+            self._chat_panel.set_running(False)
+            self._chat_panel.set_activity("error", f"Error: {exc}")
+            self._status_message.setText(f"Error: {exc}")
+            raise
 
     def _on_interrupt_requested(self) -> None:
         if self._active_thread_id is None:
@@ -676,6 +691,18 @@ class CodexMainWindow(QMainWindow):
                 self._chat_panel.render_thread(model)
                 self._diff_viewer.set_changes(model.changed_files)
                 self._update_context_status(model)
+                if model.run_state == "running" and model.activity_text:
+                    self._status_message.setText(model.activity_text)
+                elif model.run_state == "needs_approval":
+                    self._status_message.setText(
+                        model.activity_text or "Waiting for your approval..."
+                    )
+                elif model.run_state == "error" and model.last_error:
+                    self._status_message.setText(f"Error: {model.last_error}")
+                elif model.run_state == "idle":
+                    self._status_message.setText(
+                        f"Ready ({model.thread.provider} / {model.thread.model})"
+                    )
 
     def _on_backend_delta_flush(self, deltas: dict[tuple[str, str, str], str]) -> None:
         self._chat_panel.apply_delta_batch(deltas, self._active_thread_id)

@@ -20,21 +20,29 @@ from codex_desktop.state import (
     ThreadUiModel,
 )
 from codex_protocol import (
+    AgentMessageItem,
     ApprovalDecision,
     ApprovalPolicy,
     ApprovalRequestedEvent,
     CodexConfig,
+    CommandExecutionItem,
     ErrorEvent,
+    FileChangeItem,
+    FunctionCallOutputItem,
     InputItem,
     ItemCompletedEvent,
     ItemDeltaEvent,
     ItemStartedEvent,
     ItemStatusChangedEvent,
+    McpToolCallItem,
     ProtocolEvent,
+    ReasoningItem,
     ServerRequestResolvedEvent,
     TextInput,
     Thread,
+    ThreadItem,
     ThreadStartedEvent,
+    ToolExecutionStatus,
     TurnCompletedEvent,
     TurnFailedEvent,
     TurnStartedEvent,
@@ -59,6 +67,26 @@ ApprovalRequestedCallback = Callable[[ApprovalRequestedEvent], None]
 ApprovalResolvedCallback = Callable[[str, str], None]
 
 _DEFAULT_CONTEXT_WINDOW = 128_000
+
+
+def _describe_item_activity(item: ThreadItem) -> str | None:
+    if isinstance(item, ReasoningItem):
+        return "Reasoning..."
+    if isinstance(item, AgentMessageItem):
+        return "Streaming response..."
+    if isinstance(item, CommandExecutionItem):
+        cmd_preview = item.command.strip()
+        if len(cmd_preview) > 64:
+            cmd_preview = f"{cmd_preview[:61]}..."
+        return f"Running command: {cmd_preview}"
+    if isinstance(item, FileChangeItem):
+        paths = ", ".join(c.path for c in item.changes[:2])
+        return f"Editing files: {paths}" if paths else "Applying file changes..."
+    if isinstance(item, FunctionCallOutputItem):
+        return f"Running tool: {item.tool_name}..."
+    if isinstance(item, McpToolCallItem):
+        return f"Calling MCP: {item.server}/{item.tool}..."
+    return None
 
 
 def _normalize_folder_path(folder: str | Path) -> str:
@@ -347,13 +375,17 @@ class DesktopBackendController:
         model = self._threads.get(thread_id)
         if model is not None:
             model.run_state = "running"
+            model.last_error = None
+            model.activity_text = f"Thinking ({model.thread.provider} / {model.thread.model})..."
             self._notify_state_changed(thread_id)
 
         try:
             handle = await client.turn_start(thread_id, inputs, mode=mode)
-        except BaseException:
+        except BaseException as exc:
             if model is not None:
                 model.run_state = "error"
+                model.last_error = str(exc)
+                model.activity_text = ""
                 self._notify_state_changed(thread_id)
             raise
 
@@ -479,6 +511,7 @@ class DesktopBackendController:
         if model is not None:
             model.pending_approvals[event.request_id] = pending
             model.run_state = "needs_approval"
+            model.activity_text = f"Waiting for approval: {event.summary}"
         else:
             self._orphan_approvals[(event.thread_id, event.request_id)] = pending
 
@@ -512,6 +545,10 @@ class DesktopBackendController:
             if model is not None:
                 model.thread.last_seq = max(model.thread.last_seq, event.seq)
                 model.run_state = "running"
+                model.last_error = None
+                model.activity_text = (
+                    f"Thinking ({model.thread.provider} / {model.thread.model})..."
+                )
                 self._notify_state_changed(event.thread_id)
             return
 
@@ -520,6 +557,9 @@ class DesktopBackendController:
             if model is not None:
                 model.thread.last_seq = max(model.thread.last_seq, event.seq)
                 model.upsert_item(event.item.model_copy(deep=True))
+                activity = _describe_item_activity(event.item)
+                if activity:
+                    model.activity_text = activity
                 self._notify_state_changed(event.thread_id)
             return
 
@@ -528,6 +568,10 @@ class DesktopBackendController:
             if model is not None:
                 model.thread.last_seq = max(model.thread.last_seq, event.seq)
                 model.update_item_execution_status(event.item_id, event.execution_status)
+                if event.execution_status == ToolExecutionStatus.AWAITING_APPROVAL:
+                    model.activity_text = "Waiting for your approval..."
+                elif event.execution_status == ToolExecutionStatus.RUNNING:
+                    model.activity_text = "Executing tool..."
                 self._notify_state_changed(event.thread_id)
             return
 
@@ -538,6 +582,10 @@ class DesktopBackendController:
             if model is not None:
                 model.thread.last_seq = max(model.thread.last_seq, event.seq)
                 model.upsert_item(event.item.model_copy(deep=True))
+                if model.run_state == "running":
+                    model.activity_text = (
+                        f"Thinking ({model.thread.provider} / {model.thread.model})..."
+                    )
                 self._notify_state_changed(event.thread_id)
             return
 
@@ -561,10 +609,12 @@ class DesktopBackendController:
 
                 if event.status == TurnStatus.FAILED:
                     model.run_state = "error"
+                    model.activity_text = ""
                 elif model.pending_approvals:
                     model.run_state = "needs_approval"
                 else:
                     model.run_state = "idle"
+                    model.activity_text = ""
                 self._notify_state_changed(event.thread_id)
             return
 
@@ -580,6 +630,8 @@ class DesktopBackendController:
             if model is not None:
                 model.thread.last_seq = max(model.thread.last_seq, event.seq)
                 model.run_state = "error"
+                model.last_error = event.error
+                model.activity_text = ""
                 self._notify_state_changed(event.thread_id)
             return
 

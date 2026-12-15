@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from codex_desktop.widgets.chat_panel import (
+    ActivityIndicatorWidget,
     ApprovalCardWidget,
     ChatPanelWidget,
     CollapsibleItemWidget,
@@ -19,6 +20,7 @@ from codex_desktop.widgets.sidebar import ProjectSidebarWidget
 __all__ = [
     "BUILTIN_PROVIDER_IDS",
     "PROVIDER_PRESETS",
+    "ActivityIndicatorWidget",
     "ApprovalCardWidget",
     "ChatPanelWidget",
     "CollapsibleItemWidget",
