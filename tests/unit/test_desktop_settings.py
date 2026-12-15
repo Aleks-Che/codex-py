@@ -125,6 +125,12 @@ async def test_settings_dialog_add_preset_probe_and_accept(
         dialog.wire_api_combo.setCurrentIndex(responses_idx)
         dialog.timeout_spin.setValue(90.0)
         dialog.provider_context_window_spin.setValue(1_000_000)
+        assert dialog.provider_max_sessions_spin.value() == 6
+        assert "5 concurrent subagents" in dialog.provider_subagent_slots_label.text()
+        dialog.provider_max_sessions_spin.setValue(1)
+        assert "0 subagents" in dialog.provider_subagent_slots_label.text()
+        dialog.provider_max_sessions_spin.setValue(5)
+        assert "4 concurrent subagents" in dialog.provider_subagent_slots_label.text()
         dialog.cap_images.setChecked(True)
         dialog.cap_reasoning.setChecked(True)
         dialog.cap_cache_usage.setChecked(True)
@@ -195,6 +201,9 @@ async def test_settings_dialog_add_preset_probe_and_accept(
         assert or_cfg.wire_api is WireApi.RESPONSES
         assert or_cfg.timeout_seconds == 90.0
         assert or_cfg.context_window == 1_000_000
+        assert or_cfg.max_concurrent_sessions == 5
+        assert result_cfg.effective_max_concurrent_sessions("openrouter") == 5
+        assert result_cfg.effective_max_subagents("openrouter") == 4
         assert result_cfg.effective_context_window("openrouter") == 1_000_000
         assert result_cfg.effective_context_window("ollama") == 200_000
         assert result_cfg.compact_threshold_ratio == 0.80

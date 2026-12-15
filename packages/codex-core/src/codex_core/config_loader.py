@@ -308,6 +308,9 @@ def save_user_config(config: CodexConfig, *, home: Path | None = None) -> Path:
         lines.append(f"api_key_env = {_toml_value(provider.api_key_env)}")
         lines.append(f"require_api_key = {_toml_value(provider.require_api_key)}")
         lines.append(f"timeout_seconds = {_toml_value(provider.timeout_seconds)}")
+        lines.append(
+            f"max_concurrent_sessions = {_toml_value(provider.max_concurrent_sessions)}"
+        )
         if provider.context_window is not None:
             lines.append(f"context_window = {_toml_value(provider.context_window)}")
         lines.append("")

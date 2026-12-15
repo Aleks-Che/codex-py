@@ -630,7 +630,11 @@ class CodexAppServer:
     async def _handle_initialize(self, params: dict[str, Any]) -> dict[str, Any]:
         InitializeParams.model_validate(params)
         result = InitializeResult(
-            capabilities=ServerCapabilities(supports_pty=True, supports_worktrees=True)
+            capabilities=ServerCapabilities(
+                supports_pty=True,
+                supports_worktrees=True,
+                supports_subagents=True,
+            )
         )
         return result.model_dump(mode="json")
 

@@ -394,6 +394,7 @@ def _describe_work_group(items: list[ThreadItem]) -> str:
     explored = 0
     edited = 0
     commands = 0
+    subagents = 0
     other_tools = 0
     reasoning = 0
 
@@ -407,7 +408,9 @@ def _describe_work_group(items: list[ThreadItem]) -> str:
             edited += max(1, len(item.changes))
         elif isinstance(item, CommandExecutionItem):
             commands += 1
-        elif isinstance(item, (McpToolCallItem, CollabToolCallItem, WebSearchItem)):
+        elif isinstance(item, CollabToolCallItem):
+            subagents += 1
+        elif isinstance(item, (McpToolCallItem, WebSearchItem)):
             other_tools += 1
         elif isinstance(item, ReasoningItem):
             reasoning += 1
@@ -421,6 +424,8 @@ def _describe_work_group(items: list[ThreadItem]) -> str:
         parts.append(f"Edited {edited} {'file' if edited == 1 else 'files'}")
     if commands:
         parts.append(f"Ran {commands} {'command' if commands == 1 else 'commands'}")
+    if subagents:
+        parts.append(f"{subagents} {'subagent' if subagents == 1 else 'subagents'}")
     if other_tools:
         parts.append(f"{other_tools} {'tool call' if other_tools == 1 else 'tool calls'}")
 

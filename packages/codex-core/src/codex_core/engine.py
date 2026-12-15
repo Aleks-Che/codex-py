@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import os
 import platform
@@ -10,8 +11,11 @@ import sys
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
+
+if TYPE_CHECKING:
+    from codex_core.subagents import SubagentManager
 
 from codex_core.compaction import (
     DEFAULT_MAX_TOOL_OUTPUT_TOKENS,
@@ -73,7 +77,17 @@ from codex_protocol import (
 
 EventCallback = Callable[[ProtocolEvent], Awaitable[None]]
 ProviderFactory = Callable[[str, CodexConfig], ModelProvider]
-ToolThreadItem = CommandExecutionItem | FileChangeItem | FunctionCallOutputItem
+ToolThreadItem = (
+    CommandExecutionItem | FileChangeItem | CollabToolCallItem | FunctionCallOutputItem
+)
+
+_CURRENT_THREAD_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "codex_current_thread_id",
+    default=None,
+)
+_SUBAGENT_COLLAB_TOOLS: frozenset[str] = frozenset(
+    {"spawn_agent", "wait_agent", "send_input", "close_agent", "list_agents"}
+)
 
 _DEFAULT_MAX_TURN_ITERATIONS = 64
 _DECLINED_TOOL_OUTPUT = "Tool execution declined by approval policy."
@@ -253,6 +267,51 @@ def _build_tool_item(
         summary = f"{action}: {path_str}" if path_str else action
         return item, "fileChange", summary
 
+    if tool_name in _SUBAGENT_COLLAB_TOOLS:
+        raw_child = arguments.get("child_thread_id")
+        child_id = raw_child if isinstance(raw_child, str) and raw_child.strip() else None
+        if tool_name == "spawn_agent":
+            raw_role = arguments.get("role")
+            agent_role = (
+                raw_role.strip() if isinstance(raw_role, str) and raw_role.strip() else "default"
+            )
+            raw_prompt = arguments.get("prompt")
+            prompt_str = raw_prompt if isinstance(raw_prompt, str) else ""
+            summary = f"Spawn subagent ({agent_role})"
+        elif tool_name == "send_input":
+            agent_role = "send_input"
+            raw_msg = arguments.get("message")
+            prompt_str = raw_msg if isinstance(raw_msg, str) else ""
+            summary = f"Send input to subagent {child_id or ''}".strip()
+        elif tool_name == "wait_agent":
+            agent_role = "wait_agent"
+            targets = arguments.get("targets")
+            if isinstance(targets, list) and targets:
+                prompt_str = f"Waiting for {', '.join(str(t) for t in targets)}"
+            elif child_id:
+                prompt_str = f"Waiting for {child_id}"
+            else:
+                prompt_str = ""
+            summary = "Wait for subagent(s)"
+        elif tool_name == "close_agent":
+            agent_role = "close_agent"
+            prompt_str = f"Closing {child_id}" if child_id else ""
+            summary = f"Close subagent {child_id or ''}".strip()
+        else:
+            agent_role = "list_agents"
+            prompt_str = ""
+            summary = "List subagents"
+
+        item = CollabToolCallItem(
+            tool_call_id=tool_call_id,
+            agent_role=agent_role,
+            child_thread_id=child_id,
+            prompt=prompt_str,
+            status=ItemStatus.IN_PROGRESS,
+            execution_status=ToolExecutionStatus.PLANNED,
+        )
+        return item, "mcpToolCall", summary
+
     item = FunctionCallOutputItem(
         tool_call_id=tool_call_id,
         tool_name=tool_name,
@@ -263,7 +322,7 @@ def _build_tool_item(
 
 
 def _set_execution_status(item: ToolThreadItem, status: ToolExecutionStatus) -> None:
-    if isinstance(item, CommandExecutionItem | FileChangeItem):
+    if isinstance(item, CommandExecutionItem | FileChangeItem | CollabToolCallItem):
         item.execution_status = status
 
 
@@ -309,6 +368,12 @@ def _populate_completed_tool_item(
                     diff=str(meta.get("diff", "")),
                 )
             ]
+    elif isinstance(item, CollabToolCallItem):
+        meta = result.metadata
+        raw_child = meta.get("child_thread_id")
+        if isinstance(raw_child, str) and raw_child.strip():
+            item.child_thread_id = raw_child.strip()
+        item.result = result.output
     else:
         item.output = result.output
 
@@ -351,7 +416,9 @@ def _extract_item_tool_name(item: Any) -> str:
     if isinstance(item, McpToolCallItem):
         return item.tool
     if isinstance(item, CollabToolCallItem):
-        return item.agent_role
+        if item.agent_role in {"wait_agent", "send_input", "close_agent", "list_agents"}:
+            return item.agent_role
+        return "spawn_agent"
     return "unknown_tool"
 
 
@@ -444,6 +511,7 @@ class CodexEngine:
         provider_factory: Callable[[str, CodexConfig], ModelProvider] | None = None,
         index: SqliteThreadIndex | None = None,
         execpolicy: ExecPolicyEngine | None = None,
+        enable_subagents: bool = True,
     ) -> None:
         self._explicit_provider: ModelProvider | None = provider
         self._provider_factory: ProviderFactory = provider_factory or create_provider
@@ -477,6 +545,34 @@ class CodexEngine:
         self._thread_approval_policies: dict[str, ApprovalPolicy] = {}
         self._workspace_locks: dict[str, asyncio.Lock] = {}
         self._thread_emit_locks: dict[str, asyncio.Lock] = {}
+        self._subagent_depths: dict[str, int] = {}
+        self._subagents: SubagentManager | None = None
+
+        if enable_subagents:
+            from codex_core.subagents import (
+                CloseAgentTool,
+                ListAgentsTool,
+                SendInputTool,
+                SpawnAgentTool,
+                SubagentManager,
+                WaitAgentTool,
+            )
+
+            self._subagents = SubagentManager(self, max_concurrent=None)
+            for subagent_tool in (
+                SpawnAgentTool(self._subagents, _CURRENT_THREAD_ID.get),
+                WaitAgentTool(self._subagents),
+                SendInputTool(self._subagents),
+                CloseAgentTool(self._subagents),
+                ListAgentsTool(self._subagents, _CURRENT_THREAD_ID.get),
+            ):
+                if self._tools.get(subagent_tool.name) is None:
+                    self._tools.register(subagent_tool)
+
+    @property
+    def subagents(self) -> SubagentManager | None:
+        """Return the engine's built-in ``SubagentManager``, if enabled."""
+        return self._subagents
 
     @property
     def provider(self) -> ModelProvider | None:
@@ -1078,6 +1174,7 @@ class CodexEngine:
         self._thread_providers.pop(thread_id, None)
         self._thread_approval_policies.pop(thread_id, None)
         self._thread_emit_locks.pop(thread_id, None)
+        self._subagent_depths.pop(thread_id, None)
         return deleted_store or deleted_index
 
     async def rebuild_index(self) -> int:
@@ -1199,6 +1296,20 @@ class CodexEngine:
                             "write_file",
                             {"path": first_path} if first_path else {},
                             _format_replayed_file_change_output(item),
+                        )
+                    elif isinstance(item, CollabToolCallItem):
+                        replayed_name = _extract_item_tool_name(item)
+                        replayed_args: dict[str, Any] = {}
+                        if replayed_name == "spawn_agent":
+                            replayed_args = {"role": item.agent_role, "prompt": item.prompt}
+                        elif item.child_thread_id:
+                            replayed_args = {"child_thread_id": item.child_thread_id}
+                        _append_replayed_tool(
+                            messages,
+                            item.tool_call_id,
+                            replayed_name,
+                            replayed_args,
+                            item.result,
                         )
                 elif (
                     isinstance(ev, ItemStatusChangedEvent)
@@ -1772,6 +1883,7 @@ class CodexEngine:
         total_usage = TokenUsage()
         final_response = ""
         partial_text = ""
+        current_thread_token = _CURRENT_THREAD_ID.set(thread.id)
 
         try:
             messages, cfg, thread_approval_policy = await self._ensure_thread_state(thread)
@@ -1828,6 +1940,32 @@ class CodexEngine:
                     for schema in tool_schemas
                     if not self._tools.is_mutating(str(schema.get("name", "")))
                 ]
+
+            multi_agent_instruction: str | None = None
+            if self._subagents is not None:
+                from codex_core.subagents import (
+                    SUBAGENT_TOOL_NAMES,
+                    build_multi_agent_instructions,
+                )
+
+                max_sessions = cfg.effective_max_concurrent_sessions(thread.provider)
+                max_subagents = self._subagents.effective_max_subagents(thread.provider, cfg)
+                depth = self._subagents.get_depth(thread.id)
+                max_depth = self._subagents.max_depth
+                if max_subagents <= 0 or depth >= max_depth:
+                    tool_schemas = [
+                        schema
+                        for schema in tool_schemas
+                        if str(schema.get("name", "")) not in SUBAGENT_TOOL_NAMES
+                    ]
+                available_roles = self._subagents.resolve_roles(thread.cwd, cfg)
+                multi_agent_instruction = build_multi_agent_instructions(
+                    max_sessions=max_sessions,
+                    max_subagents=max_subagents,
+                    depth=depth,
+                    max_depth=max_depth,
+                    roles=available_roles,
+                )
 
             if cfg.unlimited_turn_iterations:
                 max_iterations: int | None = None
@@ -1906,6 +2044,10 @@ class CodexEngine:
                     partial_text = ""
 
                     request_messages = list(messages)
+                    if multi_agent_instruction is not None:
+                        request_messages = _inject_system_instruction(
+                            request_messages, multi_agent_instruction
+                        )
                     if turn.mode == WorkMode.PLAN:
                         request_messages = _inject_system_instruction(
                             request_messages, _PLAN_MODE_INSTRUCTION
@@ -2266,6 +2408,7 @@ class CodexEngine:
             return turn
 
         finally:
+            _CURRENT_THREAD_ID.reset(current_thread_token)
             self._active_turns.pop(key, None)
             self._active_turn_meta.pop(key, None)
             self._pending_steers.pop(key, None)

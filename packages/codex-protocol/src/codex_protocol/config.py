@@ -61,6 +61,7 @@ class ModelProviderConfig(BaseModel):
     default_headers: dict[str, str] = Field(default_factory=dict)
     timeout_seconds: float = 120.0
     context_window: int | None = Field(default=None, ge=1_024)
+    max_concurrent_sessions: int = Field(default=4, ge=1, le=64)
 
 
 class ProjectConfigEntry(BaseModel):
@@ -105,6 +106,7 @@ class CodexConfig(BaseModel):
                 wire_api=WireApi.RESPONSES,
                 api_key_env="OPENAI_API_KEY",
                 require_api_key=True,
+                max_concurrent_sessions=6,
                 capabilities=ProviderCapabilities(
                     streaming_tools=True,
                     images=True,
@@ -121,6 +123,7 @@ class CodexConfig(BaseModel):
                 wire_api=WireApi.CHAT_COMPLETIONS,
                 api_key_env="OLLAMA_API_KEY",
                 require_api_key=False,
+                max_concurrent_sessions=2,
                 capabilities=ProviderCapabilities(
                     streaming_tools=True,
                     images=False,
@@ -137,6 +140,7 @@ class CodexConfig(BaseModel):
                 wire_api=WireApi.CHAT_COMPLETIONS,
                 api_key_env="LMSTUDIO_API_KEY",
                 require_api_key=False,
+                max_concurrent_sessions=2,
                 capabilities=ProviderCapabilities(
                     streaming_tools=True,
                     images=False,
@@ -163,3 +167,15 @@ class CodexConfig(BaseModel):
         ):
             return provider.context_window
         return self.model_context_window
+
+    def effective_max_concurrent_sessions(self, provider_id: str | None = None) -> int:
+        """Return total concurrent API sessions allowed for ``provider_id`` (including root)."""
+        pid = provider_id or self.model_provider
+        provider = self.model_providers.get(pid)
+        if provider is not None:
+            return max(1, provider.max_concurrent_sessions)
+        return 4
+
+    def effective_max_subagents(self, provider_id: str | None = None) -> int:
+        """Return max concurrent subagents allowed (provider sessions minus the root agent)."""
+        return max(0, self.effective_max_concurrent_sessions(provider_id) - 1)

@@ -15,7 +15,11 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from codex_core.config_loader import _iter_dirs_from_root_to_cwd, find_project_root
+from codex_core.config_loader import (
+    _iter_dirs_from_root_to_cwd,
+    find_project_root,
+    is_project_trusted,
+)
 from codex_core.engine import CodexEngine
 from codex_core.interfaces import ToolResult
 from codex_core.paths import get_codex_home
@@ -36,6 +40,12 @@ from codex_protocol import (
 )
 
 logger = logging.getLogger(__name__)
+
+SUBAGENT_TOOL_NAMES: frozenset[str] = frozenset(
+    {"spawn_agent", "wait_agent", "send_input", "close_agent", "list_agents"}
+)
+
+DEFAULT_AGENT_MAX_DEPTH = 1
 
 FORBIDDEN_SUBAGENT_TOML_KEYS: frozenset[str] = frozenset(
     {
@@ -126,10 +136,14 @@ BUILTIN_SUBAGENT_ROLES: dict[str, SubagentRole] = {
     ),
     "worker": SubagentRole(
         name="worker",
-        description="Implementation worker subagent for targeted code changes and verification.",
+        description=(
+            "Implementation worker subagent for targeted code changes and verification "
+            "(assign explicit disjoint file ownership when running multiple workers in parallel)."
+        ),
         developer_instructions=(
-            "You are an implementation worker subagent. Make minimal, well-tested changes "
-            "scoped strictly to the delegated task and summarize modified files and verification."
+            "You are an implementation worker subagent. You share the workspace filesystem with "
+            "your parent agent and sibling workers — stay strictly within your assigned files, "
+            "make minimal well-tested changes, and summarize modified files and verification."
         ),
         read_only=False,
     ),
@@ -139,11 +153,83 @@ BUILTIN_SUBAGENT_ROLES: dict[str, SubagentRole] = {
         developer_instructions=(
             "You are a read-only codebase explorer subagent. Inspect files and search the "
             "workspace without modifying files or running mutating commands, and return "
-            "concise factual findings with file references."
+            "concise factual findings with exact file paths and line numbers."
         ),
         read_only=True,
     ),
 }
+
+
+def format_roles_summary(roles: dict[str, SubagentRole]) -> str:
+    """Format available subagent roles for prompt & tool descriptions (like codex-main)."""
+    lines: list[str] = []
+    for name in sorted(roles):
+        spec = roles[name]
+        extras: list[str] = []
+        if spec.read_only:
+            extras.append("read-only")
+        if spec.model:
+            extras.append(f"model={spec.model}")
+        suffix = f" ({', '.join(extras)})" if extras else ""
+        desc = spec.description.strip() or "Subagent role."
+        lines.append(f"- `{name}`{suffix}: {desc}")
+    return "\n".join(lines)
+
+
+def build_multi_agent_instructions(
+    *,
+    max_sessions: int,
+    max_subagents: int,
+    depth: int,
+    max_depth: int,
+    roles: dict[str, SubagentRole],
+) -> str:
+    """Build official Codex-style ``<multi_agent_role>`` & ``<multi_agent_mode>`` instructions."""
+    if depth >= max_depth:
+        return (
+            "<multi_agent_role>\n"
+            "You are a focused subagent working on a delegated task for a parent agent.\n"
+            "All agents share the same workspace filesystem and cwd; your file edits are "
+            "immediately visible to the parent agent.\n"
+            "Complete your assigned task directly and return a clear, concise final response. "
+            "Do not attempt to spawn further subagents.\n"
+            "</multi_agent_role>"
+        )
+
+    if max_subagents <= 0:
+        return (
+            "<multi_agent_role>\n"
+            "There is 1 available concurrency slot for the current provider "
+            "(0 concurrent subagents available). Solve tasks directly without spawning subagents.\n"
+            "</multi_agent_role>"
+        )
+
+    roles_block = format_roles_summary(roles)
+    return (
+        "<multi_agent_role>\n"
+        "You are the primary orchestrator agent. You can delegate bounded or parallel work to "
+        "isolated subagents using `spawn_agent`, `wait_agent`, `send_input`, `list_agents`, and "
+        "`close_agent`.\n"
+        "All agents share the same workspace filesystem and cwd, so edits made by any agent are "
+        "immediately visible to others.\n"
+        f"There are {max_sessions} available concurrency slots for this provider, meaning up to "
+        f"{max_sessions} agents can be active at once including you "
+        f"(up to {max_subagents} concurrent subagent"
+        f"{'s' if max_subagents != 1 else ''}).\n"
+        "Completed or active subagents count against open slots until finished or closed; "
+        "use `close_agent` to clean up unneeded subagents and free slots.\n\n"
+        "Available subagent roles:\n"
+        f"{roles_block}\n"
+        "</multi_agent_role>\n\n"
+        "<multi_agent_mode>\n"
+        "When a task splits cleanly into independent pieces (e.g. exploring multiple modules in "
+        "parallel with `explorer`, or implementing independent files/modules with `worker`), "
+        "proactively spawn subagents if it saves time or improves quality. Give each `worker` "
+        "explicit disjoint file ownership, keep critical-path blocking work local, wait for "
+        "spawned subagents with `wait_agent` before giving your final answer, and do not "
+        "duplicate work you delegated.\n"
+        "</multi_agent_mode>"
+    )
 
 
 def _parse_role_toml(toml_path: Path) -> SubagentRole:
@@ -440,13 +526,22 @@ class SubagentManager:
         self,
         engine: CodexEngine,
         *,
-        max_concurrent: int = 4,
+        max_concurrent: int | None = 4,
+        max_depth: int = DEFAULT_AGENT_MAX_DEPTH,
         roles: dict[str, SubagentRole] | None = None,
     ) -> None:
-        if max_concurrent < 1:
+        if max_concurrent is not None and max_concurrent < 1:
             raise ValueError("max_concurrent must be >= 1")
+        if max_depth < 1:
+            raise ValueError("max_depth must be >= 1")
         self._engine = engine
         self._max_concurrent = max_concurrent
+        self._max_depth = max_depth
+        self._explicit_roles: dict[str, SubagentRole] | None = (
+            {name: role.model_copy(deep=True) for name, role in roles.items()}
+            if roles is not None
+            else None
+        )
         source_roles = roles if roles is not None else BUILTIN_SUBAGENT_ROLES
         self._roles: dict[str, SubagentRole] = {
             name: role.model_copy(deep=True) for name, role in source_roles.items()
@@ -454,12 +549,45 @@ class SubagentManager:
         self._agents: dict[str, _ManagedSubagent] = {}
 
     @property
-    def max_concurrent(self) -> int:
+    def max_concurrent(self) -> int | None:
         return self._max_concurrent
+
+    @property
+    def max_depth(self) -> int:
+        return self._max_depth
 
     @property
     def roles(self) -> dict[str, SubagentRole]:
         return {name: role.model_copy(deep=True) for name, role in self._roles.items()}
+
+    def get_depth(self, thread_id: str) -> int:
+        """Return subagent nesting depth for ``thread_id`` (0 for top-level user threads)."""
+        return self._engine._subagent_depths.get(thread_id, 0)
+
+    def effective_max_subagents(self, provider_id: str, cfg: CodexConfig) -> int:
+        """Return the active concurrency cap for subagents under ``provider_id``."""
+        if self._max_concurrent is not None:
+            return self._max_concurrent
+        return cfg.effective_max_subagents(provider_id)
+
+    def resolve_roles(
+        self,
+        cwd: Path | str | None = None,
+        cfg: CodexConfig | None = None,
+    ) -> dict[str, SubagentRole]:
+        """Resolve available roles (explicit overrides, or built-ins + home/trusted TOML)."""
+        if self._explicit_roles is not None:
+            return {name: role.model_copy(deep=True) for name, role in self._explicit_roles.items()}
+        if cwd is None:
+            return self.roles
+        try:
+            cwd_path = Path(cwd)
+            effective_cfg = cfg if cfg is not None else self._engine.config
+            trusted = is_project_trusted(cwd_path, effective_cfg)
+            return load_subagent_roles(cwd=cwd_path, trusted_project=trusted)
+        except Exception:
+            logger.debug("Failed to load dynamic subagent roles for %s", cwd, exc_info=True)
+            return self.roles
 
     async def spawn_agent(
         self,
@@ -468,29 +596,41 @@ class SubagentManager:
         role: str = "default",
         prompt: str,
         title: str | None = None,
+        fork_context: bool = False,
         requested_overrides: dict[str, Any] | None = None,
     ) -> str:
         """Spawn an isolated child thread and start its turn in the background."""
-        role_spec = self._roles.get(role)
-        if role_spec is None:
-            raise KeyError(f"Unknown subagent role: {role!r}")
-
         parent_thread = await self._engine.get_thread(parent_thread_id)
         if parent_thread is None:
             raise KeyError(f"Parent thread not found: {parent_thread_id}")
+
+        parent_depth = self.get_depth(parent_thread_id)
+        if parent_depth >= self._max_depth:
+            raise RuntimeError("Agent depth limit reached. Solve the task yourself.")
+
+        parent_cfg = self._engine._resolve_thread_config(parent_thread)
+        available_roles = self.resolve_roles(parent_thread.cwd, parent_cfg)
+        role_spec = available_roles.get(role)
+        if role_spec is None:
+            raise KeyError(f"Unknown subagent role: {role!r}")
+
+        limit = self.effective_max_subagents(parent_thread.provider, parent_cfg)
+        if limit <= 0:
+            raise RuntimeError(
+                "Subagents are disabled: the current provider allows only 1 concurrent session."
+            )
 
         active_children = sum(
             1
             for entry in self._agents.values()
             if entry.parent_thread_id == parent_thread_id and not entry.task.done()
         )
-        if active_children >= self._max_concurrent:
+        if active_children >= limit:
             raise RuntimeError(
-                f"Maximum concurrent subagents ({self._max_concurrent}) reached "
+                f"Maximum concurrent subagents ({limit}) reached "
                 f"for parent thread '{parent_thread_id}'"
             )
 
-        parent_cfg = self._engine._resolve_thread_config(parent_thread)
         parent_policy = self._engine._resolve_thread_approval_policy(parent_thread, parent_cfg)
         child_cfg, child_policy = validate_child_security_inheritance(
             parent_cfg,
@@ -530,24 +670,34 @@ class SubagentManager:
         prompt_preview = " ".join(prompt.split())[:48] or "subagent"
         resolved_title = title if title is not None else f"[{role_spec.name}] {prompt_preview}"
 
-        child_thread = await self._engine.start_thread(
-            cwd=parent_thread.cwd,
-            model=child_model,
-            provider=parent_thread.provider,
-            title=resolved_title,
-            ephemeral=parent_thread.ephemeral,
-            approval_policy=child_policy,
-        )
-        child_thread.parent_thread_id = parent_thread_id
-        if not child_thread.ephemeral:
-            await self._engine.store.replace_events(
-                child_thread.id,
-                [ThreadStartedEvent(seq=1, thread=child_thread.model_copy(deep=True))],
+        if fork_context:
+            child_thread = await self._engine.fork_thread(
+                parent_thread_id,
+                title=resolved_title,
+                model=child_model,
             )
-        await self._engine.store.save_thread(child_thread)
-        if self._engine.index is not None and not child_thread.ephemeral:
-            await self._engine.index.upsert_thread(child_thread, body_text="")
+            child_thread.parent_thread_id = parent_thread_id
+            await self._engine.store.save_thread(child_thread)
+        else:
+            child_thread = await self._engine.start_thread(
+                cwd=parent_thread.cwd,
+                model=child_model,
+                provider=parent_thread.provider,
+                title=resolved_title,
+                ephemeral=parent_thread.ephemeral,
+                approval_policy=child_policy,
+            )
+            child_thread.parent_thread_id = parent_thread_id
+            if not child_thread.ephemeral:
+                await self._engine.store.replace_events(
+                    child_thread.id,
+                    [ThreadStartedEvent(seq=1, thread=child_thread.model_copy(deep=True))],
+                )
+            await self._engine.store.save_thread(child_thread)
+            if self._engine.index is not None and not child_thread.ephemeral:
+                await self._engine.index.upsert_thread(child_thread, body_text="")
 
+        self._engine._subagent_depths[child_thread.id] = parent_depth + 1
         self._engine._thread_configs[child_thread.id] = child_cfg
         self._engine._thread_approval_policies[child_thread.id] = child_policy
         if parent_thread_id in self._engine._thread_providers:
@@ -622,6 +772,67 @@ class SubagentManager:
             error=turn.error,
         )
 
+    async def wait_agents(
+        self,
+        child_thread_ids: Sequence[str],
+        *,
+        timeout_seconds: float = 60.0,
+    ) -> list[SubagentResult]:
+        """Await multiple spawned subagents concurrently up to ``timeout_seconds``."""
+        if not child_thread_ids:
+            raise ValueError("child_thread_ids must be non-empty")
+        return list(
+            await asyncio.gather(
+                *(
+                    self.wait_agent(cid, timeout_seconds=timeout_seconds)
+                    for cid in child_thread_ids
+                )
+            )
+        )
+
+    async def send_input(
+        self,
+        child_thread_id: str,
+        message: str,
+        *,
+        interrupt: bool = False,
+    ) -> str:
+        """Send follow-up instructions to a running or completed subagent."""
+        entry = self._agents.get(child_thread_id)
+        if entry is None:
+            raise KeyError(f"Subagent thread not found: {child_thread_id}")
+
+        turn_mode = WorkMode.PLAN if entry.read_only else WorkMode.DEFAULT
+        if not entry.task.done():
+            if interrupt:
+                await self._engine.interrupt_turn(child_thread_id, entry.turn_id)
+                with contextlib.suppress(asyncio.CancelledError):
+                    await entry.task
+                turn, task = await self._engine.start_turn_task(
+                    thread_id=child_thread_id,
+                    inputs=[TextInput(text=message)],
+                    mode=turn_mode,
+                )
+                entry.turn_id = turn.id
+                entry.task = task
+                return "restarted"
+            steered = await self._engine.steer_turn(
+                child_thread_id,
+                entry.turn_id,
+                [TextInput(text=message)],
+            )
+            if steered:
+                return "steered"
+
+        turn, task = await self._engine.start_turn_task(
+            thread_id=child_thread_id,
+            inputs=[TextInput(text=message)],
+            mode=turn_mode,
+        )
+        entry.turn_id = turn.id
+        entry.task = task
+        return "started"
+
     async def close_agent(self, child_thread_id: str) -> bool:
         """Interrupt an active subagent turn and remove it from the managed agent map."""
         entry = self._agents.pop(child_thread_id, None)
@@ -632,6 +843,7 @@ class SubagentManager:
             await self._engine.interrupt_turn(child_thread_id, entry.turn_id)
             with contextlib.suppress(asyncio.CancelledError):
                 await entry.task
+        self._engine._subagent_depths.pop(child_thread_id, None)
         return True
 
     def list_agents(self, parent_thread_id: str | None = None) -> list[dict[str, Any]]:
@@ -669,7 +881,10 @@ class SpawnAgentTool:
     """Built-in orchestrator tool for spawning a subagent under the current thread."""
 
     name: str = "spawn_agent"
-    description: str = "Spawn an isolated subagent thread under the current parent thread."
+    description: str = (
+        "Spawn an isolated subagent thread under the current parent thread to handle "
+        "parallel exploration or bounded implementation work."
+    )
     is_mutating: bool = False
 
     def __init__(
@@ -681,21 +896,31 @@ class SpawnAgentTool:
         self._parent_thread_id_getter = parent_thread_id_getter
 
     def json_schema(self) -> dict[str, Any]:
+        role_names = sorted(self._manager.roles.keys())
+        roles_hint = ", ".join(repr(r) for r in role_names)
         return {
             "type": "object",
             "properties": {
                 "role": {
                     "type": "string",
-                    "description": "Subagent role name (e.g. 'default', 'worker', 'explorer').",
+                    "description": f"Subagent role name (available: {roles_hint}).",
                     "default": "default",
                 },
                 "prompt": {
                     "type": "string",
-                    "description": "Task instructions for the spawned subagent.",
+                    "description": "Clear, self-contained task instructions for the subagent.",
                 },
                 "title": {
                     "type": "string",
-                    "description": "Optional title for the child thread.",
+                    "description": "Optional short title for the child thread.",
+                },
+                "fork_context": {
+                    "type": "boolean",
+                    "description": (
+                        "When true, fork the current thread's conversation history into the "
+                        "subagent instead of starting fresh."
+                    ),
+                    "default": False,
                 },
                 "requested_overrides": {
                     "type": "object",
@@ -736,6 +961,13 @@ class SpawnAgentTool:
                 is_error=True,
             )
 
+        raw_fork = arguments.get("fork_context", False)
+        if not isinstance(raw_fork, bool):
+            return ToolResult(
+                output="Invalid argument 'fork_context': expected a boolean.",
+                is_error=True,
+            )
+
         raw_overrides = arguments.get("requested_overrides")
         if raw_overrides is not None and not isinstance(raw_overrides, dict):
             return ToolResult(
@@ -749,6 +981,7 @@ class SpawnAgentTool:
                 role=role.strip(),
                 prompt=prompt,
                 title=raw_title,
+                fork_context=raw_fork,
                 requested_overrides=raw_overrides,
             )
         except (SubagentSecurityError, KeyError, RuntimeError, ValueError) as exc:
@@ -767,10 +1000,13 @@ class SpawnAgentTool:
 
 
 class WaitAgentTool:
-    """Built-in orchestrator tool for awaiting a spawned subagent's result."""
+    """Built-in orchestrator tool for awaiting one or more spawned subagents."""
 
     name: str = "wait_agent"
-    description: str = "Wait for a spawned subagent to finish and return its final response."
+    description: str = (
+        "Wait for one (`child_thread_id`) or more (`targets`) spawned subagents to finish "
+        "and return their final responses."
+    )
     is_mutating: bool = False
 
     def __init__(self, manager: SubagentManager) -> None:
@@ -782,7 +1018,12 @@ class WaitAgentTool:
             "properties": {
                 "child_thread_id": {
                     "type": "string",
-                    "description": "Child thread ID returned by spawn_agent.",
+                    "description": "Single child thread ID returned by spawn_agent.",
+                },
+                "targets": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Multiple child thread IDs to await concurrently.",
                 },
                 "timeout_seconds": {
                     "type": "number",
@@ -791,19 +1032,11 @@ class WaitAgentTool:
                     "exclusiveMinimum": 0,
                 },
             },
-            "required": ["child_thread_id"],
             "additionalProperties": False,
         }
 
     async def execute(self, arguments: dict[str, Any], *, cwd: Path) -> ToolResult:
         del cwd
-        child_thread_id = arguments.get("child_thread_id")
-        if not isinstance(child_thread_id, str) or not child_thread_id.strip():
-            return ToolResult(
-                output="Invalid argument 'child_thread_id': expected a non-empty string.",
-                is_error=True,
-            )
-
         raw_timeout = arguments.get("timeout_seconds", 60.0)
         if (
             isinstance(raw_timeout, bool)
@@ -814,11 +1047,56 @@ class WaitAgentTool:
                 output="Invalid argument 'timeout_seconds': expected a positive number.",
                 is_error=True,
             )
+        timeout = float(raw_timeout)
+
+        raw_targets = arguments.get("targets")
+        if raw_targets is not None:
+            if (
+                not isinstance(raw_targets, list)
+                or not raw_targets
+                or not all(isinstance(t, str) and t.strip() for t in raw_targets)
+            ):
+                return ToolResult(
+                    output="Invalid argument 'targets': expected a non-empty list of thread IDs.",
+                    is_error=True,
+                )
+            try:
+                results = await self._manager.wait_agents(
+                    [t.strip() for t in raw_targets],
+                    timeout_seconds=timeout,
+                )
+            except (KeyError, TimeoutError, ValueError) as exc:
+                return ToolResult(output=str(exc), is_error=True)
+
+            serialized = [
+                {
+                    "child_thread_id": res.child_thread_id,
+                    "role": res.role,
+                    "status": res.status.value,
+                    "final_response": res.final_response,
+                    "error": res.error,
+                }
+                for res in results
+            ]
+            multi_payload: dict[str, Any] = {"results": serialized}
+            any_failed = any(res.status == TurnStatus.FAILED for res in results)
+            return ToolResult(
+                output=json.dumps(multi_payload),
+                is_error=any_failed,
+                metadata=multi_payload,
+            )
+
+        child_thread_id = arguments.get("child_thread_id")
+        if not isinstance(child_thread_id, str) or not child_thread_id.strip():
+            return ToolResult(
+                output="Provide either 'child_thread_id' or a non-empty 'targets' list.",
+                is_error=True,
+            )
 
         try:
             result = await self._manager.wait_agent(
                 child_thread_id.strip(),
-                timeout_seconds=float(raw_timeout),
+                timeout_seconds=timeout,
             )
         except (KeyError, TimeoutError, ValueError) as exc:
             return ToolResult(output=str(exc), is_error=True)
@@ -833,6 +1111,136 @@ class WaitAgentTool:
         return ToolResult(
             output=json.dumps(payload),
             is_error=result.status == TurnStatus.FAILED,
+            metadata=payload,
+        )
+
+
+class SendInputTool:
+    """Built-in orchestrator tool for sending follow-up instructions to a subagent."""
+
+    name: str = "send_input"
+    description: str = (
+        "Send a follow-up message to an existing subagent (steers if running, starts a new "
+        "turn if idle, or interrupts and restarts when interrupt=true)."
+    )
+    is_mutating: bool = False
+
+    def __init__(self, manager: SubagentManager) -> None:
+        self._manager = manager
+
+    def json_schema(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "child_thread_id": {
+                    "type": "string",
+                    "description": "Child thread ID returned by spawn_agent.",
+                },
+                "message": {
+                    "type": "string",
+                    "description": "Follow-up instruction or clarification for the subagent.",
+                },
+                "interrupt": {
+                    "type": "boolean",
+                    "description": "If true, interrupt the subagent's current work first.",
+                    "default": False,
+                },
+            },
+            "required": ["child_thread_id", "message"],
+            "additionalProperties": False,
+        }
+
+    async def execute(self, arguments: dict[str, Any], *, cwd: Path) -> ToolResult:
+        del cwd
+        child_thread_id = arguments.get("child_thread_id")
+        if not isinstance(child_thread_id, str) or not child_thread_id.strip():
+            return ToolResult(
+                output="Invalid argument 'child_thread_id': expected a non-empty string.",
+                is_error=True,
+            )
+        message = arguments.get("message")
+        if not isinstance(message, str) or not message.strip():
+            return ToolResult(
+                output="Invalid argument 'message': expected a non-empty string.",
+                is_error=True,
+            )
+        raw_interrupt = arguments.get("interrupt", False)
+        if not isinstance(raw_interrupt, bool):
+            return ToolResult(
+                output="Invalid argument 'interrupt': expected a boolean.",
+                is_error=True,
+            )
+
+        try:
+            action = await self._manager.send_input(
+                child_thread_id.strip(),
+                message,
+                interrupt=raw_interrupt,
+            )
+        except (KeyError, RuntimeError, ValueError) as exc:
+            return ToolResult(output=str(exc), is_error=True)
+
+        payload = {
+            "child_thread_id": child_thread_id.strip(),
+            "action": action,
+        }
+        return ToolResult(
+            output=json.dumps(payload),
+            is_error=False,
+            metadata=payload,
+        )
+
+
+class ListAgentsTool:
+    """Built-in orchestrator tool for inspecting active/completed subagents and slot budget."""
+
+    name: str = "list_agents"
+    description: str = (
+        "List subagents spawned by the current thread along with active and available slot counts."
+    )
+    is_mutating: bool = False
+
+    def __init__(
+        self,
+        manager: SubagentManager,
+        parent_thread_id_getter: Callable[[], str | None],
+    ) -> None:
+        self._manager = manager
+        self._parent_thread_id_getter = parent_thread_id_getter
+
+    def json_schema(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        }
+
+    async def execute(self, arguments: dict[str, Any], *, cwd: Path) -> ToolResult:
+        del arguments, cwd
+        parent_thread_id = self._parent_thread_id_getter()
+        agents = self._manager.list_agents(parent_thread_id)
+        active = sum(1 for item in agents if item.get("active"))
+        max_subagents: int | None = None
+        if isinstance(parent_thread_id, str) and parent_thread_id.strip():
+            parent_thread = await self._manager._engine.get_thread(parent_thread_id)
+            if parent_thread is not None:
+                parent_cfg = self._manager._engine._resolve_thread_config(parent_thread)
+                max_subagents = self._manager.effective_max_subagents(
+                    parent_thread.provider,
+                    parent_cfg,
+                )
+
+        payload: dict[str, Any] = {
+            "active_subagents": active,
+            "max_subagents": max_subagents,
+            "available_slots": (
+                max(0, max_subagents - active) if max_subagents is not None else None
+            ),
+            "agents": agents,
+        }
+        return ToolResult(
+            output=json.dumps(payload),
+            is_error=False,
             metadata=payload,
         )
 

@@ -51,6 +51,7 @@ PROVIDER_PRESETS: dict[str, ModelProviderConfig] = {
         wire_api=WireApi.CHAT_COMPLETIONS,
         api_key_env="LLAMACPP_API_KEY",
         require_api_key=False,
+        max_concurrent_sessions=2,
         capabilities=ProviderCapabilities(
             streaming_tools=True,
             images=False,
@@ -67,6 +68,7 @@ PROVIDER_PRESETS: dict[str, ModelProviderConfig] = {
         wire_api=WireApi.CHAT_COMPLETIONS,
         api_key_env="OPENROUTER_API_KEY",
         require_api_key=True,
+        max_concurrent_sessions=6,
         capabilities=ProviderCapabilities(
             streaming_tools=True,
             images=True,
@@ -83,6 +85,7 @@ PROVIDER_PRESETS: dict[str, ModelProviderConfig] = {
         wire_api=WireApi.CHAT_COMPLETIONS,
         api_key_env="VLLM_API_KEY",
         require_api_key=False,
+        max_concurrent_sessions=2,
         capabilities=ProviderCapabilities(
             streaming_tools=True,
             images=False,
@@ -352,6 +355,25 @@ class SettingsDialog(QDialog):
         )
         form.addRow("Context Window:", self.provider_context_window_spin)
 
+        sessions_row = QHBoxLayout()
+        sessions_row.setSpacing(8)
+        self.provider_max_sessions_spin = QSpinBox(self._editor_container)
+        self.provider_max_sessions_spin.setObjectName("providerMaxSessionsSpin")
+        self.provider_max_sessions_spin.setRange(1, 64)
+        self.provider_max_sessions_spin.setSingleStep(1)
+        self.provider_max_sessions_spin.setSuffix(" sessions")
+        self.provider_max_sessions_spin.setToolTip(
+            "Total concurrent LLM sessions allowed by this provider (1 main session + "
+            "up to N-1 concurrent subagents)."
+        )
+        sessions_row.addWidget(self.provider_max_sessions_spin)
+
+        self.provider_subagent_slots_label = QLabel("", self._editor_container)
+        self.provider_subagent_slots_label.setObjectName("providerSubagentSlotsLabel")
+        self.provider_subagent_slots_label.setProperty("muted", True)
+        sessions_row.addWidget(self.provider_subagent_slots_label, stretch=1)
+        form.addRow("Max Concurrent Sessions:", sessions_row)
+
         editor_layout.addLayout(form)
 
         # Capabilities group
@@ -533,6 +555,7 @@ class SettingsDialog(QDialog):
         self.require_api_key_checkbox.toggled.connect(self._on_provider_field_changed)
         self.timeout_spin.valueChanged.connect(self._on_provider_field_changed)
         self.provider_context_window_spin.valueChanged.connect(self._on_provider_field_changed)
+        self.provider_max_sessions_spin.valueChanged.connect(self._on_provider_max_sessions_changed)
 
         for cb in (
             self.cap_streaming_tools,
@@ -883,6 +906,8 @@ class SettingsDialog(QDialog):
             self.require_api_key_checkbox.setChecked(cfg.require_api_key)
             self.timeout_spin.setValue(cfg.timeout_seconds)
             self.provider_context_window_spin.setValue(cfg.context_window or 0)
+            self.provider_max_sessions_spin.setValue(cfg.max_concurrent_sessions)
+            self._refresh_subagent_slots_label(cfg.max_concurrent_sessions)
 
             caps = cfg.capabilities
             self.cap_streaming_tools.setChecked(caps.streaming_tools)
@@ -956,6 +981,7 @@ class SettingsDialog(QDialog):
             require_api_key=self.require_api_key_checkbox.isChecked(),
             timeout_seconds=float(self.timeout_spin.value()),
             context_window=prov_ctx if prov_ctx >= 1_024 else None,
+            max_concurrent_sessions=int(self.provider_max_sessions_spin.value()),
             default_headers=dict(existing.default_headers),
             capabilities=ProviderCapabilities(
                 streaming_tools=self.cap_streaming_tools.isChecked(),
@@ -1040,6 +1066,21 @@ class SettingsDialog(QDialog):
     def _on_provider_id_edited(self) -> None:
         self._commit_current_provider()
         self._sync_default_provider_combo()
+
+    def _refresh_subagent_slots_label(self, sessions: int) -> None:
+        max_subagents = max(0, sessions - 1)
+        if max_subagents == 0:
+            self.provider_subagent_slots_label.setText("-> 0 subagents (single session)")
+        elif max_subagents == 1:
+            self.provider_subagent_slots_label.setText("-> up to 1 concurrent subagent")
+        else:
+            self.provider_subagent_slots_label.setText(
+                f"-> up to {max_subagents} concurrent subagents"
+            )
+
+    def _on_provider_max_sessions_changed(self, value: int) -> None:
+        self._refresh_subagent_slots_label(value)
+        self._on_provider_field_changed()
 
     def _on_provider_field_changed(self) -> None:
         if self._loading_form:
