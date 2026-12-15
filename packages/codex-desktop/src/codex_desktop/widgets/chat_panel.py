@@ -1093,12 +1093,6 @@ class ChatPanelWidget(QWidget):
         self._attach_btn.clicked.connect(self._on_attach_clicked)
         controls_row.addWidget(self._attach_btn)
 
-        self._mention_btn = QPushButton("@file", composer_frame)
-        self._mention_btn.setObjectName("secondaryButton")
-        self._mention_btn.setToolTip("Insert an @file reference into the prompt")
-        self._mention_btn.clicked.connect(self._on_mention_file_clicked)
-        controls_row.addWidget(self._mention_btn)
-
         self._yolo_btn = QPushButton("⚡ YOLO: OFF", composer_frame)
         self._yolo_btn.setObjectName("yoloToggle")
         self._yolo_btn.setCheckable(True)
@@ -1463,21 +1457,6 @@ class ChatPanelWidget(QWidget):
         if file_path:
             self._attachments.append(file_path)
             self._refresh_attachments_bar()
-
-    def _on_mention_file_clicked(self) -> None:
-        start_dir = self._workspace_cwd or str(Path.cwd())
-        file_path, _ = QFileDialog.getOpenFileName(self, "Reference File (@file)", start_dir)
-        if not file_path:
-            return
-        display_path = file_path
-        if self._workspace_cwd:
-            try:
-                rel = Path(file_path).resolve().relative_to(Path(self._workspace_cwd).resolve())
-                display_path = str(rel)
-            except ValueError:
-                display_path = file_path
-        self._prompt_edit.insertPlainText(f"@{display_path} ")
-        self._prompt_edit.setFocus()
 
     def _clear_attachments(self) -> None:
         self._attachments.clear()
