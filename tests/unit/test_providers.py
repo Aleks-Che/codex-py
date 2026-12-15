@@ -577,3 +577,105 @@ async def test_pre_stream_retry_on_connect_error_and_no_retry_on_400() -> None:
     assert bad_req_attempts == 1
     assert exc_info.value.status_code == 400
     assert exc_info.value.retryable is False
+
+
+def test_sanitize_tool_call_pairs_fixes_orphans_and_interrupted_calls() -> None:
+    from codex_core.providers import _format_chat_messages
+
+    broken_messages: list[dict[str, Any]] = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "step 1"},
+        # Orphaned tool result without preceding assistant.tool_calls (JSONL replay / compaction)
+        {
+            "role": "tool",
+            "tool_call_id": "call_orphan_1",
+            "name": "read_file",
+            "content": "file contents",
+        },
+        # Interrupted assistant tool call without matching tool result before next user message
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "call_interrupted_2", "name": "run_command", "arguments": {}}],
+        },
+        {"role": "user", "content": "продолжай"},
+    ]
+
+    repaired = _format_chat_messages(broken_messages)
+
+    # Verify strict OpenAI/MiniMax pairing invariant across the entire message list
+    pending: set[str] = set()
+    for msg in repaired:
+        role = msg["role"]
+        if role == "tool":
+            assert msg["tool_call_id"] in pending
+            pending.remove(msg["tool_call_id"])
+        else:
+            assert pending == set(), f"Unanswered tool calls before {role}: {pending}"
+            if role == "assistant" and msg.get("tool_calls"):
+                for tc in msg["tool_calls"]:
+                    pending.add(tc["id"])
+    assert pending == set()
+
+
+@pytest.mark.asyncio
+async def test_engine_restart_replay_pairs_tool_calls_before_continue(tmp_path: Any) -> None:
+    from codex_core import CodexEngine, FakeModelProvider, JsonlRolloutStore
+    from codex_protocol import TextInput, TurnStatus
+
+    (tmp_path / "notes.txt").write_text("hello", encoding="utf-8")
+    sessions_dir = tmp_path / "sessions"
+
+    # Session 1: runs a tool call (`read_file`) and persists JSONL rollout
+    engine1 = CodexEngine(
+        provider=FakeModelProvider(),
+        store=JsonlRolloutStore(sessions_dir=sessions_dir),
+    )
+    thread = await engine1.start_thread(cwd=str(tmp_path), provider="fake", model="m1")
+    t1 = await engine1.run_turn(
+        thread_id=thread.id,
+        inputs=[TextInput(text="Read notes.txt")],
+    )
+    assert t1.status == TurnStatus.COMPLETED
+
+    # Session 2 (fresh restart from JSONL): sends "продолжай" and captures exact messages sent
+    captured_messages: list[list[dict[str, Any]]] = []
+
+    class _InspectingProvider(FakeModelProvider):
+        async def stream(
+            self,
+            *,
+            model: str,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]] | None = None,
+            reasoning_effort: str | None = None,
+        ) -> Any:
+            captured_messages.append(list(messages))
+            yield ModelChunk(text_delta="Continuing cleanly!", finish_reason="stop")
+
+    engine2 = CodexEngine(
+        provider=_InspectingProvider(),
+        store=JsonlRolloutStore(sessions_dir=sessions_dir),
+    )
+    t2 = await engine2.run_turn(
+        thread_id=thread.id,
+        inputs=[TextInput(text="продолжай")],
+    )
+    assert t2.status == TurnStatus.COMPLETED
+    assert len(captured_messages) == 1
+
+    # Every `role: tool` in replayed history MUST be preceded by matching `assistant.tool_calls`
+    pending: set[str] = set()
+    tool_count = 0
+    for msg in captured_messages[0]:
+        if msg["role"] == "tool":
+            tool_count += 1
+            assert msg["tool_call_id"] in pending
+            pending.remove(msg["tool_call_id"])
+        else:
+            assert pending == set()
+            if msg["role"] == "assistant" and msg.get("tool_calls"):
+                for tc in msg["tool_calls"]:
+                    pending.add(tc["id"])
+    assert tool_count >= 1
+    assert pending == set()

@@ -422,28 +422,90 @@ def _format_chat_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return formatted
 
 
-def _format_chat_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    formatted: list[dict[str, Any]] = []
-    for msg in messages:
-        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+def _sanitize_tool_call_pairs(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Ensure every ``role: tool`` has a matching preceding ``assistant.tool_calls`` and vice versa.
+
+    Protects strict APIs (OpenAI, MiniMax, Anthropic-compatible) against HTTP 400 errors after
+    interrupts, restarts, JSONL replay, or context compaction.
+    """
+    sanitized: list[dict[str, Any]] = []
+    pending_calls: dict[str, str] = {}  # tool_call_id -> function_name
+
+    def _flush_unanswered() -> None:
+        if not pending_calls:
+            return
+        for tc_id, fn_name in list(pending_calls.items()):
+            sanitized.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc_id,
+                    "name": fn_name,
+                    "content": "[Tool execution was interrupted before completion.]",
+                }
+            )
+        pending_calls.clear()
+
+    for idx, msg in enumerate(messages):
+        role = str(msg.get("role", "user"))
+        if role == "tool":
+            tc_id = str(msg.get("tool_call_id") or "")
+            fn_name = str(msg.get("name") or "tool")
+            if tc_id and tc_id in pending_calls:
+                pending_calls.pop(tc_id)
+                sanitized.append(dict(msg))
+            else:
+                _flush_unanswered()
+                effective_id = tc_id or f"call_replayed_{idx}"
+                sanitized.append(
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": effective_id,
+                                "type": "function",
+                                "function": {"name": fn_name, "arguments": "{}"},
+                            }
+                        ],
+                    }
+                )
+                repaired = dict(msg)
+                repaired["tool_call_id"] = effective_id
+                sanitized.append(repaired)
+            continue
+
+        _flush_unanswered()
+
+        if role == "assistant" and msg.get("tool_calls"):
             wire_calls: list[dict[str, Any]] = []
-            for idx, tc in enumerate(msg["tool_calls"]):
+            for tc_idx, tc in enumerate(msg["tool_calls"]):
                 if tc.get("type") == "function" and isinstance(tc.get("function"), dict):
-                    wire_calls.append(tc)
+                    call_id = str(tc.get("id") or f"call_{idx}_{tc_idx}")
+                    fn_name = str(tc["function"].get("name") or "tool")
+                    wire_calls.append(
+                        {
+                            "id": call_id,
+                            "type": "function",
+                            "function": {
+                                "name": fn_name,
+                                "arguments": str(tc["function"].get("arguments", "{}")),
+                            },
+                        }
+                    )
                 else:
+                    call_id = str(tc.get("id") or f"call_{idx}_{tc_idx}")
+                    fn_name = str(tc.get("name") or "tool")
                     args = tc.get("arguments", {})
                     args_str = args if isinstance(args, str) else json.dumps(args)
                     wire_calls.append(
                         {
-                            "id": str(tc.get("id") or f"call_{idx}"),
+                            "id": call_id,
                             "type": "function",
-                            "function": {
-                                "name": str(tc.get("name", "")),
-                                "arguments": args_str,
-                            },
+                            "function": {"name": fn_name, "arguments": args_str},
                         }
                     )
-            formatted.append(
+                pending_calls[call_id] = fn_name
+            sanitized.append(
                 {
                     "role": "assistant",
                     "content": msg.get("content") or "",
@@ -451,8 +513,14 @@ def _format_chat_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]
                 }
             )
         else:
-            formatted.append(dict(msg))
-    return formatted
+            sanitized.append(dict(msg))
+
+    _flush_unanswered()
+    return sanitized
+
+
+def _format_chat_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return _sanitize_tool_call_pairs(messages)
 
 
 def _format_responses_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -481,8 +549,9 @@ def _format_responses_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]
 
 
 def _format_responses_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    normalized = _sanitize_tool_call_pairs(messages)
     items: list[dict[str, Any]] = []
-    for msg in messages:
+    for msg in normalized:
         if "type" in msg and "role" not in msg:
             items.append(dict(msg))
             continue

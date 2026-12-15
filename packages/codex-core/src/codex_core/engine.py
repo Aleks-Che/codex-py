@@ -1065,6 +1065,34 @@ class CodexEngine:
                         tool_names[tc_id] = _extract_item_tool_name(ev.item)
                         completed_tool_call_ids.add(tc_id)
 
+            def _append_replayed_tool(
+                target: list[dict[str, Any]],
+                tool_call_id: str,
+                tool_name: str,
+                arguments: dict[str, Any],
+                output: str,
+            ) -> None:
+                tc_entry = {
+                    "id": tool_call_id,
+                    "name": tool_name,
+                    "arguments": arguments,
+                }
+                target.append(
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [tc_entry],
+                    }
+                )
+                target.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tool_call_id,
+                        "name": tool_name,
+                        "content": output,
+                    }
+                )
+
             injected_unknown_ids: set[str] = set()
             for ev in prior_events:
                 if isinstance(ev, ItemCompletedEvent):
@@ -1082,31 +1110,29 @@ class CodexEngine:
                             *recent,
                         ]
                     elif isinstance(item, FunctionCallOutputItem):
-                        messages.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": item.tool_call_id,
-                                "name": item.tool_name,
-                                "content": item.output,
-                            }
+                        _append_replayed_tool(
+                            messages,
+                            item.tool_call_id,
+                            item.tool_name,
+                            {},
+                            item.output,
                         )
                     elif isinstance(item, CommandExecutionItem):
-                        messages.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": item.tool_call_id,
-                                "name": "run_command",
-                                "content": _format_replayed_command_output(item),
-                            }
+                        _append_replayed_tool(
+                            messages,
+                            item.tool_call_id,
+                            "run_command",
+                            {"command": item.command},
+                            _format_replayed_command_output(item),
                         )
                     elif isinstance(item, FileChangeItem):
-                        messages.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": item.tool_call_id,
-                                "name": "write_file",
-                                "content": _format_replayed_file_change_output(item),
-                            }
+                        first_path = item.changes[0].path if item.changes else ""
+                        _append_replayed_tool(
+                            messages,
+                            item.tool_call_id,
+                            "write_file",
+                            {"path": first_path} if first_path else {},
+                            _format_replayed_file_change_output(item),
                         )
                 elif (
                     isinstance(ev, ItemStatusChangedEvent)
@@ -1116,13 +1142,12 @@ class CodexEngine:
                 ):
                     injected_unknown_ids.add(ev.tool_call_id)
                     tool_name = tool_names.get(ev.tool_call_id, "unknown_tool")
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": ev.tool_call_id,
-                            "name": tool_name,
-                            "content": _unknown_tool_notice(ev.tool_call_id, tool_name),
-                        }
+                    _append_replayed_tool(
+                        messages,
+                        ev.tool_call_id,
+                        tool_name,
+                        {},
+                        _unknown_tool_notice(ev.tool_call_id, tool_name),
                     )
             self._thread_messages[thread.id] = messages
         elif not messages or messages[0].get("role") != "system":
