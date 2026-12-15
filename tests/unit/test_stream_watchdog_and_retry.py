@@ -479,3 +479,49 @@ async def test_turn_timer_does_not_reset_on_approval_resolved_or_thread_switch(
         panel.close()
     finally:
         await controller.close()
+
+
+@pytest.mark.asyncio
+async def test_high_volume_stream_over_1024_events_never_deadlocks_on_event_clients(
+    tmp_path: Path,
+) -> None:
+    """Regression test for TurnHandle._queue(1024) deadlock when using on_event without stream()."""
+    from codex_sdk import AsyncCodex, InProcessTransport
+    from codex_server import CodexAppServer
+
+    token_count = 1_500
+
+    async def many_tokens() -> AsyncIterator[ModelChunk]:
+        for idx in range(token_count):
+            yield ModelChunk(text_delta=f"t{idx} ")
+        yield ModelChunk(finish_reason="stop")
+
+    provider = _ScriptedStreamProvider([many_tokens])
+    store = JsonlRolloutStore(tmp_path / "sessions")
+    engine = CodexEngine(
+        provider=provider,
+        store=store,
+        config=CodexConfig(model_provider="ollama", model="test-model"),
+        enable_subagents=False,
+    )
+    server = CodexAppServer(engine=engine)
+    seen_events: list[ProtocolEvent] = []
+
+    async def on_event(ev: ProtocolEvent) -> None:
+        seen_events.append(ev)
+
+    transport = InProcessTransport(server)
+    async with AsyncCodex(transport, on_event=on_event) as client:
+        thread = await client.thread_start(
+            cwd=str(tmp_path),
+            provider="ollama",
+            model="test-model",
+        )
+        handle = await client.turn_start(thread.id, "generate many tokens")
+        # Even without consuming handle.stream(), wait() must complete without deadlocking at 1024!
+        completed = await asyncio.wait_for(handle.wait(), timeout=10.0)
+
+    assert completed.status == TurnStatus.COMPLETED
+    assert len(seen_events) >= token_count + 3
+    assert completed.final_response.startswith("t0 t1 ")
+    assert f"t{token_count - 1} " in completed.final_response

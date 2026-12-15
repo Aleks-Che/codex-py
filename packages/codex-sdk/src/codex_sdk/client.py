@@ -114,35 +114,53 @@ class TurnHandle:
     def _is_closed(self) -> bool:
         return self._closed
 
+    def _put_nonblocking(self, item: ProtocolEvent | None) -> None:
+        """Enqueue ``item`` without ever blocking the transport/notification loop.
+
+        When callers consume events via ``AsyncCodex(on_event=...)`` instead of iterating
+        ``handle.stream()``, a blocking ``await queue.put(...)`` deadlocks the entire turn at
+        ``maxsize`` events (e.g. 1024 tokens). Evicting the oldest buffered item guarantees
+        bounded memory and zero deadlocks while keeping ``handle.wait()`` reliable.
+        """
+        try:
+            self._queue.put_nowait(item)
+            return
+        except asyncio.QueueFull:
+            pass
+        with contextlib.suppress(asyncio.QueueEmpty):
+            self._queue.get_nowait()
+        with contextlib.suppress(asyncio.QueueFull):
+            self._queue.put_nowait(item)
+
     def _enqueue_nowait(self, event: ProtocolEvent) -> None:
         if self._closed:
             return
-        self._queue.put_nowait(event)
+        self._put_nonblocking(event)
         if isinstance(event, (TurnCompletedEvent, TurnFailedEvent)):
             self._terminal_event = event
             self._closed = True
-            self._queue.put_nowait(None)
+            self._put_nonblocking(None)
 
     async def _push(self, event: ProtocolEvent) -> None:
-        if self._closed:
-            return
-        await self._queue.put(event)
-        if isinstance(event, (TurnCompletedEvent, TurnFailedEvent)):
-            self._terminal_event = event
-            self._closed = True
-            await self._queue.put(None)
+        self._enqueue_nowait(event)
+
+    def detach(self) -> None:
+        """Stop buffering events in this handle when events are consumed via ``on_event``."""
+        self._client._detach_turn_handle(self.turn_id, self)
+        self._close()
+        while True:
+            try:
+                self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+        with contextlib.suppress(asyncio.QueueFull):
+            self._queue.put_nowait(None)
 
     def _close(self) -> None:
         if self._closed:
             return
         self._closed = True
-        try:
-            self._queue.put_nowait(None)
-        except asyncio.QueueFull:
-            with contextlib.suppress(asyncio.QueueEmpty):
-                self._queue.get_nowait()
-            with contextlib.suppress(asyncio.QueueFull):
-                self._queue.put_nowait(None)
+        self._put_nonblocking(None)
 
     async def stream(self) -> AsyncIterator[ProtocolEvent]:
         """Yield protocol events for this turn until a terminal event arrives."""
@@ -206,6 +224,10 @@ class AsyncCodex:
     def set_approval_handler(self, handler: ApprovalHandler | None) -> None:
         """Attach or detach the async handler for server-initiated approval requests."""
         self._approval_handler = handler
+
+    def _detach_turn_handle(self, turn_id: str, handle: TurnHandle) -> None:
+        if self._turn_handles.get(turn_id) is handle:
+            self._turn_handles.pop(turn_id, None)
 
     @property
     def server_info(self) -> InitializeResult | None:

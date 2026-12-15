@@ -848,7 +848,7 @@ class OpenAICompatibleProvider:
                             )
 
                         delta_tool_calls = delta.get("tool_calls")
-                        if isinstance(delta_tool_calls, list):
+                        if isinstance(delta_tool_calls, list) and delta_tool_calls:
                             for tc_delta in delta_tool_calls:
                                 if not isinstance(tc_delta, dict):
                                     continue
@@ -865,6 +865,10 @@ class OpenAICompatibleProvider:
                                         entry["name"] += str(fn_delta["name"])
                                     if fn_delta.get("arguments"):
                                         entry["arguments_parts"].append(str(fn_delta["arguments"]))
+                            # Emit a lightweight heartbeat chunk so streaming large tool-call
+                            # payloads resets the per-chunk idle watchdog without altering output.
+                            if not (text_delta or reasoning_delta):
+                                yield ModelChunk()
 
                     if choice.get("finish_reason") is not None:
                         finish_reason = str(choice["finish_reason"])
