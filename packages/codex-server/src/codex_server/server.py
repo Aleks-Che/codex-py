@@ -50,6 +50,7 @@ from codex_protocol import (
     TurnSteerResult,
     make_server_request_id,
 )
+from codex_server.automations import AutomationScheduler, AutomationSecurityError
 from codex_server.pty_backend import PtyManager
 
 if TYPE_CHECKING:
@@ -398,6 +399,29 @@ class _TerminalSessionParams(BaseModel):
     session_id: str
 
 
+class _AutomationCreateParams(BaseModel):
+    name: str
+    prompt: str
+    cwd: str
+    schedule_rrule: str
+    use_worktree: bool = True
+    model: str | None = None
+    provider: str | None = None
+    enabled: bool = True
+
+
+class _AutomationTaskIdParams(BaseModel):
+    task_id: str
+
+
+class _AutomationTriageListParams(BaseModel):
+    unacknowledged_only: bool = False
+
+
+class _AutomationTriageAckParams(BaseModel):
+    item_id: str
+
+
 class CodexAppServer:
     """Routes bidirectional JSON-RPC requests to codex-core subsystems."""
 
@@ -407,6 +431,7 @@ class CodexAppServer:
         notification_sink: NotificationSink | None = None,
         request_sink: RequestSink | None = None,
         config: CodexConfig | None = None,
+        automations: AutomationScheduler | None = None,
     ) -> None:
         self._engine: CodexEngine | None = engine
         self._config: CodexConfig | None = config
@@ -414,6 +439,7 @@ class CodexAppServer:
         self._request_sink: RequestSink | None = request_sink
         self._approval_gate = _ServerApprovalGate(self)
         self._pty_manager = PtyManager()
+        self._automations: AutomationScheduler | None = automations
         self._initialized = False
         self._turn_tasks: set[asyncio.Task[Turn]] = set()
         self._known_threads: set[str] = set()
@@ -441,6 +467,12 @@ class CodexAppServer:
             "terminal/read": self._handle_terminal_read,
             "terminal/close": self._handle_terminal_close,
             "terminal/list": self._handle_terminal_list,
+            "automations/create": self._handle_automations_create,
+            "automations/list": self._handle_automations_list,
+            "automations/delete": self._handle_automations_delete,
+            "automations/run": self._handle_automations_run,
+            "automations/triage/list": self._handle_automations_triage_list,
+            "automations/triage/ack": self._handle_automations_triage_ack,
         }
 
     @property
@@ -465,6 +497,20 @@ class CodexAppServer:
                 approval_gate=self._approval_gate,
             )
         return self._engine
+
+    @property
+    def automations(self) -> AutomationScheduler:
+        if self._automations is None:
+            trust_mode = (
+                self._config.execution_trust_mode
+                if self._config is not None
+                else self.engine.config.execution_trust_mode
+            )
+            self._automations = AutomationScheduler(
+                self.engine,
+                trust_mode=trust_mode,
+            )
+        return self._automations
 
     def set_notification_sink(self, sink: NotificationSink | None) -> None:
         """Attach or detach the async sink for server-to-client notifications."""
@@ -502,6 +548,11 @@ class CodexAppServer:
             return RpcResponse(
                 id=request.id,
                 error=RpcError(code=-32602, message=f"Invalid params: {exc}"),
+            )
+        except AutomationSecurityError as exc:
+            return RpcResponse(
+                id=request.id,
+                error=RpcError(code=-32003, message=str(exc)),
             )
         except Exception as exc:  # pragma: no cover - safety net
             return RpcResponse(
@@ -775,3 +826,41 @@ class CodexAppServer:
 
     async def _handle_terminal_list(self, _params: dict[str, Any]) -> dict[str, Any]:
         return {"sessions": self._pty_manager.list_sessions()}
+
+    async def _handle_automations_create(self, params: dict[str, Any]) -> dict[str, Any]:
+        parsed = _AutomationCreateParams.model_validate(params)
+        task = self.automations.create_task(
+            name=parsed.name,
+            prompt=parsed.prompt,
+            cwd=parsed.cwd,
+            schedule_rrule=parsed.schedule_rrule,
+            use_worktree=parsed.use_worktree,
+            model=parsed.model,
+            provider=parsed.provider,
+            enabled=parsed.enabled,
+        )
+        return {"task": task.model_dump(mode="json")}
+
+    async def _handle_automations_list(self, _params: dict[str, Any]) -> dict[str, Any]:
+        tasks = self.automations.list_tasks()
+        return {"tasks": [task.model_dump(mode="json") for task in tasks]}
+
+    async def _handle_automations_delete(self, params: dict[str, Any]) -> dict[str, Any]:
+        parsed = _AutomationTaskIdParams.model_validate(params)
+        deleted = self.automations.delete_task(parsed.task_id)
+        return {"deleted": deleted}
+
+    async def _handle_automations_run(self, params: dict[str, Any]) -> dict[str, Any]:
+        parsed = _AutomationTaskIdParams.model_validate(params)
+        triage = await self.automations.run_task_now(parsed.task_id)
+        return {"triage": triage.model_dump(mode="json")}
+
+    async def _handle_automations_triage_list(self, params: dict[str, Any]) -> dict[str, Any]:
+        parsed = _AutomationTriageListParams.model_validate(params)
+        items = self.automations.list_triage(unacknowledged_only=parsed.unacknowledged_only)
+        return {"items": [item.model_dump(mode="json") for item in items]}
+
+    async def _handle_automations_triage_ack(self, params: dict[str, Any]) -> dict[str, Any]:
+        parsed = _AutomationTriageAckParams.model_validate(params)
+        item = self.automations.acknowledge_triage(parsed.item_id)
+        return {"item": item.model_dump(mode="json")}

@@ -1,0 +1,306 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync workspace
+        run: uv sync --python 3.12 --frozen || uv sync --python 3.12
+
+      - name: Lint (ruff)
+        run: uv run ruff check .
+
+      - name: Type check (mypy --strict)
+        run: uv run mypy --strict packages/codex-protocol packages/codex-core packages/codex-server packages/codex-sdk packages/codex-cli
+
+      - name: Run test suite (pytest)
+        run: uv run pytest
+
+      - name: CLI doctor smoke check
+        run: uv run codex-py doctor
+
+  build-wheels:
+    name: Build Python sdist & wheels
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Build sdist and wheels for all workspace packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/wheels
+          for pkg in codex-protocol codex-core codex-server codex-sdk codex-cli codex-desktop; do
+            echo "Building sdist + wheel for ${pkg}..."
+            uv build --package "${pkg}" --out-dir dist/wheels
+          done
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist/wheels
+          sha256sum *.whl *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload Python package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-packages
+          path: dist/wheels/*
+          retention-days: 30
+
+  build-rust-win-sandbox:
+    name: Build native Windows sandbox helper (Rust)
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Rust unit & Win32 integration tests (cargo test)
+        shell: pwsh
+        run: cargo test --manifest-path native/codex-win-sandbox/Cargo.toml
+
+      - name: Build release binary (cargo build --release)
+        shell: pwsh
+        run: cargo build --release --manifest-path native/codex-win-sandbox/Cargo.toml
+
+      - name: Probe Windows sandbox capabilities (--probe)
+        shell: pwsh
+        run: |
+          $exe = "native\codex-win-sandbox\target\release\codex-win-sandbox.exe"
+          & $exe --probe
+
+      - name: Generate SHA-256 checksum for codex-win-sandbox.exe
+        shell: pwsh
+        run: |
+          $exe = "native\codex-win-sandbox\target\release\codex-win-sandbox.exe"
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $exe).Hash.ToLowerInvariant()
+          "$hash  codex-win-sandbox.exe" | Set-Content -Encoding utf8NoBOM -Path "native\codex-win-sandbox\target\release\codex-win-sandbox.exe.sha256"
+          Get-Content "native\codex-win-sandbox\target\release\codex-win-sandbox.exe.sha256"
+
+      - name: Upload codex-win-sandbox.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: codex-win-sandbox-windows
+          path: |
+            native/codex-win-sandbox/target/release/codex-win-sandbox.exe
+            native/codex-win-sandbox/target/release/codex-win-sandbox.exe.sha256
+          retention-days: 30
+
+  build-desktop-bundles:
+    name: Build Desktop Bundle (${{ matrix.os }})
+    needs: [verify, build-rust-win-sandbox]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install minimal Linux Qt offscreen libraries
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libdbus-1-3 \
+            libegl1 \
+            libfontconfig1 \
+            libgl1 \
+            libglib2.0-0 \
+            libxcb-cursor0 \
+            libxkbcommon0
+
+      - name: Sync workspace with desktop extra
+        run: uv sync --python 3.12 --extra desktop
+
+      - name: Install PyInstaller
+        run: uv pip install pyinstaller
+
+      - name: Run headless offscreen desktop tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: uv run pytest tests/unit/test_desktop_mvp.py -v
+
+      - name: Build desktop bundle and run smoke test
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: uv run python packaging/build_desktop.py --smoke-test --size-report dist/bundle-size-summary-${{ matrix.os }}.md
+
+      - name: Download native Windows sandbox helper for bundling
+        if: runner.os == 'Windows'
+        uses: actions/download-artifact@v4
+        with:
+          name: codex-win-sandbox-windows
+          path: build/win-sandbox
+
+      - name: Bundle codex-win-sandbox.exe alongside Windows desktop binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Copy-Item -Path "build\win-sandbox\codex-win-sandbox.exe" -Destination "dist\codex-py-desktop\codex-win-sandbox.exe" -Force
+
+      # =========================================================================
+      # Release Signing & Native Installer Hooks (enable once secrets are added)
+      # =========================================================================
+      # --- Windows: Authenticode code signing & MSIX packaging ---
+      # - name: Sign Windows binaries (Authenticode)
+      #   if: runner.os == 'Windows' && env.WINDOWS_CERT_PFX_BASE64 != ''
+      #   shell: pwsh
+      #   env:
+      #     WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+      #     WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+      #   run: |
+      #     [IO.File]::WriteAllBytes("cert.pfx", [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+      #     signtool.exe sign /f cert.pfx /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 `
+      #       dist\codex-py-desktop\codex-py-desktop.exe dist\codex-py-desktop\codex-win-sandbox.exe
+      #     Remove-Item cert.pfx -Force
+      #
+      # - name: Package Windows MSIX installer
+      #   if: runner.os == 'Windows'
+      #   shell: pwsh
+      #   run: |
+      #     # Populate AppxManifest.xml in a staging directory alongside dist\codex-py-desktop\
+      #     # makeappx.exe pack /d build\msix-staging /p dist\release\codex-py-desktop-windows.msix /o
+      #     # signtool.exe sign /f cert.pfx /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 dist\release\codex-py-desktop-windows.msix
+      #
+      # --- macOS: Developer ID code signing & Apple notarization ---
+      # - name: Sign and notarize macOS app bundle
+      #   if: runner.os == 'macOS' && env.APPLE_DEVELOPER_ID != ''
+      #   shell: bash
+      #   env:
+      #     APPLE_DEVELOPER_ID: ${{ secrets.APPLE_DEVELOPER_ID }}
+      #     APPLE_ID: ${{ secrets.APPLE_ID }}
+      #     APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      #     APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+      #   run: |
+      #     codesign --deep --force --verify --verbose --timestamp --options runtime \
+      #       --sign "${APPLE_DEVELOPER_ID}" dist/codex-py-desktop.app
+      #     ditto -c -k --keepParent dist/codex-py-desktop.app dist/codex-py-desktop-notarize.zip
+      #     xcrun notarytool submit dist/codex-py-desktop-notarize.zip \
+      #       --apple-id "${APPLE_ID}" --team-id "${APPLE_TEAM_ID}" \
+      #       --password "${APPLE_APP_SPECIFIC_PASSWORD}" --wait
+      #     xcrun stapler staple dist/codex-py-desktop.app
+      #
+      # --- Linux: AppImage packaging & detached GPG signature ---
+      # - name: Package Linux AppImage
+      #   if: runner.os == 'Linux'
+      #   shell: bash
+      #   run: |
+      #     # Prepare AppDir with AppRun, codex-py-desktop.desktop, and icon, then run:
+      #     # ARCH=x86_64 appimagetool AppDir dist/release/codex-py-desktop-linux-x86_64.AppImage
+      #     # gpg --batch --yes --armor --detach-sign dist/release/codex-py-desktop-linux-x86_64.AppImage
+
+      - name: Archive Windows desktop bundle (.zip)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\release | Out-Null
+          Compress-Archive -Path dist\codex-py-desktop -DestinationPath dist\release\codex-py-desktop-windows.zip -Force
+
+      - name: Archive macOS/Linux desktop bundle (.tar.gz)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release
+          if [ "${RUNNER_OS}" = "macOS" ]; then
+            OUT_ARCHIVE="dist/release/codex-py-desktop-macos.tar.gz"
+            if [ -d "dist/codex-py-desktop.app" ]; then
+              tar -C dist -czf "${OUT_ARCHIVE}" codex-py-desktop.app
+            else
+              tar -C dist -czf "${OUT_ARCHIVE}" codex-py-desktop
+            fi
+          else
+            OUT_ARCHIVE="dist/release/codex-py-desktop-linux.tar.gz"
+            tar -C dist -czf "${OUT_ARCHIVE}" codex-py-desktop
+          fi
+          ls -lh "${OUT_ARCHIVE}"
+
+      - name: Generate SHA-256 checksums for desktop bundle
+        run: |
+          uv run python -c "import hashlib, pathlib; rel = pathlib.Path('dist/release'); [pathlib.Path(f'{p}.sha256').write_text(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n', encoding='utf-8') for p in sorted(rel.iterdir()) if p.is_file() and not p.name.endswith('.sha256')]; [print(p.read_text(encoding='utf-8').strip()) for p in sorted(rel.glob('*.sha256'))]"
+
+      - name: Publish bundle size summary
+        run: |
+          uv run python -c "import os, pathlib; summary = pathlib.Path('dist/bundle-size-summary-${{ matrix.os }}.md').read_text(encoding='utf-8'); target = os.environ.get('GITHUB_STEP_SUMMARY'); target and pathlib.Path(target).open('a', encoding='utf-8').write(summary)"
+
+      - name: Upload desktop release bundle artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-bundle-${{ matrix.os }}
+          path: |
+            dist/release/*
+            dist/bundle-size-summary-${{ matrix.os }}.md
+          retention-days: 30
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-wheels, build-rust-win-sandbox, build-desktop-bundles]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: List collected release artifacts
+        shell: bash
+        run: ls -lh release-artifacts
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-artifacts/*

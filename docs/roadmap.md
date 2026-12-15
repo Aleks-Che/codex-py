@@ -133,11 +133,14 @@
 
 ---
 
-## Этап 6. Продвинутые функции, изолированный WebEngine и дистрибуция
-1. **Automations (Scheduled Tasks)**: cron/RRULE в `codex-server`, запуск в изолированном worktree (**разрешён только при активном OS Sandbox из Этапа 4**), Triage-инбокс в Desktop App.
-2. **Memories (opt-in)**: локальная фоновая экстракция и консолидация с redaction секретов.
-3. **Опциональные WebEngine-компоненты в Desktop**:
-   - Monaco Diff Editor + inline-комментарии (`QWebEngineView` + `QWebChannel` только для локального бандла редактора).
-   - `xterm.js` терминал (опционально поверх нативного PTY).
-   - **Изолированный Preview Browser**: отдельный `QWebEngineProfile` с полным запретом `QWebChannel`.
-4. **Финальные подписанные дистрибутивы**: `.exe`/MSIX (Windows), `.app`/`.dmg` (macOS), AppImage/`.deb` (Linux).
+## Этап 6. Продвинутые функции, изолированный WebEngine и дистрибуция *(выполнено)*
+1. **Automations (Scheduled Tasks)** (`codex-server/automations.py`):
+   - [x] `AutomationScheduler` с поддержкой RFC 5545 RRULE и cron, запуском в изолированном git worktree, **строгим fail-closed gate на `OS_SANDBOXED`** (`AutomationSecurityError`), Triage-инбоксом и JSON-RPC методами `automations/*`.
+2. **Memories (opt-in)** (`codex-core/memories.py`):
+   - [x] `MemoryStore` (по умолчанию `enabled=False`) с автоматическим редактированием секретов (`redact_secrets`: `sk-`, `ghp_`, `AKIA`, `Bearer`, `password`, PEM-блоки), `recall` и экстракцией из событий.
+3. **Опциональные WebEngine-компоненты и Triage UI в Desktop** (`codex-desktop/widgets/`):
+   - [x] `IsolatedPreviewBrowserWidget` (`web_preview.py`): lazy-import, отдельный off-the-record `QWebEngineProfile`, **0 `QWebChannel`**, строгий валидатор `http`/`https` (блокирует `file://`, `javascript:`, `data:`) и снятие PNG-скриншотов.
+   - [x] `web_components.py`: CSP-защищённые и XSS-безопасные HTML-шаблоны для опциональных Monaco Diff Editor и `xterm.js`.
+   - [x] `AutomationsTriageWidget` (`triage_panel.py`): нативный PySide6 Triage-инбокс и управление расписаниями.
+4. **Кроссплатформенный Release CI** (`.github/workflows/release.yml` + `README.md`):
+   - [x] Сборка всех 6 Python wheels + release-бинарника `codex-win-sandbox.exe` + Desktop-бандлов на Windows/macOS/Linux с `--smoke-test`, SHA-256 контрольными суммами и публикацией GitHub Release по тегу `v*.*.*`.

@@ -59,6 +59,7 @@ from codex_core.mcp_client import (
     McpToolAdapter,
     McpToolInfo,
 )
+from codex_core.memories import MemoryEntry, MemoryStore, redact_secrets
 from codex_core.network_proxy import DomainMatcher, LocalNetworkProxy
 from codex_core.paths import (
     get_codex_home,
@@ -178,6 +179,8 @@ __all__ = [
     "McpServerConfig",
     "McpToolAdapter",
     "McpToolInfo",
+    "MemoryEntry",
+    "MemoryStore",
     "ModelChunk",
     "ModelProvider",
     "OpenAICompatibleProvider",
@@ -234,6 +237,7 @@ __all__ = [
     "parse_rules_file",
     "parse_skill_frontmatter",
     "parse_toml_override",
+    "redact_secrets",
     "resolve_api_key",
     "resolve_permission_profile",
     "run_command_bounded",
