@@ -232,9 +232,9 @@ def test_fork_dialog_chat_banners_and_sidebar_buttons() -> None:
     assert "Fork" in sidebar.fork_thread_button.text()
     assert "Worktrees" in sidebar.worktrees_button.text()
 
-    # 3. ChatPanel renders Forked-from banner, Worktree bar, and hover Fork-from-here button
+    # 3. ChatPanel renders Forked-from banner, Worktree bar, and hover Fork button on final answer
     from codex_desktop.state import ThreadUiModel
-    from codex_protocol import TextInput, Thread
+    from codex_protocol import AgentMessageItem, TextInput, Thread
 
     panel = ChatPanelWidget()
     forked_thread = Thread(
@@ -247,7 +247,9 @@ def test_fork_dialog_chat_banners_and_sidebar_buttons() -> None:
     )
     ui_model = ThreadUiModel(thread=forked_thread)
     u_item = UserMessageItem(content=[TextInput(text="Try idea B")])
-    ui_model.upsert_item(u_item)
+    a_item = AgentMessageItem(text="Done trying idea B.", phase="final_answer")
+    ui_model.upsert_item(u_item, turn_id="t1")
+    ui_model.upsert_item(a_item, turn_id="t1")
 
     parent_clicks: list[str] = []
     apply_clicks: list[str] = []
@@ -267,12 +269,18 @@ def test_fork_dialog_chat_banners_and_sidebar_buttons() -> None:
     panel.apply_worktree_button.click()
     assert apply_clicks == ["/tmp/wt-1"]
 
-    card = panel.item_widgets[u_item.id]
-    assert isinstance(card, MessageCardWidget)
-    assert card.fork_button is not None
-    assert card.fork_button.isHidden() is True
+    user_card = panel.item_widgets[u_item.id]
+    assert isinstance(user_card, MessageCardWidget)
+    assert user_card.fork_button is None
+    assert user_card.copy_button is not None
+    assert user_card.edit_button is not None
+
+    agent_card = panel.item_widgets[a_item.id]
+    assert isinstance(agent_card, MessageCardWidget)
+    assert agent_card.fork_button is not None
+    assert agent_card.fork_button.isHidden() is True
     enter_ev = QEnterEvent(QPointF(10.0, 10.0), QPointF(10.0, 10.0), QPointF(10.0, 10.0))
-    QApplication.sendEvent(card, enter_ev)
-    assert card.fork_button.isHidden() is False
-    card.fork_button.click()
-    assert fork_item_clicks == [u_item.id]
+    QApplication.sendEvent(agent_card, enter_ev)
+    assert agent_card.fork_button.isHidden() is False
+    agent_card.fork_button.click()
+    assert fork_item_clicks == [a_item.id]

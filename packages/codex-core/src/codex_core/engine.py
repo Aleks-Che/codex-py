@@ -1106,6 +1106,7 @@ class CodexEngine:
             cwd=target_cwd,
             model=model or source.model,
             provider=provider or source.provider,
+            reasoning_effort=source.reasoning_effort,
             worktree_path=target_worktree,
             parent_thread_id=source.id,
             last_seq=1,
@@ -1118,6 +1119,48 @@ class CodexEngine:
         next_seq = 2
 
         for ev in source_events:
+            if isinstance(ev, TurnStartedEvent):
+                forked_events.append(
+                    TurnStartedEvent(
+                        seq=next_seq,
+                        timestamp=ev.timestamp,
+                        thread_id=forked.id,
+                        turn_id=ev.turn_id,
+                        task_id=ev.task_id,
+                        is_continuation=ev.is_continuation,
+                        idempotency_key=ev.idempotency_key,
+                    )
+                )
+                next_seq += 1
+                continue
+            if isinstance(ev, TurnCompletedEvent):
+                forked_events.append(
+                    TurnCompletedEvent(
+                        seq=next_seq,
+                        timestamp=ev.timestamp,
+                        thread_id=forked.id,
+                        turn_id=ev.turn_id,
+                        status=ev.status,
+                        final_response=ev.final_response,
+                        usage=ev.usage.model_copy(deep=True),
+                        duration_seconds=ev.duration_seconds,
+                        tokens_per_second=ev.tokens_per_second,
+                    )
+                )
+                next_seq += 1
+                continue
+            if isinstance(ev, TurnFailedEvent):
+                forked_events.append(
+                    TurnFailedEvent(
+                        seq=next_seq,
+                        timestamp=ev.timestamp,
+                        thread_id=forked.id,
+                        turn_id=ev.turn_id,
+                        error=ev.error,
+                    )
+                )
+                next_seq += 1
+                continue
             if not isinstance(ev, ItemCompletedEvent):
                 continue
             item = ev.item

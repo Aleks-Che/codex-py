@@ -440,7 +440,9 @@ class CodexMainWindow(QMainWindow):
 
         self._chat_panel.prompt_submitted.connect(self._on_prompt_submitted)
         self._chat_panel.regenerate_requested.connect(self._on_regenerate_requested)
+        self._chat_panel.edit_message_requested.connect(self._on_edit_message_requested)
         self._chat_panel.fork_from_item_requested.connect(self._on_fork_from_item_requested)
+        self._chat_panel.copied_feedback.connect(self._status_message.setText)
         self._chat_panel.parent_thread_clicked.connect(self._on_parent_thread_clicked)
         self._chat_panel.apply_worktree_requested.connect(self._on_apply_worktree_requested)
         self._chat_panel.auto_approve_toggled.connect(self._on_auto_approve_toggled)
@@ -1236,6 +1238,22 @@ class CodexMainWindow(QMainWindow):
         )
         self._schedule_task(self._regenerate_async(self._active_thread_id, user_item_id, text))
 
+    def _on_edit_message_requested(self, user_item_id: str, edited_text: str) -> None:
+        if self._active_thread_id is None:
+            self._on_prompt_submitted(edited_text, [])
+            return
+        self._chat_panel.set_running(True)
+        self._chat_panel.set_activity(
+            "running",
+            f"Re-running edited prompt ({self.selected_provider()} / {self.selected_model()})...",
+        )
+        self._status_message.setText(
+            f"Re-running edited prompt ({self.selected_provider()} / {self.selected_model()})..."
+        )
+        self._schedule_task(
+            self._regenerate_async(self._active_thread_id, user_item_id, edited_text)
+        )
+
     async def _regenerate_async(self, thread_id: str, user_item_id: str, text: str) -> None:
         try:
             if not self._controller.is_started:
@@ -1370,7 +1388,7 @@ class CodexMainWindow(QMainWindow):
             self._open_fork_dialog_async(
                 thread_id,
                 prefer_worktree=prefer_worktree,
-                before_item_id=None,
+                after_item_id=None,
             )
         )
 
@@ -1381,7 +1399,7 @@ class CodexMainWindow(QMainWindow):
             self._open_fork_dialog_async(
                 self._active_thread_id,
                 prefer_worktree=False,
-                before_item_id=item_id,
+                after_item_id=item_id,
             )
         )
 
@@ -1390,7 +1408,8 @@ class CodexMainWindow(QMainWindow):
         thread_id: str,
         *,
         prefer_worktree: bool,
-        before_item_id: str | None,
+        after_item_id: str | None = None,
+        before_item_id: str | None = None,
     ) -> None:
         if not self._controller.is_started:
             await self._controller.start()
@@ -1400,9 +1419,11 @@ class CodexMainWindow(QMainWindow):
         repo_root = self._controller.resolve_thread_project_root(source.thread)
         is_git = await self._controller.is_git_repo(repo_root)
         default_title = f"{source.thread.title or 'Chat'} (fork)"
-        cutoff_label = (
-            f"Before selected message ({before_item_id})" if before_item_id else None
-        )
+        cutoff_label: str | None = None
+        if after_item_id:
+            cutoff_label = f"Up to selected response ({after_item_id})"
+        elif before_item_id:
+            cutoff_label = f"Before selected message ({before_item_id})"
         dialog = ForkSessionDialog(
             default_title=default_title,
             is_git_repo=is_git,
@@ -1424,6 +1445,7 @@ class CodexMainWindow(QMainWindow):
                 thread_id,
                 title=dialog.fork_title() or default_title,
                 before_item_id=before_item_id,
+                after_item_id=after_item_id,
                 in_new_worktree=use_wt,
                 worktree_base_ref=dialog.base_ref(),
                 worktree_name=dialog.worktree_name(),

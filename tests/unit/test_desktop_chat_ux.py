@@ -996,3 +996,189 @@ async def test_engine_tracks_explicit_task_id_and_is_continuation_across_restart
         assert {t2.id, t3.id, t5.id}.issubset(rehydrated.continuation_turn_ids)
         assert t1.id not in rehydrated.continuation_turn_ids
         assert t4.id not in rehydrated.continuation_turn_ids
+
+
+def test_final_agent_hover_actions_copy_copy_session_and_fork() -> None:
+    app = _ensure_qapp()
+    panel = ChatPanelWidget()
+    thread = Thread(cwd="/repo", model="m1", provider="fake")
+    model = ThreadUiModel(thread=thread, run_state="idle")
+
+    # Task 1 (with interrupted continuation + tool calls + final answer)
+    u1 = UserMessageItem(content=[TextInput(text="Build zombie shooter")])
+    c1 = AgentMessageItem(text="Scaffolding files.", phase="commentary")
+    tool1 = CommandExecutionItem(command="pytest", cwd="/repo", exit_code=0)
+    u1_cont = UserMessageItem(content=[TextInput(text="продолжай")])
+    final1 = AgentMessageItem(text="Zombie shooter built.", phase="final_answer")
+    for it in (u1, c1, tool1):
+        model.upsert_item(it, turn_id="t1")
+    model.completed_turn_metrics["t1"] = TurnCompletionStats(
+        turn_id="t1", duration_seconds=20.0, interrupted=True
+    )
+    for it in (u1_cont, final1):
+        model.upsert_item(it, turn_id="t2")
+    model.completed_turn_metrics["t2"] = TurnCompletionStats(
+        turn_id="t2", duration_seconds=30.0, tokens_per_second=40.0, output_tokens=1200
+    )
+
+    # Task 2
+    u2 = UserMessageItem(content=[TextInput(text="Add boss fights")])
+    tool2 = FunctionCallOutputItem(tool_name="write_file", output="boss.py written")
+    final2 = AgentMessageItem(text="Boss fights added!", phase="final_answer")
+    for it in (u2, tool2, final2):
+        model.upsert_item(it, turn_id="t3")
+    model.completed_turn_metrics["t3"] = TurnCompletionStats(
+        turn_id="t3", duration_seconds=15.0, tokens_per_second=50.0, output_tokens=750
+    )
+
+    # Task 3 (must NOT be copied when clicking Copy Session on Task 2!)
+    u3 = UserMessageItem(content=[TextInput(text="Add soundtrack")])
+    final3 = AgentMessageItem(text="Soundtrack added!", phase="final_answer")
+    for it in (u3, final3):
+        model.upsert_item(it, turn_id="t4")
+    model.completed_turn_metrics["t4"] = TurnCompletionStats(
+        turn_id="t4", duration_seconds=10.0, tokens_per_second=45.0, output_tokens=450
+    )
+
+    fork_clicks: list[str] = []
+    panel.fork_from_item_requested.connect(fork_clicks.append)
+    panel.render_thread(model)
+
+    # User message card: Copy, Edit, Regenerate; NO Fork / Copy Session
+    u1_card = panel.item_widgets[u1.id]
+    assert isinstance(u1_card, MessageCardWidget)
+    assert u1_card.copy_button is not None
+    assert u1_card.edit_button is not None
+    assert u1_card.regenerate_button is not None
+    assert u1_card.fork_button is None
+    assert u1_card.copy_session_button is None
+
+    # Final agent card 2: Copy, Copy Session, Fork; NO Edit / Regenerate
+    a2_card = panel.item_widgets[final2.id]
+    assert isinstance(a2_card, MessageCardWidget)
+    assert a2_card.copy_button is not None
+    assert a2_card.copy_session_button is not None
+    assert a2_card.fork_button is not None
+    assert a2_card.edit_button is None
+    assert a2_card.regenerate_button is None
+
+    # Hover reveals buttons
+    assert a2_card.copy_button.isHidden() is True
+    assert a2_card.copy_session_button.isHidden() is True
+    assert a2_card.fork_button.isHidden() is True
+    enter_ev = QEnterEvent(QPointF(10.0, 10.0), QPointF(10.0, 10.0), QPointF(10.0, 10.0))
+    QApplication.sendEvent(a2_card, enter_ev)
+    assert a2_card.copy_button.isHidden() is False
+    assert a2_card.copy_session_button.isHidden() is False
+    assert a2_card.fork_button.isHidden() is False
+
+    # Copy single response
+    a2_card.copy_button.click()
+    clipboard = app.clipboard()
+    assert clipboard is not None
+    assert clipboard.text() == "Boss fights added!"
+
+    # Copy session up to final2: Task 1 & Task 2 prompts/answers only (no tools/Task 3)
+    a2_card.copy_session_button.click()
+    copied_session = clipboard.text()
+    assert "Build zombie shooter" in copied_session
+    assert "Zombie shooter built." in copied_session
+    assert "Add boss fights" in copied_session
+    assert "Boss fights added!" in copied_session
+    assert "pytest" not in copied_session
+    assert "boss.py written" not in copied_session
+    assert "Scaffolding files." not in copied_session
+    assert "продолжай" not in copied_session
+    assert "Add soundtrack" not in copied_session
+    assert "Soundtrack added!" not in copied_session
+
+    # Fork from final2 emits final2.id
+    a2_card.fork_button.click()
+    assert fork_clicks == [final2.id]
+    panel.close()
+
+
+async def test_fork_at_final_answer_and_inline_edit_discards_below(tmp_path: Path) -> None:
+    _ensure_qapp()
+    provider = FakeModelProvider(
+        scripted_responses=[
+            [ModelChunk(text_delta="Answer 1", finish_reason="stop")],
+            [ModelChunk(text_delta="Answer 2", finish_reason="stop")],
+            [ModelChunk(text_delta="Edited Answer 1", finish_reason="stop")],
+        ]
+    )
+    store = JsonlRolloutStore(tmp_path / "sessions")
+    engine = CodexEngine(
+        provider=provider,
+        store=store,
+        config=CodexConfig(model_provider="fake", model="fake"),
+        enable_subagents=False,
+    )
+    ctrl = DesktopBackendController(
+        engine=engine,
+        config=CodexConfig(model_provider="fake", model="fake"),
+        persist_state=False,
+    )
+    async with ctrl:
+        parent = await ctrl.create_thread(cwd=str(tmp_path), provider="fake", model="fake")
+        h1 = await ctrl.send_prompt(parent.thread.id, "Prompt 1")
+        await h1.wait()
+        h2 = await ctrl.send_prompt(parent.thread.id, "Prompt 2")
+        await h2.wait()
+
+        parent_agents = [
+            it for it in parent.items.values() if isinstance(it, AgentMessageItem)
+        ]
+        assert len(parent_agents) == 2
+        final1 = parent_agents[0]
+
+        # Fork up to & including Answer 1 -> keeps Prompt 1 + Answer 1 (and metrics!), drops Task 2
+        forked, _wt = await ctrl.fork_thread(
+            parent.thread.id,
+            title="Branch after Answer 1",
+            after_item_id=final1.id,
+        )
+        forked_users = [it for it in forked.items.values() if isinstance(it, UserMessageItem)]
+        forked_agents = [it for it in forked.items.values() if isinstance(it, AgentMessageItem)]
+        assert len(forked_users) == 1
+        assert len(forked_agents) == 1
+        assert forked_agents[0].text == "Answer 1"
+        assert h1.turn_id in forked.completed_turn_metrics
+
+        # Inline edit Prompt 1 inside ChatPanelWidget -> emits edit_message_requested
+        panel = ChatPanelWidget()
+        edit_events: list[tuple[str, str]] = []
+        panel.edit_message_requested.connect(lambda iid, txt: edit_events.append((iid, txt)))
+        panel.render_thread(forked)
+
+        u_card = panel.item_widgets[forked_users[0].id]
+        assert isinstance(u_card, MessageCardWidget)
+        assert u_card.edit_button is not None
+        u_card.edit_button.click()
+        assert u_card.is_editing is True
+        assert u_card.edit_input is not None
+        assert u_card.edit_save_button is not None
+        u_card.edit_input.setPlainText("Edited Prompt 1")
+        u_card.edit_save_button.click()
+        assert u_card.is_editing is False
+        assert edit_events == [(forked_users[0].id, "Edited Prompt 1")]
+
+        # Backend discards everything below Prompt 1 and runs with Edited Prompt 1
+        h3 = await ctrl.regenerate_from_item(
+            forked.thread.id,
+            edit_events[0][0],
+            edit_events[0][1],
+        )
+        await h3.wait()
+
+        after_edit_users = [
+            it for it in forked.items.values() if isinstance(it, UserMessageItem)
+        ]
+        after_edit_agents = [
+            it for it in forked.items.values() if isinstance(it, AgentMessageItem)
+        ]
+        assert len(after_edit_users) == 1
+        assert after_edit_users[0].content[0].text == "Edited Prompt 1"  # type: ignore[union-attr]
+        assert len(after_edit_agents) == 1
+        assert after_edit_agents[0].text == "Edited Answer 1"
+        panel.close()

@@ -784,18 +784,49 @@ class DesktopBackendController:
         title: str | None = None,
         up_to_seq: int | None = None,
         before_item_id: str | None = None,
+        after_item_id: str | None = None,
         in_new_worktree: bool = False,
         worktree_base_ref: str = "HEAD",
         worktree_name: str | None = None,
         provider: str | None = None,
         model: str | None = None,
     ) -> tuple[ThreadUiModel, WorktreeInfo | None]:
-        """Fork an existing session (at latest state or earlier item), optionally in a worktree."""
+        """Fork an existing session (at latest state, before, or up to & including an item)."""
         client = self._require_client()
         source_model = self._threads.get(thread_id)
         created_wt: WorktreeInfo | None = None
         target_cwd: str | None = None
         target_wt_path: str | None = None
+
+        resolved_up_to_seq = up_to_seq
+        if resolved_up_to_seq is None and after_item_id is not None:
+            events = await client.thread_read_events(thread_id, after_seq=0)
+            target_idx: int | None = None
+            target_turn_id: str | None = None
+            for idx, ev in enumerate(events):
+                if isinstance(ev, ItemCompletedEvent) and ev.item.id == after_item_id:
+                    target_idx = idx
+                    target_turn_id = ev.turn_id
+                    resolved_up_to_seq = ev.seq
+                    break
+                if (
+                    isinstance(ev, ItemStartedEvent)
+                    and ev.item.id == after_item_id
+                    and resolved_up_to_seq is None
+                ):
+                    target_idx = idx
+                    target_turn_id = ev.turn_id
+                    resolved_up_to_seq = ev.seq
+            if target_idx is not None and target_turn_id is not None:
+                for follow in events[target_idx + 1 :]:
+                    if isinstance(follow, TurnStartedEvent):
+                        break
+                    if (
+                        isinstance(follow, TurnCompletedEvent)
+                        and follow.turn_id == target_turn_id
+                    ):
+                        resolved_up_to_seq = follow.seq
+                        break
 
         if in_new_worktree:
             if source_model is None:
@@ -812,8 +843,8 @@ class DesktopBackendController:
         try:
             forked = await client.thread_fork(
                 thread_id,
-                up_to_seq=up_to_seq,
-                before_item_id=before_item_id,
+                up_to_seq=resolved_up_to_seq,
+                before_item_id=before_item_id if resolved_up_to_seq is None else None,
                 title=title,
                 cwd=target_cwd,
                 worktree_path=target_wt_path,

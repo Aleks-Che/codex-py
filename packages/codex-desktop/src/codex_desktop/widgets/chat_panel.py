@@ -22,6 +22,7 @@ from PySide6.QtGui import (
     QPixmap,
 )
 from PySide6.QtWidgets import (
+    QApplication,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -181,12 +182,118 @@ def _make_fork_icon(color_hex: str) -> QIcon:
     return QIcon(pixmap)
 
 
+def _make_copy_icon(color_hex: str) -> QIcon:
+    """Render a crisp two-sheet copy icon."""
+    size = 32
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    pen = QPen(QColor(color_hex), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+
+    # Back sheet (top-left L-shape)
+    back = QPainterPath()
+    back.moveTo(11.0, 21.0)
+    back.lineTo(9.0, 21.0)
+    back.quadTo(7.0, 21.0, 7.0, 19.0)
+    back.lineTo(7.0, 8.5)
+    back.quadTo(7.0, 6.5, 9.0, 6.5)
+    back.lineTo(19.0, 6.5)
+    back.quadTo(21.0, 6.5, 21.0, 8.5)
+    back.lineTo(21.0, 10.5)
+    painter.drawPath(back)
+
+    # Front sheet
+    painter.drawRoundedRect(QRectF(12.0, 11.5, 13.0, 14.5), 2.2, 2.2)
+    painter.end()
+    return QIcon(pixmap)
+
+
+def _make_copy_session_icon(color_hex: str) -> QIcon:
+    """Render a stacked-transcript icon representing 'Copy session up to here'."""
+    size = 32
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    pen = QPen(QColor(color_hex), 2.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+
+    # Outer stacked page accent
+    back = QPainterPath()
+    back.moveTo(9.5, 6.5)
+    back.lineTo(22.5, 6.5)
+    back.quadTo(24.5, 6.5, 24.5, 8.5)
+    back.lineTo(24.5, 22.5)
+    painter.drawPath(back)
+
+    # Main document with text lines
+    painter.drawRoundedRect(QRectF(7.0, 10.0, 14.5, 16.0), 2.2, 2.2)
+    painter.drawLine(QPointF(10.5, 14.5), QPointF(18.0, 14.5))
+    painter.drawLine(QPointF(10.5, 18.0), QPointF(18.0, 18.0))
+    painter.drawLine(QPointF(10.5, 21.5), QPointF(15.5, 21.5))
+    painter.end()
+    return QIcon(pixmap)
+
+
+def _make_edit_icon(color_hex: str) -> QIcon:
+    """Render a crisp tilted pencil icon for editing a user message."""
+    size = 32
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    pen = QPen(QColor(color_hex), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+
+    pencil = QPainterPath()
+    pencil.moveTo(8.0, 24.0)
+    pencil.lineTo(13.5, 22.5)
+    pencil.lineTo(24.5, 11.5)
+    pencil.lineTo(20.5, 7.5)
+    pencil.lineTo(9.5, 18.5)
+    pencil.closeSubpath()
+    painter.drawPath(pencil)
+    painter.drawLine(QPointF(17.5, 10.5), QPointF(21.5, 14.5))
+    painter.end()
+    return QIcon(pixmap)
+
+
+def _make_check_icon(color_hex: str) -> QIcon:
+    """Render a crisp checkmark icon for transient copy confirmation."""
+    size = 32
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    pen = QPen(QColor(color_hex), 2.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+
+    path = QPainterPath()
+    path.moveTo(7.5, 16.5)
+    path.lineTo(13.5, 22.5)
+    path.lineTo(24.5, 9.5)
+    painter.drawPath(path)
+    painter.end()
+    return QIcon(pixmap)
+
+
 class _PromptTextEdit(QPlainTextEdit):
-    """Multi-line prompt input: Enter sends, Shift+Enter inserts a newline."""
+    """Multi-line prompt input: Enter sends, Shift+Enter inserts a newline, Esc cancels."""
 
     submit_requested = Signal()
+    cancel_requested = Signal()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            self.cancel_requested.emit()
+            event.accept()
+            return
         if event.key() in {Qt.Key.Key_Return, Qt.Key.Key_Enter}:
             modifiers = event.modifiers()
             if modifiers & Qt.KeyboardModifier.ShiftModifier:
@@ -993,10 +1100,13 @@ class WorkStepGroupWidget(QWidget):
 
 
 class MessageCardWidget(QFrame):
-    """Flat Codex-style message block; user messages have bottom-right hover regenerate & fork."""
+    """Flat Codex-style message block with bottom-right hover actions and inline user editing."""
 
     regenerate_requested = Signal(str, str)  # (item_id, raw_text)
+    edit_submitted = Signal(str, str)  # (item_id, edited_text)
     fork_requested = Signal(str)  # (item_id)
+    copy_requested = Signal(str, str)  # (item_id, raw_text)
+    copy_session_requested = Signal(str)  # (item_id)
 
     def __init__(
         self,
@@ -1007,6 +1117,7 @@ class MessageCardWidget(QFrame):
         use_markdown: bool = True,
         card_kind: str = "agent",
         show_regenerate_on_hover: bool = False,
+        show_agent_actions_on_hover: bool = False,
         theme_mode: ThemeName = "dark",
         parent: QWidget | None = None,
     ) -> None:
@@ -1016,8 +1127,13 @@ class MessageCardWidget(QFrame):
         self._use_markdown = use_markdown
         self._raw_text = text
         self._show_regenerate_on_hover = show_regenerate_on_hover
+        self._show_agent_actions_on_hover = show_agent_actions_on_hover
         self._theme_mode: ThemeName = theme_mode
         self._regenerate_enabled = True
+        self._is_editing = False
+        self._hovered = False
+        self._flash_copy_active = False
+        self._flash_session_active = False
 
         self.setFrameShape(QFrame.Shape.NoFrame)
         if card_kind == "user":
@@ -1032,8 +1148,9 @@ class MessageCardWidget(QFrame):
         else:
             self.setObjectName("agentMessageFlat")
 
+        has_hover_footer = show_regenerate_on_hover or show_agent_actions_on_hover
         outer_layout = QVBoxLayout(self)
-        outer_layout.setContentsMargins(2, 2, 2, 4 if show_regenerate_on_hover else 2)
+        outer_layout.setContentsMargins(2, 2, 2, 4 if has_hover_footer else 2)
         outer_layout.setSpacing(2)
 
         # For user messages, place text inside a clean soft bubble so hover area extends underneath
@@ -1044,7 +1161,7 @@ class MessageCardWidget(QFrame):
             bubble.setFrameShape(QFrame.Shape.NoFrame)
             bubble_layout = QVBoxLayout(bubble)
             bubble_layout.setContentsMargins(10, 8, 10, 8)
-            bubble_layout.setSpacing(2)
+            bubble_layout.setSpacing(4)
             outer_layout.addWidget(bubble)
             content_parent = bubble
             target_layout = bubble_layout
@@ -1074,39 +1191,111 @@ class MessageCardWidget(QFrame):
         )
         target_layout.addWidget(self._browser)
 
-        # Bottom-right hover action bar directly underneath user message (extended hover zone!)
+        # Inline edit container (only for user messages)
+        self._edit_container: QWidget | None = None
+        self._edit_input: _PromptTextEdit | None = None
+        self._edit_save_btn: QPushButton | None = None
+        self._edit_cancel_btn: QPushButton | None = None
+        if show_regenerate_on_hover:
+            edit_box = QWidget(content_parent)
+            edit_box.setVisible(False)
+            edit_layout = QVBoxLayout(edit_box)
+            edit_layout.setContentsMargins(0, 0, 0, 0)
+            edit_layout.setSpacing(6)
+
+            edit_input = _PromptTextEdit(edit_box)
+            edit_input.setObjectName("promptEdit")
+            edit_input.setMinimumHeight(64)
+            edit_input.setMaximumHeight(220)
+            edit_input.submit_requested.connect(self.submit_editing)
+            edit_input.cancel_requested.connect(self.cancel_editing)
+            edit_layout.addWidget(edit_input)
+
+            edit_btns = QHBoxLayout()
+            edit_btns.setContentsMargins(0, 0, 0, 0)
+            edit_btns.setSpacing(6)
+            edit_btns.addStretch(1)
+
+            cancel_btn = QPushButton("Cancel", edit_box)
+            cancel_btn.setObjectName("secondaryButton")
+            cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            cancel_btn.clicked.connect(self.cancel_editing)
+            edit_btns.addWidget(cancel_btn)
+
+            save_btn = QPushButton("Save & Run", edit_box)
+            save_btn.setObjectName("approveButton")
+            save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            save_btn.clicked.connect(self.submit_editing)
+            edit_btns.addWidget(save_btn)
+
+            edit_layout.addLayout(edit_btns)
+            target_layout.addWidget(edit_box)
+
+            self._edit_container = edit_box
+            self._edit_input = edit_input
+            self._edit_save_btn = save_btn
+            self._edit_cancel_btn = cancel_btn
+
+        # Bottom-right hover action bar (extended hover zone underneath message!)
+        self._copy_btn: QPushButton | None = None
+        self._copy_session_btn: QPushButton | None = None
+        self._edit_btn: QPushButton | None = None
         self._regenerate_btn: QPushButton | None = None
         self._fork_btn: QPushButton | None = None
-        if show_regenerate_on_hover:
+        self._metrics_label: QLabel | None = None
+        self._footer_holder: QWidget | None = None
+
+        if has_hover_footer:
             footer_holder = QWidget(self)
             footer_holder.setFixedHeight(28)
             footer_row = QHBoxLayout(footer_holder)
-            footer_row.setContentsMargins(0, 2, 2, 0)
+            footer_row.setContentsMargins(2, 2, 2, 0)
             footer_row.setSpacing(4)
+            self._footer_holder = footer_holder
+
+            if show_agent_actions_on_hover:
+                metrics_lbl = QLabel("", footer_holder)
+                metrics_lbl.setObjectName("turnMetricsFooter")
+                metrics_lbl.setVisible(False)
+                footer_row.addWidget(metrics_lbl)
+                self._metrics_label = metrics_lbl
+
             footer_row.addStretch(1)
 
-            fork_btn = QPushButton("", footer_holder)
-            fork_btn.setObjectName("regenerateButton")
-            fork_btn.setFixedSize(24, 24)
-            fork_btn.setIconSize(QSize(16, 16))
-            fork_btn.setToolTip("Fork session before this message")
-            fork_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            fork_btn.setVisible(False)
-            fork_btn.clicked.connect(self._on_fork_clicked)
-            self._fork_btn = fork_btn
-            footer_row.addWidget(fork_btn)
+            def _make_action_btn(tooltip: str, handler: object) -> QPushButton:
+                btn = QPushButton("", footer_holder)
+                btn.setObjectName("regenerateButton")
+                btn.setFixedSize(24, 24)
+                btn.setIconSize(QSize(16, 16))
+                btn.setToolTip(tooltip)
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn.setVisible(False)
+                btn.clicked.connect(handler)
+                footer_row.addWidget(btn)
+                return btn
 
-            regen_btn = QPushButton("", footer_holder)
-            regen_btn.setObjectName("regenerateButton")
-            regen_btn.setFixedSize(24, 24)
-            regen_btn.setIconSize(QSize(16, 16))
-            regen_btn.setToolTip("Regenerate response")
-            regen_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            regen_btn.setVisible(False)
-            regen_btn.clicked.connect(self._on_regenerate_clicked)
-            self._regenerate_btn = regen_btn
-            self._refresh_regenerate_icon()
-            footer_row.addWidget(regen_btn)
+            if show_regenerate_on_hover:
+                self._copy_btn = _make_action_btn("Copy message", self._on_copy_clicked)
+                self._edit_btn = _make_action_btn(
+                    "Edit message (discards everything below)",
+                    self.start_editing,
+                )
+                self._regenerate_btn = _make_action_btn(
+                    "Regenerate response",
+                    self._on_regenerate_clicked,
+                )
+            elif show_agent_actions_on_hover:
+                self._copy_btn = _make_action_btn("Copy response", self._on_copy_clicked)
+                self._copy_session_btn = _make_action_btn(
+                    "Copy session up to here (prompts & final answers)",
+                    self._on_copy_session_clicked,
+                )
+                self._fork_btn = _make_action_btn(
+                    "Fork session from this response",
+                    self._on_fork_clicked,
+                )
+
+            self._refresh_action_icons()
             outer_layout.addWidget(footer_holder)
 
         self.set_text(text)
@@ -1120,6 +1309,18 @@ class MessageCardWidget(QFrame):
         return self._item_id
 
     @property
+    def copy_button(self) -> QPushButton | None:
+        return self._copy_btn
+
+    @property
+    def copy_session_button(self) -> QPushButton | None:
+        return self._copy_session_btn
+
+    @property
+    def edit_button(self) -> QPushButton | None:
+        return self._edit_btn
+
+    @property
     def regenerate_button(self) -> QPushButton | None:
         return self._regenerate_btn
 
@@ -1127,27 +1328,151 @@ class MessageCardWidget(QFrame):
     def fork_button(self) -> QPushButton | None:
         return self._fork_btn
 
+    @property
+    def metrics_label(self) -> QLabel | None:
+        return self._metrics_label
+
+    @property
+    def is_editing(self) -> bool:
+        return self._is_editing
+
+    @property
+    def edit_input(self) -> _PromptTextEdit | None:
+        return self._edit_input
+
+    @property
+    def edit_save_button(self) -> QPushButton | None:
+        return self._edit_save_btn
+
+    @property
+    def edit_cancel_button(self) -> QPushButton | None:
+        return self._edit_cancel_btn
+
+    def set_metrics_text(self, text: str) -> None:
+        if self._metrics_label is None:
+            return
+        self._metrics_label.setText(text)
+        self._metrics_label.setVisible(bool(text))
+
     def set_theme_mode(self, theme: ThemeName) -> None:
         self._theme_mode = theme
-        self._refresh_regenerate_icon()
+        self._refresh_action_icons()
 
     def set_regenerate_enabled(self, enabled: bool) -> None:
         self._regenerate_enabled = enabled
+        if self._edit_btn is not None:
+            self._edit_btn.setEnabled(enabled)
         if self._regenerate_btn is not None:
             self._regenerate_btn.setEnabled(enabled)
         if self._fork_btn is not None:
             self._fork_btn.setEnabled(enabled)
-        self._refresh_regenerate_icon()
+        self._refresh_action_icons()
 
-    def _refresh_regenerate_icon(self) -> None:
-        if not self._regenerate_enabled:
-            color = "#6E7681" if self._theme_mode == "dark" else "#8C959F"
-        else:
-            color = "#C9D1D9" if self._theme_mode == "dark" else "#24292F"
+    def _hover_buttons(self) -> list[QPushButton]:
+        return [
+            btn
+            for btn in (
+                self._copy_btn,
+                self._copy_session_btn,
+                self._edit_btn,
+                self._regenerate_btn,
+                self._fork_btn,
+            )
+            if btn is not None
+        ]
+
+    def _refresh_action_icons(self) -> None:
+        active_color = "#C9D1D9" if self._theme_mode == "dark" else "#24292F"
+        disabled_color = "#6E7681" if self._theme_mode == "dark" else "#8C959F"
+        mut_color = active_color if self._regenerate_enabled else disabled_color
+        ok_color = "#3FB950" if self._theme_mode == "dark" else "#1A7F37"
+
+        if self._copy_btn is not None:
+            self._copy_btn.setIcon(
+                _make_check_icon(ok_color)
+                if self._flash_copy_active
+                else _make_copy_icon(active_color)
+            )
+        if self._copy_session_btn is not None:
+            self._copy_session_btn.setIcon(
+                _make_check_icon(ok_color)
+                if self._flash_session_active
+                else _make_copy_session_icon(active_color)
+            )
+        if self._edit_btn is not None:
+            self._edit_btn.setIcon(_make_edit_icon(mut_color))
         if self._regenerate_btn is not None:
-            self._regenerate_btn.setIcon(_make_regenerate_icon(color))
+            self._regenerate_btn.setIcon(_make_regenerate_icon(mut_color))
         if self._fork_btn is not None:
-            self._fork_btn.setIcon(_make_fork_icon(color))
+            self._fork_btn.setIcon(_make_fork_icon(mut_color))
+
+    def flash_copied(self, *, session: bool = False) -> None:
+        """Briefly show a green checkmark on the Copy / Copy Session button."""
+        if session:
+            self._flash_session_active = True
+            self._refresh_action_icons()
+            QTimer.singleShot(1200, self._clear_session_flash)
+        else:
+            self._flash_copy_active = True
+            self._refresh_action_icons()
+            QTimer.singleShot(1200, self._clear_copy_flash)
+
+    def _clear_copy_flash(self) -> None:
+        self._flash_copy_active = False
+        self._refresh_action_icons()
+
+    def _clear_session_flash(self) -> None:
+        self._flash_session_active = False
+        self._refresh_action_icons()
+
+    def start_editing(self) -> None:
+        if not self._regenerate_enabled or self._edit_container is None or self._edit_input is None:
+            return
+        self._is_editing = True
+        self._browser.setVisible(False)
+        self._edit_input.setPlainText(self._raw_text)
+        cursor = self._edit_input.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+        self._edit_input.setTextCursor(cursor)
+        self._edit_container.setVisible(True)
+        for btn in self._hover_buttons():
+            btn.setVisible(False)
+        self._edit_input.setFocus()
+
+    def cancel_editing(self) -> None:
+        if not self._is_editing:
+            return
+        self._is_editing = False
+        if self._edit_container is not None:
+            self._edit_container.setVisible(False)
+        self._browser.setVisible(True)
+        self._sync_height()
+        if self._hovered:
+            for btn in self._hover_buttons():
+                btn.setVisible(True)
+
+    def submit_editing(self) -> None:
+        if not self._is_editing or self._edit_input is None or not self._regenerate_enabled:
+            return
+        new_text = self._edit_input.toPlainText().strip()
+        if not new_text:
+            return
+        self._is_editing = False
+        if self._edit_container is not None:
+            self._edit_container.setVisible(False)
+        self._browser.setVisible(True)
+        self.edit_submitted.emit(self._item_id, new_text)
+
+    def _on_copy_clicked(self) -> None:
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(self._raw_text)
+        self.flash_copied(session=False)
+        self.copy_requested.emit(self._item_id, self._raw_text)
+
+    def _on_copy_session_clicked(self) -> None:
+        if self._item_id:
+            self.copy_session_requested.emit(self._item_id)
 
     def _on_regenerate_clicked(self) -> None:
         text = self._raw_text.strip()
@@ -1159,17 +1484,16 @@ class MessageCardWidget(QFrame):
             self.fork_requested.emit(self._item_id)
 
     def enterEvent(self, event: QEnterEvent) -> None:
-        if self._regenerate_btn is not None:
-            self._regenerate_btn.setVisible(True)
-        if self._fork_btn is not None:
-            self._fork_btn.setVisible(True)
+        self._hovered = True
+        if not self._is_editing:
+            for btn in self._hover_buttons():
+                btn.setVisible(True)
         super().enterEvent(event)
 
     def leaveEvent(self, event: QEvent) -> None:
-        if self._regenerate_btn is not None:
-            self._regenerate_btn.setVisible(False)
-        if self._fork_btn is not None:
-            self._fork_btn.setVisible(False)
+        self._hovered = False
+        for btn in self._hover_buttons():
+            btn.setVisible(False)
         super().leaveEvent(event)
 
     def set_text(self, text: str) -> None:
@@ -1424,7 +1748,9 @@ class ChatPanelWidget(QWidget):
 
     prompt_submitted = Signal(str, list)
     regenerate_requested = Signal(str, str)  # (user_item_id, text)
-    fork_from_item_requested = Signal(str)  # (user_item_id)
+    edit_message_requested = Signal(str, str)  # (user_item_id, edited_text)
+    fork_from_item_requested = Signal(str)  # (final_agent_item_id)
+    copied_feedback = Signal(str)  # transient status message after copy
     parent_thread_clicked = Signal(str)  # (parent_thread_id)
     apply_worktree_requested = Signal(str)  # (worktree_path)
     interrupt_requested = Signal()
@@ -1444,6 +1770,8 @@ class ChatPanelWidget(QWidget):
         self._item_widgets: dict[str, QWidget] = {}
         self._step_groups: list[WorkStepGroupWidget] = []
         self._turn_metrics_labels: dict[str, QLabel] = {}
+        self._last_ordered_items: list[ThreadItem] = []
+        self._last_folded_item_ids: set[str] = set()
         self._expanded_groups: set[str] = set()
         self._expanded_steps: set[str] = set()
         self._is_running = False
@@ -1936,15 +2264,26 @@ class ChatPanelWidget(QWidget):
                 pending_prefix = None
                 pending_is_folded = False
 
-            def _insert_metrics_footer(stats: TurnCompletionStats) -> None:
+            def _insert_metrics_footer(target_item_id: str, stats: TurnCompletionStats) -> None:
                 text = _format_turn_metrics_footer(stats)
                 if not text:
+                    return
+                target_widget = self._item_widgets.get(target_item_id)
+                if (
+                    isinstance(target_widget, MessageCardWidget)
+                    and target_widget.metrics_label is not None
+                ):
+                    target_widget.set_metrics_text(text)
+                    self._turn_metrics_labels[stats.turn_id] = target_widget.metrics_label
                     return
                 lbl = QLabel(text, self._messages_container)
                 lbl.setObjectName("turnMetricsFooter")
                 insert_index = max(0, self._messages_layout.count() - 1)
                 self._messages_layout.insertWidget(insert_index, lbl)
                 self._turn_metrics_labels[stats.turn_id] = lbl
+
+            self._last_ordered_items = list(ordered_items)
+            self._last_folded_item_ids = set(folded_item_ids)
 
             for item in ordered_items:
                 is_folded = item.id in folded_item_ids
@@ -1961,7 +2300,7 @@ class ChatPanelWidget(QWidget):
 
                 if item.id in footer_after_item:
                     _flush_steps(group_is_active=False)
-                    _insert_metrics_footer(footer_after_item[item.id])
+                    _insert_metrics_footer(item.id, footer_after_item[item.id])
 
             _flush_steps(group_is_active=is_active)
 
@@ -2075,6 +2414,52 @@ class ChatPanelWidget(QWidget):
             parent=self._messages_container,
         )
 
+    def build_session_transcript_up_to(self, target_item_id: str) -> str:
+        """Build a clean User/Assistant transcript from session start up to ``target_item_id``.
+
+        Includes all task user prompts and final agent answers (or plans) up to and including
+        ``target_item_id`` while excluding tool calls, reasoning, commentary, continuations,
+        and anything occurring after ``target_item_id``.
+        """
+        sections: list[tuple[str, str]] = []
+        found = False
+        for item in self._last_ordered_items:
+            is_target = item.id == target_item_id
+            if not is_target and item.id in self._last_folded_item_ids:
+                continue
+            if isinstance(item, UserMessageItem):
+                text = _format_user_item_text(item).strip()
+                if text:
+                    sections.append(("User", text))
+            elif isinstance(item, PlanItem):
+                text = item.markdown.strip()
+                if text:
+                    sections.append(("Assistant", text))
+            elif isinstance(item, AgentMessageItem) and (
+                item.phase != "commentary" or is_target
+            ):
+                text = item.text.strip()
+                if text:
+                    sections.append(("Assistant", text))
+            if is_target:
+                found = True
+                break
+
+        if not found:
+            widget = self._item_widgets.get(target_item_id)
+            if isinstance(widget, MessageCardWidget) and widget.raw_text.strip():
+                sections.append(("Assistant", widget.raw_text.strip()))
+
+        if not sections:
+            return ""
+
+        blocks: list[str] = []
+        for idx, (role, text) in enumerate(sections):
+            if idx > 0 and role == "User":
+                blocks.append("---")
+            blocks.append(f"{role}:\n{text}")
+        return "\n\n".join(blocks)
+
     def _build_message_widget(self, item: ThreadItem) -> QWidget:
         if isinstance(item, UserMessageItem):
             card = MessageCardWidget(
@@ -2088,28 +2473,45 @@ class ChatPanelWidget(QWidget):
                 parent=self._messages_container,
             )
             card.set_regenerate_enabled(not self._is_running)
+            card.copy_requested.connect(self._on_message_copied)
+            card.edit_submitted.connect(self._on_edit_message_submitted)
             card.regenerate_requested.connect(self._on_regenerate_requested)
-            card.fork_requested.connect(self._on_fork_from_item_requested)
             return card
         if isinstance(item, AgentMessageItem):
-            kind = "commentary" if item.phase == "commentary" else "agent"
-            return MessageCardWidget(
+            is_commentary = item.phase == "commentary"
+            kind = "commentary" if is_commentary else "agent"
+            card = MessageCardWidget(
                 "Codex",
                 item.text,
                 item_id=item.id,
                 use_markdown=True,
                 card_kind=kind,
+                show_agent_actions_on_hover=not is_commentary,
+                theme_mode=self._theme_mode,
                 parent=self._messages_container,
             )
+            if not is_commentary:
+                card.set_regenerate_enabled(not self._is_running)
+                card.copy_requested.connect(self._on_message_copied)
+                card.copy_session_requested.connect(self._on_copy_session_requested)
+                card.fork_requested.connect(self._on_fork_from_item_requested)
+            return card
         if isinstance(item, PlanItem):
-            return MessageCardWidget(
+            card = MessageCardWidget(
                 "Plan",
                 item.markdown,
                 item_id=item.id,
                 use_markdown=True,
                 card_kind="plan",
+                show_agent_actions_on_hover=True,
+                theme_mode=self._theme_mode,
                 parent=self._messages_container,
             )
+            card.set_regenerate_enabled(not self._is_running)
+            card.copy_requested.connect(self._on_message_copied)
+            card.copy_session_requested.connect(self._on_copy_session_requested)
+            card.fork_requested.connect(self._on_fork_from_item_requested)
+            return card
         return MessageCardWidget(
             "Event",
             str(item),
@@ -2223,6 +2625,26 @@ class ChatPanelWidget(QWidget):
         if self._is_running or not text.strip():
             return
         self.regenerate_requested.emit(item_id, text.strip())
+
+    def _on_edit_message_submitted(self, item_id: str, edited_text: str) -> None:
+        if self._is_running or not edited_text.strip():
+            return
+        self.edit_message_requested.emit(item_id, edited_text.strip())
+
+    def _on_message_copied(self, _item_id: str, _text: str) -> None:
+        self.copied_feedback.emit("Copied message to clipboard")
+
+    def _on_copy_session_requested(self, item_id: str) -> None:
+        transcript = self.build_session_transcript_up_to(item_id)
+        if not transcript:
+            return
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(transcript)
+        widget = self._item_widgets.get(item_id)
+        if isinstance(widget, MessageCardWidget):
+            widget.flash_copied(session=True)
+        self.copied_feedback.emit("Copied session up to selected response")
 
     def _on_fork_from_item_requested(self, item_id: str) -> None:
         if self._is_running or not item_id:
