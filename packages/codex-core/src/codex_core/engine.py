@@ -11,18 +11,22 @@ from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
+from codex_core.compaction import ContextCompactor
 from codex_core.config_loader import load_config
 from codex_core.instructions import load_agents_instructions
 from codex_core.interfaces import ApprovalGate, ModelProvider, ToolResult
 from codex_core.providers import create_provider
 from codex_core.rollout import JsonlRolloutStore
+from codex_core.sqlite_index import SqliteThreadIndex, extract_body_text, extract_event_text
 from codex_core.tools import ToolRegistry
 from codex_protocol import (
     AgentMessageItem,
     ApprovalDecision,
     ApprovalPolicy,
     CodexConfig,
+    CollabToolCallItem,
     CommandExecutionItem,
+    ContextCompactionItem,
     ExternalMessage,
     FileChangeEntry,
     FileChangeItem,
@@ -35,6 +39,7 @@ from codex_protocol import (
     ItemStatus,
     ItemStatusChangedEvent,
     LocalImageInput,
+    McpToolCallItem,
     MentionInput,
     ProtocolEvent,
     ReasoningItem,
@@ -59,6 +64,20 @@ ToolThreadItem = CommandExecutionItem | FileChangeItem | FunctionCallOutputItem
 
 _MAX_TURN_ITERATIONS = 8
 _DECLINED_TOOL_OUTPUT = "Tool execution declined by approval policy."
+_TERMINAL_TOOL_STATUSES: frozenset[ToolExecutionStatus] = frozenset(
+    {
+        ToolExecutionStatus.COMPLETED,
+        ToolExecutionStatus.FAILED,
+        ToolExecutionStatus.DECLINED,
+        ToolExecutionStatus.UNKNOWN,
+    }
+)
+_RECOVERABLE_CRASH_STATUSES: frozenset[ToolExecutionStatus] = frozenset(
+    {
+        ToolExecutionStatus.RUNNING,
+        ToolExecutionStatus.AWAITING_APPROVAL,
+    }
+)
 
 
 def _utcnow() -> datetime:
@@ -257,6 +276,95 @@ def _format_replayed_file_change_output(item: FileChangeItem) -> str:
     return "\n".join(f"{entry.kind}: {entry.path}" for entry in item.changes)
 
 
+def _extract_item_tool_call_id(item: Any) -> str | None:
+    if isinstance(
+        item,
+        CommandExecutionItem
+        | FileChangeItem
+        | FunctionCallOutputItem
+        | McpToolCallItem
+        | CollabToolCallItem,
+    ):
+        return item.tool_call_id
+    return None
+
+
+def _extract_item_tool_name(item: Any) -> str:
+    if isinstance(item, CommandExecutionItem):
+        return "run_command"
+    if isinstance(item, FileChangeItem):
+        return "write_file"
+    if isinstance(item, FunctionCallOutputItem):
+        return item.tool_name
+    if isinstance(item, McpToolCallItem):
+        return item.tool
+    if isinstance(item, CollabToolCallItem):
+        return item.agent_role
+    return "unknown_tool"
+
+
+def _map_item_status_to_exec_status(status: ItemStatus) -> ToolExecutionStatus:
+    if status == ItemStatus.COMPLETED:
+        return ToolExecutionStatus.COMPLETED
+    if status == ItemStatus.FAILED:
+        return ToolExecutionStatus.FAILED
+    if status == ItemStatus.DECLINED:
+        return ToolExecutionStatus.DECLINED
+    if status == ItemStatus.UNKNOWN:
+        return ToolExecutionStatus.UNKNOWN
+    return ToolExecutionStatus.RUNNING
+
+
+def _unknown_tool_notice(tool_call_id: str, tool_name: str) -> str:
+    return (
+        f"[CRASH RECOVERY NOTICE] Tool call '{tool_call_id}' ({tool_name}) was interrupted "
+        "before completion and its execution outcome is UNKNOWN. Do NOT silently re-execute "
+        "this tool call; verify external state or ask the user first."
+    )
+
+
+def _inject_output_schema_instruction(
+    messages: list[dict[str, Any]],
+    output_schema: dict[str, Any],
+) -> list[dict[str, Any]]:
+    schema_json = json.dumps(output_schema, sort_keys=True)
+    instruction_msg: dict[str, Any] = {
+        "role": "system",
+        "content": (
+            "You MUST respond ONLY with valid JSON conforming to the following JSON Schema "
+            f"(no markdown code fences or extra text):\n{schema_json}"
+        ),
+    }
+    if messages and messages[0].get("role") == "system":
+        return [messages[0], instruction_msg, *messages[1:]]
+    return [instruction_msg, *messages]
+
+
+def _validate_output_schema(final_response: str, output_schema: dict[str, Any]) -> None:
+    raw = final_response.strip()
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"Final response is not valid JSON required by output_schema: {exc}"
+        ) from exc
+
+    expected_type = output_schema.get("type")
+    if expected_type == "object":
+        if not isinstance(parsed, dict):
+            raise ValueError("Final JSON response does not match output_schema type 'object'")
+        required = output_schema.get("required")
+        if isinstance(required, list):
+            missing = [key for key in required if isinstance(key, str) and key not in parsed]
+            if missing:
+                raise ValueError(
+                    f"Final JSON response missing required output_schema fields: "
+                    f"{', '.join(missing)}"
+                )
+    elif expected_type == "array" and not isinstance(parsed, list):
+        raise ValueError("Final JSON response does not match output_schema type 'array'")
+
+
 async def _return_existing_turn(turn: Turn) -> Turn:
     return turn
 
@@ -272,10 +380,15 @@ class CodexEngine:
         config: CodexConfig | None = None,
         approval_gate: ApprovalGate | None = None,
         provider_factory: Callable[[str, CodexConfig], ModelProvider] | None = None,
+        index: SqliteThreadIndex | None = None,
     ) -> None:
         self._explicit_provider: ModelProvider | None = provider
         self._provider_factory: ProviderFactory = provider_factory or create_provider
         self._store: JsonlRolloutStore = store if store is not None else JsonlRolloutStore()
+        self._index: SqliteThreadIndex | None = (
+            index if index is not None else (SqliteThreadIndex() if store is None else None)
+        )
+        self._compactor: ContextCompactor = ContextCompactor()
         self._explicit_config: CodexConfig | None = config
         self._config: CodexConfig = config if config is not None else CodexConfig()
         self._tools: ToolRegistry = (
@@ -288,8 +401,10 @@ class CodexEngine:
         self._active_turn_meta: dict[
             tuple[str, str], tuple[Thread, Turn, EventCallback | None]
         ] = {}
+        self._pending_steers: dict[tuple[str, str], list[list[InputItem]]] = {}
         self._idempotency: dict[tuple[str, str], Turn] = {}
         self._thread_messages: dict[str, list[dict[str, Any]]] = {}
+        self._thread_body_parts: dict[str, list[str]] = {}
 
         self._thread_configs: dict[str, CodexConfig] = {}
         self._thread_instructions: dict[str, str] = {}
@@ -305,6 +420,10 @@ class CodexEngine:
     @property
     def store(self) -> JsonlRolloutStore:
         return self._store
+
+    @property
+    def index(self) -> SqliteThreadIndex | None:
+        return self._index
 
     @property
     def tools(self) -> ToolRegistry:
@@ -380,6 +499,27 @@ class CodexEngine:
             self._thread_providers[thread.id] = provider
         return provider
 
+    def _record_event_body_text(self, thread_id: str, event: ProtocolEvent) -> None:
+        chunk = extract_event_text(event).strip()
+        if not chunk:
+            return
+        parts = self._thread_body_parts.setdefault(thread_id, [])
+        if not parts or parts[-1] != chunk:
+            parts.append(chunk)
+
+    async def _sync_index(self, thread: Thread, *, body_text: str | None = None) -> None:
+        if self._index is None or thread.ephemeral:
+            return
+        if body_text is not None:
+            resolved_body = body_text
+        elif thread.id in self._thread_body_parts:
+            resolved_body = "\n".join(self._thread_body_parts[thread.id])
+        else:
+            events = await self._store.read_events(thread.id, after_seq=0)
+            resolved_body = extract_body_text(events)
+            self._thread_body_parts[thread.id] = [resolved_body] if resolved_body else []
+        await self._index.upsert_thread(thread, body_text=resolved_body)
+
     async def _emit(
         self,
         thread: Thread,
@@ -394,9 +534,25 @@ class CodexEngine:
             stamped = event.model_copy(update={"seq": seq})
             thread.last_seq = seq
             thread.updated_at = stamped.timestamp
+            self._record_event_body_text(thread.id, stamped)
             if not thread.ephemeral:
                 await self._store.append_event(thread.id, stamped, fsync=fsync)
             await self._store.save_thread(thread)
+            if (
+                not thread.ephemeral
+                and self._index is not None
+                and (
+                    fsync
+                    or isinstance(
+                        stamped,
+                        ThreadStartedEvent
+                        | TurnCompletedEvent
+                        | TurnFailedEvent
+                        | ItemCompletedEvent,
+                    )
+                )
+            ):
+                await self._sync_index(thread)
             if on_event is not None:
                 await on_event(stamped)
             return stamped
@@ -459,11 +615,14 @@ class CodexEngine:
         self._thread_messages[thread.id] = [
             {"role": "system", "content": _build_system_prompt(cwd, instructions)}
         ]
+        self._thread_body_parts[thread.id] = []
 
         event = ThreadStartedEvent(seq=1, thread=thread.model_copy(deep=True))
         if not ephemeral:
             await self._store.append_event(thread.id, event, fsync=True)
         await self._store.save_thread(thread)
+        if not ephemeral:
+            await self._sync_index(thread, body_text="")
         if on_event is not None:
             await on_event(event)
         return thread
@@ -472,9 +631,37 @@ class CodexEngine:
         """Fetch thread metadata from the backing rollout store."""
         return await self._store.get_thread(thread_id)
 
-    async def list_threads(self, *, include_archived: bool = False) -> list[Thread]:
-        """List all threads from the backing rollout store."""
-        return await self._store.list_threads(include_archived=include_archived)
+    async def list_threads(
+        self,
+        *,
+        include_archived: bool = False,
+        query: str | None = None,
+        limit: int = 50,
+    ) -> list[Thread]:
+        """List threads from the SQLite FTS5 index when configured, or fall back to rollouts."""
+        if self._index is not None:
+            return await self._index.list_threads(
+                include_archived=include_archived,
+                query=query,
+                limit=limit,
+            )
+
+        threads = await self._store.list_threads(include_archived=include_archived)
+        cleaned_query = query.strip().lower() if query is not None else ""
+        if cleaned_query:
+            filtered: list[Thread] = []
+            for thread in threads:
+                if (
+                    cleaned_query in thread.title.lower()
+                    or cleaned_query in thread.cwd.lower()
+                ):
+                    filtered.append(thread)
+                    continue
+                events = await self._store.read_events(thread.id, after_seq=0)
+                if cleaned_query in extract_body_text(events).lower():
+                    filtered.append(thread)
+            threads = filtered
+        return threads[: max(1, limit)]
 
     async def read_events(
         self,
@@ -484,6 +671,328 @@ class CodexEngine:
     ) -> list[ProtocolEvent]:
         """Read persisted events for ``thread_id`` strictly after ``after_seq``."""
         return await self._store.read_events(thread_id, after_seq=after_seq)
+
+    async def recover_thread(
+        self,
+        thread_id: str,
+        *,
+        on_event: EventCallback | None = None,
+    ) -> tuple[Thread, list[str]]:
+        """Scan rollout events for crash-interrupted tool calls and mark them ``UNKNOWN``."""
+        thread = await self._store.get_thread(thread_id)
+        if thread is None:
+            raise KeyError(f"Thread not found: {thread_id}")
+
+        events = await self._store.read_events(thread_id, after_seq=0)
+        max_ev_seq = max((ev.seq for ev in events), default=0)
+        self._seq[thread_id] = max(self._seq.get(thread_id, 0), thread.last_seq, max_ev_seq)
+        thread.last_seq = self._seq[thread_id]
+
+        # Track tool_call_id -> (item_id, turn_id, last_execution_status)
+        tool_states: dict[str, tuple[str, str, ToolExecutionStatus]] = {}
+        for ev in events:
+            if isinstance(ev, ItemStartedEvent):
+                tc_id = _extract_item_tool_call_id(ev.item)
+                if tc_id is not None:
+                    if isinstance(
+                        ev.item,
+                        CommandExecutionItem
+                        | FileChangeItem
+                        | McpToolCallItem
+                        | CollabToolCallItem,
+                    ):
+                        init_status = ev.item.execution_status
+                    else:
+                        init_status = ToolExecutionStatus.PLANNED
+                    tool_states[tc_id] = (ev.item.id, ev.turn_id, init_status)
+            elif isinstance(ev, ItemStatusChangedEvent):
+                tool_states[ev.tool_call_id] = (ev.item_id, ev.turn_id, ev.execution_status)
+            elif isinstance(ev, ItemCompletedEvent):
+                tc_id = _extract_item_tool_call_id(ev.item)
+                if tc_id is not None:
+                    if isinstance(
+                        ev.item,
+                        CommandExecutionItem
+                        | FileChangeItem
+                        | McpToolCallItem
+                        | CollabToolCallItem,
+                    ):
+                        completed_exec = ev.item.execution_status
+                        if completed_exec not in _TERMINAL_TOOL_STATUSES:
+                            completed_exec = _map_item_status_to_exec_status(ev.item.status)
+                    else:
+                        completed_exec = _map_item_status_to_exec_status(ev.item.status)
+                    tool_states[tc_id] = (ev.item.id, ev.turn_id, completed_exec)
+
+        unknown_tool_call_ids: list[str] = []
+        for tool_call_id, (item_id, turn_id, last_status) in tool_states.items():
+            if last_status in _RECOVERABLE_CRASH_STATUSES:
+                await self._emit(
+                    thread,
+                    ItemStatusChangedEvent(
+                        thread_id=thread.id,
+                        turn_id=turn_id,
+                        item_id=item_id,
+                        tool_call_id=tool_call_id,
+                        execution_status=ToolExecutionStatus.UNKNOWN,
+                    ),
+                    fsync=True,
+                    on_event=on_event,
+                )
+                unknown_tool_call_ids.append(tool_call_id)
+            elif last_status == ToolExecutionStatus.UNKNOWN:
+                unknown_tool_call_ids.append(tool_call_id)
+
+        # Rebuild in-memory message history so UNKNOWN tool notices are immediately injected.
+        self._thread_messages.pop(thread_id, None)
+        await self._ensure_thread_state(thread)
+        return thread, unknown_tool_call_ids
+
+    async def resume_thread(
+        self,
+        thread_id: str,
+        *,
+        include_events: bool = False,
+        on_event: EventCallback | None = None,
+    ) -> tuple[Thread, list[str], list[ProtocolEvent]]:
+        """Recover a persisted thread (marking crashed tools ``UNKNOWN``) and load events."""
+        thread, unknown_tool_call_ids = await self.recover_thread(thread_id, on_event=on_event)
+        events = (
+            await self._store.read_events(thread_id, after_seq=0) if include_events else []
+        )
+        return thread, unknown_tool_call_ids, events
+
+    async def fork_thread(
+        self,
+        thread_id: str,
+        *,
+        up_to_seq: int | None = None,
+        title: str | None = None,
+    ) -> Thread:
+        """Fork completed history into a new thread using the strict fork copy matrix."""
+        source = await self._store.get_thread(thread_id)
+        if source is None:
+            raise KeyError(f"Thread not found: {thread_id}")
+
+        source_events = await self._store.read_events(thread_id, after_seq=0)
+        if up_to_seq is not None:
+            source_events = [ev for ev in source_events if ev.seq <= up_to_seq]
+
+        # Track final execution status of every tool call in the copied prefix.
+        tool_last_status: dict[str, ToolExecutionStatus] = {}
+        for ev in source_events:
+            if isinstance(ev, ItemStatusChangedEvent):
+                tool_last_status[ev.tool_call_id] = ev.execution_status
+            elif isinstance(ev, ItemCompletedEvent):
+                tc_id = _extract_item_tool_call_id(ev.item)
+                if tc_id is not None:
+                    if isinstance(
+                        ev.item,
+                        CommandExecutionItem
+                        | FileChangeItem
+                        | McpToolCallItem
+                        | CollabToolCallItem,
+                    ):
+                        exec_status = ev.item.execution_status
+                        if exec_status not in _TERMINAL_TOOL_STATUSES:
+                            exec_status = _map_item_status_to_exec_status(ev.item.status)
+                    else:
+                        exec_status = _map_item_status_to_exec_status(ev.item.status)
+                    tool_last_status[tc_id] = exec_status
+
+        forked_title = title if title is not None else f"{source.title} (fork)"
+        forked = Thread(
+            title=forked_title,
+            cwd=source.cwd,
+            model=source.model,
+            provider=source.provider,
+            parent_thread_id=source.id,
+            last_seq=1,
+            ephemeral=source.ephemeral,
+        )
+
+        forked_events: list[ProtocolEvent] = [
+            ThreadStartedEvent(seq=1, thread=forked.model_copy(deep=True))
+        ]
+        next_seq = 2
+
+        for ev in source_events:
+            if not isinstance(ev, ItemCompletedEvent):
+                continue
+            item = ev.item
+            if isinstance(
+                item,
+                UserMessageItem | AgentMessageItem | ReasoningItem | ContextCompactionItem,
+            ):
+                if item.status != ItemStatus.COMPLETED:
+                    continue
+                forked_events.append(
+                    ItemCompletedEvent(
+                        seq=next_seq,
+                        timestamp=ev.timestamp,
+                        thread_id=forked.id,
+                        turn_id=ev.turn_id,
+                        item=item.model_copy(deep=True),
+                    )
+                )
+                next_seq += 1
+            elif isinstance(
+                item,
+                FunctionCallOutputItem | CommandExecutionItem | FileChangeItem,
+            ):
+                if item.status != ItemStatus.COMPLETED:
+                    continue
+                last_exec = tool_last_status.get(item.tool_call_id)
+                if last_exec is not None and last_exec != ToolExecutionStatus.COMPLETED:
+                    continue
+                if (
+                    isinstance(item, CommandExecutionItem | FileChangeItem)
+                    and item.execution_status != ToolExecutionStatus.COMPLETED
+                ):
+                    continue
+                forked_events.append(
+                    ItemCompletedEvent(
+                        seq=next_seq,
+                        timestamp=ev.timestamp,
+                        thread_id=forked.id,
+                        turn_id=ev.turn_id,
+                        item=item.model_copy(deep=True),
+                    )
+                )
+                next_seq += 1
+
+        forked.last_seq = forked_events[-1].seq
+        forked.updated_at = forked_events[-1].timestamp
+        self._seq[forked.id] = forked.last_seq
+
+        if not forked.ephemeral:
+            await self._store.replace_events(forked.id, forked_events)
+        await self._store.save_thread(forked)
+
+        body_text = extract_body_text(forked_events)
+        self._thread_body_parts[forked.id] = [body_text] if body_text else []
+        await self._sync_index(forked, body_text=body_text)
+        return forked
+
+    async def revert_thread(self, thread_id: str, *, to_seq: int) -> Thread:
+        """Truncate thread rollout history to ``ev.seq <= to_seq`` (history-only revert)."""
+        if to_seq < 1:
+            raise ValueError("to_seq must be >= 1 to preserve ThreadStartedEvent")
+        if self._has_active_turn_for_thread(thread_id):
+            raise RuntimeError(f"Cannot revert thread '{thread_id}' while a turn is active")
+
+        thread = await self._store.get_thread(thread_id)
+        if thread is None:
+            raise KeyError(f"Thread not found: {thread_id}")
+
+        events = await self._store.read_events(thread_id, after_seq=0)
+        kept = [ev for ev in events if ev.seq <= to_seq]
+        if not kept or kept[0].seq != 1:
+            raise ValueError(f"Cannot revert thread '{thread_id}' to seq {to_seq}: missing seq=1")
+
+        if not thread.ephemeral:
+            await self._store.replace_events(thread_id, kept)
+
+        self._thread_messages.pop(thread_id, None)
+        body_text = extract_body_text(kept)
+        self._thread_body_parts[thread_id] = [body_text] if body_text else []
+
+        thread.last_seq = kept[-1].seq
+        thread.updated_at = _utcnow()
+        self._seq[thread_id] = thread.last_seq
+        await self._store.save_thread(thread)
+        await self._sync_index(thread, body_text=body_text)
+        return thread
+
+    async def compact_thread(
+        self,
+        thread_id: str,
+        *,
+        on_event: EventCallback | None = None,
+    ) -> ContextCompactionItem:
+        """Compact conversation messages for ``thread_id`` and emit ``ContextCompactionItem``."""
+        thread = await self._store.get_thread(thread_id)
+        if thread is None:
+            raise KeyError(f"Thread not found: {thread_id}")
+
+        messages, _cfg, _approval_policy = await self._ensure_thread_state(thread)
+        new_messages, compaction_item = await self._compactor.compact(messages)
+        self._thread_messages[thread_id] = new_messages
+
+        compact_turn_id = f"compact_{uuid4().hex[:12]}"
+        await self._emit(
+            thread,
+            ItemStartedEvent(
+                thread_id=thread.id,
+                turn_id=compact_turn_id,
+                item=compaction_item.model_copy(
+                    update={"status": ItemStatus.IN_PROGRESS},
+                    deep=True,
+                ),
+            ),
+            on_event=on_event,
+        )
+        await self._emit(
+            thread,
+            ItemCompletedEvent(
+                thread_id=thread.id,
+                turn_id=compact_turn_id,
+                item=compaction_item.model_copy(deep=True),
+            ),
+            fsync=True,
+            on_event=on_event,
+        )
+        return compaction_item
+
+    async def archive_thread(self, thread_id: str, *, archived: bool = True) -> Thread:
+        """Archive or unarchive a thread in metadata store and SQLite index."""
+        thread = await self._store.get_thread(thread_id)
+        if thread is None:
+            raise KeyError(f"Thread not found: {thread_id}")
+        thread.archived = archived
+        thread.updated_at = _utcnow()
+        await self._store.save_thread(thread)
+        await self._sync_index(thread)
+        return thread
+
+    async def delete_thread(self, thread_id: str) -> bool:
+        """Delete a thread from rollout store, SQLite index, and in-memory caches."""
+        if self._has_active_turn_for_thread(thread_id):
+            raise RuntimeError(f"Cannot delete thread '{thread_id}' while a turn is active")
+
+        deleted_store = await self._store.delete_thread(thread_id)
+        deleted_index = (
+            await self._index.delete_thread(thread_id) if self._index is not None else False
+        )
+        self._seq.pop(thread_id, None)
+        self._thread_messages.pop(thread_id, None)
+        self._thread_body_parts.pop(thread_id, None)
+        self._thread_configs.pop(thread_id, None)
+        self._thread_instructions.pop(thread_id, None)
+        self._thread_providers.pop(thread_id, None)
+        self._thread_approval_policies.pop(thread_id, None)
+        self._thread_emit_locks.pop(thread_id, None)
+        return deleted_store or deleted_index
+
+    async def rebuild_index(self) -> int:
+        """Rebuild the SQLite FTS5 index completely from JSONL rollout files."""
+        if self._index is None:
+            return 0
+        return await self._index.rebuild_from_rollouts(self._store)
+
+    async def steer_turn(
+        self,
+        thread_id: str,
+        expected_turn_id: str,
+        inputs: list[InputItem],
+    ) -> bool:
+        """Queue steering input for an active turn, applied strictly at iteration boundaries."""
+        key = (thread_id, expected_turn_id)
+        task = self._active_turns.get(key)
+        if task is None or task.done():
+            return False
+        self._pending_steers.setdefault(key, []).append(list(inputs))
+        return True
 
     async def _ensure_thread_state(
         self, thread: Thread
@@ -501,15 +1010,37 @@ class CodexEngine:
                 {"role": "system", "content": _build_system_prompt(thread.cwd, instructions)}
             ]
             prior_events = await self._store.read_events(thread.id, after_seq=0)
+            tool_names: dict[str, str] = {}
+            completed_tool_call_ids: set[str] = set()
             for ev in prior_events:
                 if ev.seq > self._seq[thread.id]:
                     self._seq[thread.id] = ev.seq
+                if isinstance(ev, ItemStartedEvent):
+                    tc_id = _extract_item_tool_call_id(ev.item)
+                    if tc_id is not None:
+                        tool_names[tc_id] = _extract_item_tool_name(ev.item)
+                elif isinstance(ev, ItemCompletedEvent):
+                    tc_id = _extract_item_tool_call_id(ev.item)
+                    if tc_id is not None:
+                        tool_names[tc_id] = _extract_item_tool_name(ev.item)
+                        completed_tool_call_ids.add(tc_id)
+
+            injected_unknown_ids: set[str] = set()
+            for ev in prior_events:
                 if isinstance(ev, ItemCompletedEvent):
                     item = ev.item
                     if isinstance(item, UserMessageItem):
                         messages.append({"role": "user", "content": _render_inputs(item.content)})
                     elif isinstance(item, AgentMessageItem):
                         messages.append({"role": "assistant", "content": item.text})
+                    elif isinstance(item, ContextCompactionItem):
+                        system_msg = messages[0]
+                        recent = messages[1:][-4:] if len(messages) > 5 else []
+                        messages = [
+                            system_msg,
+                            {"role": "system", "content": item.summary},
+                            *recent,
+                        ]
                     elif isinstance(item, FunctionCallOutputItem):
                         messages.append(
                             {
@@ -537,6 +1068,22 @@ class CodexEngine:
                                 "content": _format_replayed_file_change_output(item),
                             }
                         )
+                elif (
+                    isinstance(ev, ItemStatusChangedEvent)
+                    and ev.execution_status == ToolExecutionStatus.UNKNOWN
+                    and ev.tool_call_id not in completed_tool_call_ids
+                    and ev.tool_call_id not in injected_unknown_ids
+                ):
+                    injected_unknown_ids.add(ev.tool_call_id)
+                    tool_name = tool_names.get(ev.tool_call_id, "unknown_tool")
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": ev.tool_call_id,
+                            "name": tool_name,
+                            "content": _unknown_tool_notice(ev.tool_call_id, tool_name),
+                        }
+                    )
             self._thread_messages[thread.id] = messages
         elif not messages or messages[0].get("role") != "system":
             messages.insert(
@@ -558,6 +1105,7 @@ class CodexEngine:
         inputs: list[InputItem],
         mode: WorkMode = WorkMode.DEFAULT,
         idempotency_key: str | None = None,
+        output_schema: dict[str, Any] | None = None,
         on_event: EventCallback | None = None,
     ) -> tuple[Turn, asyncio.Task[Turn]]:
         """Start a turn in a background ``asyncio.Task`` and immediately return ``(turn, task)``."""
@@ -596,6 +1144,7 @@ class CodexEngine:
                 thread=thread,
                 turn=turn,
                 inputs=list(inputs),
+                output_schema=output_schema,
                 on_event=on_event,
             ),
             name=f"codex-turn-{turn.id}",
@@ -610,6 +1159,7 @@ class CodexEngine:
         inputs: list[InputItem],
         mode: WorkMode = WorkMode.DEFAULT,
         idempotency_key: str | None = None,
+        output_schema: dict[str, Any] | None = None,
         on_event: EventCallback | None = None,
     ) -> Turn:
         """Run a full turn to completion and return the resulting ``Turn``."""
@@ -618,6 +1168,7 @@ class CodexEngine:
             inputs=inputs,
             mode=mode,
             idempotency_key=idempotency_key,
+            output_schema=output_schema,
             on_event=on_event,
         )
         return await task
@@ -852,12 +1403,50 @@ class CodexEngine:
             "content": result.output,
         }
 
+    async def _drain_pending_steers(
+        self,
+        *,
+        thread: Thread,
+        turn: Turn,
+        messages: list[dict[str, Any]],
+        on_event: EventCallback | None,
+    ) -> bool:
+        key = (thread.id, turn.id)
+        queued = self._pending_steers.pop(key, None)
+        if not queued:
+            return False
+        for steer_inputs in queued:
+            steer_item = UserMessageItem(content=list(steer_inputs), status=ItemStatus.IN_PROGRESS)
+            await self._emit(
+                thread,
+                ItemStartedEvent(
+                    thread_id=thread.id,
+                    turn_id=turn.id,
+                    item=steer_item.model_copy(deep=True),
+                ),
+                on_event=on_event,
+            )
+            steer_item.status = ItemStatus.COMPLETED
+            turn.items.append(steer_item)
+            await self._emit(
+                thread,
+                ItemCompletedEvent(
+                    thread_id=thread.id,
+                    turn_id=turn.id,
+                    item=steer_item.model_copy(deep=True),
+                ),
+                on_event=on_event,
+            )
+            messages.append({"role": "user", "content": _render_inputs(steer_inputs)})
+        return True
+
     async def _execute_turn(
         self,
         *,
         thread: Thread,
         turn: Turn,
         inputs: list[InputItem],
+        output_schema: dict[str, Any] | None = None,
         on_event: EventCallback | None,
     ) -> Turn:
         key = (thread.id, turn.id)
@@ -907,6 +1496,33 @@ class CodexEngine:
             tool_schemas = self._tools.list_schemas()
 
             for _iteration in range(_MAX_TURN_ITERATIONS):
+                if self._compactor.should_compact(messages, cfg):
+                    compacted_messages, compaction_item = await self._compactor.compact(messages)
+                    messages[:] = compacted_messages
+                    await self._emit(
+                        thread,
+                        ItemStartedEvent(
+                            thread_id=thread.id,
+                            turn_id=turn.id,
+                            item=compaction_item.model_copy(
+                                update={"status": ItemStatus.IN_PROGRESS},
+                                deep=True,
+                            ),
+                        ),
+                        on_event=on_event,
+                    )
+                    turn.items.append(compaction_item)
+                    await self._emit(
+                        thread,
+                        ItemCompletedEvent(
+                            thread_id=thread.id,
+                            turn_id=turn.id,
+                            item=compaction_item.model_copy(deep=True),
+                        ),
+                        fsync=True,
+                        on_event=on_event,
+                    )
+
                 reasoning_item: ReasoningItem | None = None
                 reasoning_parts: list[str] = []
                 agent_item: AgentMessageItem | None = None
@@ -914,9 +1530,15 @@ class CodexEngine:
                 tool_calls: list[dict[str, Any]] = []
                 partial_text = ""
 
+                request_messages = (
+                    _inject_output_schema_instruction(messages, output_schema)
+                    if output_schema is not None
+                    else list(messages)
+                )
+
                 stream = provider.stream(
                     model=thread.model,
-                    messages=list(messages),
+                    messages=request_messages,
                     tools=tool_schemas,
                     reasoning_effort=cfg.model_reasoning_effort.value,
                 )
@@ -1047,6 +1669,13 @@ class CodexEngine:
                     messages.append({"role": "assistant", "content": iteration_text})
 
                 if not tool_calls:
+                    if await self._drain_pending_steers(
+                        thread=thread,
+                        turn=turn,
+                        messages=messages,
+                        on_event=on_event,
+                    ):
+                        continue
                     break
 
                 all_read_only = all(
@@ -1082,6 +1711,16 @@ class CodexEngine:
                             )
                             turn.items.append(completed_item)
                             messages.append(tool_message)
+
+                await self._drain_pending_steers(
+                    thread=thread,
+                    turn=turn,
+                    messages=messages,
+                    on_event=on_event,
+                )
+
+            if output_schema is not None:
+                _validate_output_schema(final_response, output_schema)
 
             turn.usage = total_usage
             turn.status = TurnStatus.COMPLETED
@@ -1142,3 +1781,4 @@ class CodexEngine:
         finally:
             self._active_turns.pop(key, None)
             self._active_turn_meta.pop(key, None)
+            self._pending_steers.pop(key, None)

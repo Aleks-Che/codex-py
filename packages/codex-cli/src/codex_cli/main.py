@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import platform
 import sys
@@ -14,6 +15,12 @@ from pydantic import ValidationError
 from rich.console import Console
 from rich.table import Table
 
+from codex_cli._helpers import (
+    build_review_prompt,
+    collect_git_diff,
+    parse_ws_address,
+)
+from codex_cli.tui import CodexTuiApp
 from codex_core import get_codex_home, load_config, parse_toml_override
 from codex_protocol import (
     PROTOCOL_VERSION,
@@ -22,12 +29,14 @@ from codex_protocol import (
     ApprovalRequestedEvent,
     ProtocolEvent,
     Thread,
+    ThreadResumeResult,
     ThreadStartedEvent,
     TurnCompletedEvent,
     TurnFailedEvent,
+    WorkMode,
 )
 from codex_sdk import AsyncCodex, InProcessTransport, RpcCallError, StdioTransport
-from codex_server import CodexAppServer, run_stdio_server
+from codex_server import CodexAppServer, WebSocketAppServer, run_stdio_server
 
 app = typer.Typer(
     name="codex-py",
@@ -87,13 +96,444 @@ def app_server(
             help="Serve the JSON-RPC 2.0 app-server protocol over stdin/stdout.",
         ),
     ] = True,
+    ws: Annotated[
+        str | None,
+        typer.Option(
+            "--ws",
+            help="Serve the JSON-RPC 2.0 app-server over WebSocket (e.g. 127.0.0.1:8765).",
+        ),
+    ] = None,
+    ws_token: Annotated[
+        str | None,
+        typer.Option(
+            "--ws-token",
+            help="Optional bearer token for WebSocket authentication (auto-generated if omitted).",
+        ),
+    ] = None,
 ) -> None:
-    """Run the headless JSON-RPC 2.0 app-server."""
+    """Run the headless JSON-RPC 2.0 app-server (stdio or WebSocket)."""
+    if ws is not None:
+        try:
+            host, port = parse_ws_address(ws)
+        except ValueError as exc:
+            err_console.print(f"Invalid --ws address: {exc}")
+            raise typer.Exit(code=2) from None
+
+        ws_server = WebSocketAppServer(
+            CodexAppServer(),
+            host=host,
+            port=port,
+            token=ws_token,
+        )
+
+        async def _serve_ws() -> None:
+            await ws_server.start()
+            err_console.print(f"WebSocket app-server listening on {ws_server.url}")
+            err_console.print(f"WebSocket bearer token: {ws_server.token}")
+            try:
+                await ws_server.serve_forever()
+            finally:
+                await ws_server.close()
+
+        with contextlib.suppress(KeyboardInterrupt):
+            asyncio.run(_serve_ws())
+        return
+
     if not stdio:
-        err_console.print("Only --stdio transport is supported.")
+        err_console.print("Only --stdio or --ws transport is supported.")
         raise typer.Exit(code=2)
 
     asyncio.run(run_stdio_server(CodexAppServer()))
+
+
+@app.command("chat")
+def chat_command(
+    cwd: Annotated[
+        Path | None,
+        typer.Option(
+            "--cwd",
+            help="Workspace directory for the interactive session (defaults to current directory).",
+        ),
+    ] = None,
+    provider: Annotated[
+        str,
+        typer.Option(
+            "--provider",
+            help="Model provider to use (e.g. 'ollama', 'lmstudio', 'openai', 'fake').",
+        ),
+    ] = "ollama",
+    model: Annotated[
+        str | None,
+        typer.Option(
+            "--model",
+            help="Model identifier to use for the interactive session.",
+        ),
+    ] = None,
+    remote: Annotated[
+        str | None,
+        typer.Option(
+            "--remote",
+            help="Connect to a remote WebSocket app-server (e.g. ws://127.0.0.1:8765).",
+        ),
+    ] = None,
+    token: Annotated[
+        str | None,
+        typer.Option(
+            "--token",
+            help="Bearer token for authenticating with --remote WebSocket app-server.",
+        ),
+    ] = None,
+) -> None:
+    """Launch the interactive Textual TUI chat session."""
+    working_dir = (cwd or Path.cwd()).resolve()
+    if not working_dir.exists() or not working_dir.is_dir():
+        err_console.print(f"Working directory does not exist or is not a directory: {working_dir}")
+        raise typer.Exit(code=2)
+
+    tui = CodexTuiApp(
+        cwd=working_dir,
+        provider=provider,
+        model=model,
+        transport_url=remote,
+        ws_token=token,
+    )
+    tui.run()
+
+
+@app.command("threads")
+def threads_command(
+    include_all: Annotated[
+        bool,
+        typer.Option(
+            "--all",
+            help="Include archived threads in the listing.",
+        ),
+    ] = False,
+    query: Annotated[
+        str | None,
+        typer.Option(
+            "--query",
+            help="Filter threads by substring match on title, ID, or cwd.",
+        ),
+    ] = None,
+) -> None:
+    """List saved conversation threads."""
+
+    async def _list() -> list[Thread]:
+        transport = InProcessTransport(CodexAppServer())
+        async with AsyncCodex(transport, client_name="codex-py-cli") as client:
+            return await client.thread_list(
+                include_archived=include_all,
+                query=query,
+            )
+
+    try:
+        threads = asyncio.run(_list())
+    except RpcCallError as exc:
+        err_console.print(f"RPC error ({exc.code}): {exc.message}")
+        raise typer.Exit(code=1) from exc
+
+    table = Table(title="Saved Threads")
+    table.add_column("ID", style="cyan", no_wrap=True)
+    table.add_column("Title", style="white")
+    table.add_column("Model", style="green")
+    table.add_column("Updated At", style="dim")
+    table.add_column("Archived", style="yellow")
+
+    for thread in threads:
+        updated = thread.updated_at.strftime("%Y-%m-%d %H:%M:%S")
+        table.add_row(
+            thread.id,
+            thread.title,
+            thread.model,
+            updated,
+            "yes" if thread.archived else "no",
+        )
+
+    console.print(table)
+
+
+@app.command("review")
+def review_command(
+    cwd: Annotated[
+        Path | None,
+        typer.Option(
+            "--cwd",
+            help="Workspace directory to review (defaults to current working directory).",
+        ),
+    ] = None,
+    base: Annotated[
+        str | None,
+        typer.Option(
+            "--base",
+            help="Base git ref to diff against (defaults to uncommitted workspace changes).",
+        ),
+    ] = None,
+    provider: Annotated[
+        str,
+        typer.Option(
+            "--provider",
+            help="Model provider to use ('fake', 'ollama', 'lmstudio', 'openai', ...).",
+        ),
+    ] = "ollama",
+    model: Annotated[
+        str | None,
+        typer.Option(
+            "--model",
+            help="Model identifier to use for the review.",
+        ),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Emit one ProtocolEvent JSON object per line (JSONL) to stdout.",
+        ),
+    ] = False,
+) -> None:
+    """Run a read-only P1/P2 code review on current or base-ref git diff."""
+    working_dir = (cwd or Path.cwd()).resolve()
+    if not working_dir.exists() or not working_dir.is_dir():
+        err_console.print(f"Working directory does not exist or is not a directory: {working_dir}")
+        raise typer.Exit(code=2)
+
+    try:
+        loaded = load_config(cwd=working_dir)
+    except (ValueError, ValidationError) as exc:
+        err_console.print(f"Configuration error: {exc}")
+        raise typer.Exit(code=2) from None
+
+    allowed_providers = frozenset({"fake", *loaded.config.model_providers.keys()})
+    if provider not in allowed_providers:
+        supported = ", ".join(sorted(allowed_providers))
+        err_console.print(
+            f"Unsupported provider '{provider}'. Supported providers: {supported}."
+        )
+        raise typer.Exit(code=2)
+
+    ok, diff_output = collect_git_diff(working_dir, base=base, stat_only=False)
+    if not ok:
+        if base is not None:
+            err_console.print(f"Failed to collect git diff against '{base}': {diff_output}")
+            raise typer.Exit(code=2)
+        err_console.print(f"Warning: could not collect git diff ({diff_output}).")
+        diff_output = ""
+
+    review_prompt = build_review_prompt(diff_output, base=base)
+
+    async def _decline_all(_event: ApprovalRequestedEvent) -> ApprovalDecision:
+        return ApprovalDecision.DECLINE
+
+    async def _run_review() -> tuple[int, str | None, str | None]:
+        transport = InProcessTransport(CodexAppServer(config=loaded.config))
+        final_response: str | None = None
+        failed_error: str | None = None
+        current_thread: Thread | None = None
+        emitted_thread_started = False
+        last_emitted_seq = 0
+
+        def _emit_json_if_needed(event: ProtocolEvent) -> None:
+            nonlocal emitted_thread_started, last_emitted_seq
+            if not json_output:
+                return
+            if isinstance(event, ThreadStartedEvent):
+                if not emitted_thread_started and event.seq > last_emitted_seq:
+                    _write_jsonl_event(event)
+                    emitted_thread_started = True
+                    last_emitted_seq = event.seq
+                return
+            if not emitted_thread_started and current_thread is not None:
+                ts_seq = 1 if event.seq > 1 else max(0, event.seq - 1)
+                if ts_seq > last_emitted_seq:
+                    _write_jsonl_event(ThreadStartedEvent(seq=ts_seq, thread=current_thread))
+                    last_emitted_seq = ts_seq
+                emitted_thread_started = True
+            if event.seq > last_emitted_seq:
+                _write_jsonl_event(event)
+                last_emitted_seq = event.seq
+
+        async def _on_event(event: ProtocolEvent) -> None:
+            _emit_json_if_needed(event)
+
+        async with AsyncCodex(
+            transport,
+            client_name="codex-py-cli",
+            on_event=_on_event if json_output else None,
+            approval_handler=_decline_all,
+        ) as client:
+            current_thread = await client.thread_start(
+                cwd=str(working_dir),
+                model=model,
+                provider=provider,
+                title="Code Review",
+                ephemeral=True,
+                approval_policy=ApprovalPolicy.NEVER,
+            )
+            handle = await client.turn_start(
+                current_thread.id,
+                review_prompt,
+                mode=WorkMode.REVIEW,
+            )
+            async for event in handle.stream():
+                _emit_json_if_needed(event)
+                if isinstance(event, TurnCompletedEvent):
+                    final_response = event.final_response
+                elif isinstance(event, TurnFailedEvent):
+                    failed_error = event.error
+
+            if json_output and not emitted_thread_started:
+                _write_jsonl_event(ThreadStartedEvent(seq=1, thread=current_thread))
+
+        if failed_error is not None:
+            return (1, final_response, failed_error)
+        return (0, final_response, None)
+
+    try:
+        exit_code, final_response, failed_error = asyncio.run(_run_review())
+    except RpcCallError as exc:
+        err_console.print(f"RPC error ({exc.code}): {exc.message}")
+        raise typer.Exit(code=1) from exc
+
+    if exit_code != 0:
+        if not json_output and failed_error:
+            err_console.print(f"Review failed: {failed_error}")
+        raise typer.Exit(code=exit_code)
+
+    if not json_output and final_response is not None:
+        sys.stdout.write(final_response + "\n")
+        sys.stdout.flush()
+
+
+@app.command("resume")
+def resume_command(
+    thread_id: Annotated[str, typer.Argument(help="ID of the saved thread to resume.")],
+    prompt: Annotated[
+        str | None,
+        typer.Argument(help="Optional follow-up prompt to execute on the resumed thread."),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Emit JSON/JSONL output to stdout.",
+        ),
+    ] = False,
+) -> None:
+    """Resume a saved thread and optionally run a follow-up prompt."""
+
+    async def _decline_all(_event: ApprovalRequestedEvent) -> ApprovalDecision:
+        return ApprovalDecision.DECLINE
+
+    async def _run_resume() -> tuple[int, ThreadResumeResult | None, str | None, str | None]:
+        transport = InProcessTransport(CodexAppServer())
+        final_response: str | None = None
+        failed_error: str | None = None
+        last_emitted_seq = 0
+
+        def _emit_json_if_needed(event: ProtocolEvent) -> None:
+            nonlocal last_emitted_seq
+            if not json_output:
+                return
+            if event.seq > last_emitted_seq:
+                _write_jsonl_event(event)
+                last_emitted_seq = event.seq
+
+        async def _on_event(event: ProtocolEvent) -> None:
+            _emit_json_if_needed(event)
+
+        async with AsyncCodex(
+            transport,
+            client_name="codex-py-cli",
+            on_event=_on_event if (json_output and prompt is not None) else None,
+            approval_handler=_decline_all,
+        ) as client:
+            resumed = await client.thread_resume(thread_id, include_events=True)
+            if prompt is None:
+                return (0, resumed, None, None)
+
+            handle = await client.turn_start(resumed.thread.id, prompt)
+            async for event in handle.stream():
+                _emit_json_if_needed(event)
+                if isinstance(event, TurnCompletedEvent):
+                    final_response = event.final_response
+                elif isinstance(event, TurnFailedEvent):
+                    failed_error = event.error
+
+        if failed_error is not None:
+            return (1, resumed, final_response, failed_error)
+        return (0, resumed, final_response, None)
+
+    try:
+        exit_code, resumed, final_response, failed_error = asyncio.run(_run_resume())
+    except RpcCallError as exc:
+        err_console.print(f"RPC error ({exc.code}): {exc.message}")
+        raise typer.Exit(code=1) from exc
+
+    if exit_code != 0:
+        if not json_output and failed_error:
+            err_console.print(f"Turn failed: {failed_error}")
+        raise typer.Exit(code=exit_code)
+
+    if prompt is None and resumed is not None:
+        if json_output:
+            sys.stdout.write(resumed.model_dump_json() + "\n")
+            sys.stdout.flush()
+        else:
+            t = resumed.thread
+            console.print(
+                f"Resumed thread [cyan]{t.id}[/cyan] ({t.title}) | "
+                f"model={t.model} | provider={t.provider} | cwd={t.cwd}"
+            )
+            if resumed.unknown_tool_calls:
+                err_console.print(
+                    f"Warning: {len(resumed.unknown_tool_calls)} interrupted tool call(s) "
+                    "marked unknown."
+                )
+        return
+
+    if not json_output and final_response is not None:
+        sys.stdout.write(final_response + "\n")
+        sys.stdout.flush()
+
+
+@app.command("fork")
+def fork_command(
+    thread_id: Annotated[str, typer.Argument(help="ID of the source thread to fork.")],
+    up_to_seq: Annotated[
+        int | None,
+        typer.Option(
+            "--up-to-seq",
+            help="Copy thread history up to and including this event sequence number.",
+        ),
+    ] = None,
+    title: Annotated[
+        str | None,
+        typer.Option(
+            "--title",
+            help="Optional title for the forked thread.",
+        ),
+    ] = None,
+) -> None:
+    """Fork a saved thread's history into a new independent thread."""
+
+    async def _run_fork() -> Thread:
+        transport = InProcessTransport(CodexAppServer())
+        async with AsyncCodex(transport, client_name="codex-py-cli") as client:
+            return await client.thread_fork(
+                thread_id,
+                up_to_seq=up_to_seq,
+                title=title,
+            )
+
+    try:
+        forked = asyncio.run(_run_fork())
+    except RpcCallError as exc:
+        err_console.print(f"RPC error ({exc.code}): {exc.message}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        f"Forked thread [cyan]{thread_id}[/cyan] -> [green]{forked.id}[/green] ({forked.title})"
+    )
 
 
 @app.command("exec")

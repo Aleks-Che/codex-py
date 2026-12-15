@@ -1,4 +1,4 @@
-"""Async and sync client facades for codex-sdk."""
+"""Async client facade for codex-sdk."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from codex_protocol import (
     ApprovalRequestedEvent,
     ClientCapabilities,
     ClientInfo,
+    ContextCompactionItem,
     InitializeParams,
     InitializeResult,
     InputItem,
@@ -26,6 +27,20 @@ from codex_protocol import (
     RpcResponse,
     TextInput,
     Thread,
+    ThreadArchiveParams,
+    ThreadArchiveResult,
+    ThreadCompactParams,
+    ThreadCompactResult,
+    ThreadDeleteParams,
+    ThreadDeleteResult,
+    ThreadForkParams,
+    ThreadForkResult,
+    ThreadListParams,
+    ThreadListResult,
+    ThreadResumeParams,
+    ThreadResumeResult,
+    ThreadRevertParams,
+    ThreadRevertResult,
     ThreadStartParams,
     ThreadStartResult,
     ThreadSubscribeParams,
@@ -36,6 +51,8 @@ from codex_protocol import (
     TurnInterruptResult,
     TurnStartParams,
     TurnStartResult,
+    TurnSteerParams,
+    TurnSteerResult,
     WorkMode,
     make_client_request_id,
 )
@@ -153,6 +170,10 @@ class TurnHandle:
             return terminal
         raise RuntimeError(f"Turn {self.turn_id} stream closed before completion")
 
+    async def steer(self, inputs: list[InputItem] | str) -> bool:
+        """Inject steering input into this active turn at the next iteration boundary."""
+        return await self._client.turn_steer(self.thread_id, self.turn_id, inputs)
+
     async def interrupt(self) -> bool:
         """Request interruption of this turn."""
         return await self._client.turn_interrupt(self.thread_id, self.turn_id)
@@ -258,6 +279,82 @@ class AsyncCodex:
         raw = await self.request("thread/start", params.model_dump(mode="json"))
         return ThreadStartResult.model_validate(raw).thread
 
+    async def thread_resume(
+        self,
+        thread_id: str,
+        *,
+        include_events: bool = False,
+    ) -> ThreadResumeResult:
+        params = ThreadResumeParams(thread_id=thread_id, include_events=include_events)
+        raw = await self.request("thread/resume", params.model_dump(mode="json"))
+        return ThreadResumeResult.model_validate(raw)
+
+    async def thread_fork(
+        self,
+        thread_id: str,
+        *,
+        up_to_seq: int | None = None,
+        title: str | None = None,
+    ) -> Thread:
+        params = ThreadForkParams(thread_id=thread_id, up_to_seq=up_to_seq, title=title)
+        raw = await self.request("thread/fork", params.model_dump(mode="json"))
+        return ThreadForkResult.model_validate(raw).thread
+
+    async def thread_revert(
+        self,
+        thread_id: str,
+        *,
+        to_seq: int,
+    ) -> ThreadRevertResult:
+        params = ThreadRevertParams(thread_id=thread_id, to_seq=to_seq)
+        raw = await self.request("thread/revert", params.model_dump(mode="json"))
+        return ThreadRevertResult.model_validate(raw)
+
+    async def thread_list(
+        self,
+        *,
+        include_archived: bool = False,
+        query: str | None = None,
+        limit: int = 50,
+    ) -> list[Thread]:
+        params = ThreadListParams(
+            include_archived=include_archived,
+            query=query,
+            limit=limit,
+        )
+        raw = await self.request("thread/list", params.model_dump(mode="json"))
+        return ThreadListResult.model_validate(raw).threads
+
+    async def thread_archive(
+        self,
+        thread_id: str,
+        *,
+        archived: bool = True,
+    ) -> Thread:
+        params = ThreadArchiveParams(thread_id=thread_id, archived=archived)
+        raw = await self.request("thread/archive", params.model_dump(mode="json"))
+        return ThreadArchiveResult.model_validate(raw).thread
+
+    async def thread_delete(self, thread_id: str) -> bool:
+        params = ThreadDeleteParams(thread_id=thread_id)
+        raw = await self.request("thread/delete", params.model_dump(mode="json"))
+        return ThreadDeleteResult.model_validate(raw).deleted
+
+    async def thread_compact(self, thread_id: str) -> ContextCompactionItem:
+        params = ThreadCompactParams(thread_id=thread_id)
+        raw = await self.request("thread/compact/start", params.model_dump(mode="json"))
+        return ThreadCompactResult.model_validate(raw).item
+
+    async def thread_subscribe(
+        self,
+        thread_id: str,
+        *,
+        after_seq: int = 0,
+    ) -> dict[str, Any]:
+        params = ThreadSubscribeParams(thread_id=thread_id, after_seq=after_seq)
+        raw = await self.request("thread/subscribe", params.model_dump(mode="json"))
+        return dict(raw) if isinstance(raw, dict) else {"replayed": 0, "last_seq": after_seq}
+
     async def turn_start(
         self,
         thread_id: str,
@@ -265,6 +362,7 @@ class AsyncCodex:
         *,
         mode: WorkMode = WorkMode.DEFAULT,
         idempotency_key: str | None = None,
+        output_schema: dict[str, Any] | None = None,
     ) -> TurnHandle:
         normalized_inputs: list[InputItem] = (
             [TextInput(text=inputs)] if isinstance(inputs, str) else list(inputs)
@@ -274,6 +372,7 @@ class AsyncCodex:
             input=normalized_inputs,
             mode=mode,
             idempotency_key=idempotency_key,
+            output_schema=output_schema,
         )
 
         self._pending_turn_starts[thread_id] = self._pending_turn_starts.get(thread_id, 0) + 1
@@ -303,6 +402,41 @@ class AsyncCodex:
                         self._early_event_threads.pop(tid, None)
             else:
                 self._pending_turn_starts[thread_id] = remaining
+
+    async def run_turn(
+        self,
+        thread_id: str,
+        inputs: list[InputItem] | str,
+        *,
+        mode: WorkMode = WorkMode.DEFAULT,
+        idempotency_key: str | None = None,
+        output_schema: dict[str, Any] | None = None,
+    ) -> TurnCompletedEvent:
+        handle = await self.turn_start(
+            thread_id,
+            inputs,
+            mode=mode,
+            idempotency_key=idempotency_key,
+            output_schema=output_schema,
+        )
+        return await handle.wait()
+
+    async def turn_steer(
+        self,
+        thread_id: str,
+        expected_turn_id: str,
+        inputs: list[InputItem] | str,
+    ) -> bool:
+        normalized_inputs: list[InputItem] = (
+            [TextInput(text=inputs)] if isinstance(inputs, str) else list(inputs)
+        )
+        params = TurnSteerParams(
+            thread_id=thread_id,
+            expected_turn_id=expected_turn_id,
+            input=normalized_inputs,
+        )
+        raw = await self.request("turn/steer", params.model_dump(mode="json"))
+        return TurnSteerResult.model_validate(raw).accepted
 
     async def turn_interrupt(self, thread_id: str, turn_id: str) -> bool:
         params = TurnInterruptParams(thread_id=thread_id, turn_id=turn_id)

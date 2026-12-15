@@ -1,0 +1,8 @@
+[package]
+name = "codex-win-sandbox"
+version = "0.1.0"
+edition = "2021"
+description = "Native Windows OS sandbox helper prototype using pure std + Win32 FFI (Job Objects + Restricted Tokens)"
+publish = false
+
+[dependencies]

@@ -12,6 +12,9 @@ from collections.abc import Awaitable, Callable
 from typing import Any, Protocol
 
 from pydantic import ValidationError
+from websockets.asyncio.client import ClientConnection
+from websockets.asyncio.client import connect as ws_connect
+from websockets.exceptions import ConnectionClosed
 
 from codex_protocol import RequestId, RpcError, RpcNotification, RpcRequest, RpcResponse
 
@@ -349,6 +352,206 @@ class StdioTransport:
                 if stderr_hint:
                     msg = f"{msg}:\n{stderr_hint}"
                 self._fail_pending(ConnectionError(msg))
+
+    def _fail_pending(self, exc: BaseException) -> None:
+        pending = list(self._pending.values())
+        self._pending.clear()
+        for future in pending:
+            if not future.done():
+                future.set_exception(exc)
+
+
+class WebSocketTransport:
+    """Bidirectional JSON-RPC 2.0 transport over an authenticated WebSocket."""
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        token: str = "",
+        request_timeout: float | None = 30.0,
+    ) -> None:
+        self._url = url
+        self._token = token
+        self._request_timeout = request_timeout
+
+        self._notification_handler: NotificationHandler | None = None
+        self._request_handler: RequestHandler | None = None
+        self._ws: ClientConnection | None = None
+        self._reader_task: asyncio.Task[None] | None = None
+        self._server_request_tasks: set[asyncio.Task[None]] = set()
+        self._pending: dict[RequestId, asyncio.Future[RpcResponse]] = {}
+        self._write_lock: asyncio.Lock | None = None
+        self._closed = False
+
+    def set_notification_handler(self, handler: NotificationHandler | None) -> None:
+        self._notification_handler = handler
+
+    def set_request_handler(self, handler: RequestHandler | None) -> None:
+        self._request_handler = handler
+
+    async def connect(self) -> None:
+        if self._ws is not None and not self._closed:
+            return
+        self._closed = False
+        self._write_lock = asyncio.Lock()
+        headers = {"Authorization": f"Bearer {self._token}"} if self._token else None
+        self._ws = await ws_connect(
+            self._url,
+            additional_headers=headers,
+            max_size=_STDIO_STREAM_LIMIT,
+        )
+        self._reader_task = asyncio.create_task(self._read_loop())
+
+    async def close(self) -> None:
+        self._closed = True
+        ws = self._ws
+        reader_task = self._reader_task
+        self._ws = None
+        self._reader_task = None
+
+        if ws is not None:
+            with contextlib.suppress(Exception):
+                await ws.close()
+
+        for task in (reader_task, *list(self._server_request_tasks)):
+            if task is not None:
+                if not task.done():
+                    task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+        self._server_request_tasks.clear()
+        self._fail_pending(ConnectionError("WebSocketTransport closed"))
+
+    async def send_request(
+        self,
+        request: RpcRequest,
+        *,
+        timeout: float | None = None,
+    ) -> RpcResponse:
+        if self._ws is None or self._closed:
+            raise RuntimeError("WebSocketTransport is not connected")
+
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[RpcResponse] = loop.create_future()
+        self._pending[request.id] = future
+
+        try:
+            await self._write_text(request.model_dump_json())
+        except BaseException:
+            self._pending.pop(request.id, None)
+            raise
+
+        effective_timeout = self._request_timeout if timeout is None else timeout
+        try:
+            if effective_timeout is not None:
+                return await asyncio.wait_for(future, timeout=effective_timeout)
+            return await future
+        except BaseException:
+            self._pending.pop(request.id, None)
+            raise
+
+    async def send_notification(self, notification: RpcNotification) -> None:
+        if self._ws is None or self._closed:
+            raise RuntimeError("WebSocketTransport is not connected")
+        await self._write_text(notification.model_dump_json())
+
+    async def _write_text(self, payload: str) -> None:
+        ws = self._ws
+        if ws is None or self._closed:
+            raise RuntimeError("WebSocketTransport is not connected")
+        if self._write_lock is None:
+            self._write_lock = asyncio.Lock()
+        async with self._write_lock:
+            await ws.send(payload)
+
+    def _on_server_request_done(self, task: asyncio.Task[None]) -> None:
+        self._server_request_tasks.discard(task)
+        if not task.cancelled():
+            _ = task.exception()
+
+    async def _handle_server_request(self, request: RpcRequest) -> None:
+        handler = self._request_handler
+        if handler is None:
+            response = RpcResponse(
+                id=request.id,
+                error=RpcError(
+                    code=-32601,
+                    message=f"No handler for server request: {request.method}",
+                ),
+            )
+        else:
+            try:
+                response = await handler(request)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                response = RpcResponse(
+                    id=request.id,
+                    error=RpcError(code=-32603, message=str(exc)),
+                )
+
+        if self._closed:
+            return
+        with contextlib.suppress(RuntimeError, ConnectionClosed, OSError):
+            await self._write_text(response.model_dump_json(exclude_none=True))
+
+    async def _read_loop(self) -> None:
+        ws = self._ws
+        if ws is None:
+            return
+        try:
+            async for raw in ws:
+                text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
+                stripped = text.strip()
+                if not stripped:
+                    continue
+                try:
+                    payload = json.loads(stripped)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+
+                has_id = "id" in payload and payload["id"] is not None
+                has_method = "method" in payload and payload["method"] is not None
+
+                if has_id and has_method:
+                    try:
+                        server_request = RpcRequest.model_validate(payload)
+                    except ValidationError:
+                        continue
+                    task = asyncio.create_task(self._handle_server_request(server_request))
+                    self._server_request_tasks.add(task)
+                    task.add_done_callback(self._on_server_request_done)
+                elif has_id and not has_method:
+                    try:
+                        response = RpcResponse.model_validate(payload)
+                    except ValidationError:
+                        continue
+                    future = self._pending.pop(response.id, None)
+                    if future is not None and not future.done():
+                        future.set_result(response)
+                elif has_method and not has_id:
+                    try:
+                        notification = RpcNotification.model_validate(payload)
+                    except ValidationError:
+                        continue
+                    handler = self._notification_handler
+                    if handler is not None:
+                        with contextlib.suppress(Exception):
+                            await handler(notification)
+        except asyncio.CancelledError:
+            raise
+        except ConnectionClosed as exc:
+            if not self._closed:
+                self._fail_pending(ConnectionError(f"WebSocket connection closed: {exc}"))
+        except Exception as exc:
+            if not self._closed:
+                self._fail_pending(ConnectionError(f"WebSocketTransport read loop failed: {exc}"))
+        finally:
+            if not self._closed:
+                self._fail_pending(ConnectionError("WebSocket connection closed unexpectedly"))
 
     def _fail_pending(self, exc: BaseException) -> None:
         pending = list(self._pending.values())

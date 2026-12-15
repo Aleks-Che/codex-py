@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections import deque
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -22,6 +23,20 @@ from codex_protocol import (
     RpcRequest,
     RpcResponse,
     ServerRequestResolvedEvent,
+    ThreadArchiveParams,
+    ThreadArchiveResult,
+    ThreadCompactParams,
+    ThreadCompactResult,
+    ThreadDeleteParams,
+    ThreadDeleteResult,
+    ThreadForkParams,
+    ThreadForkResult,
+    ThreadListParams,
+    ThreadListResult,
+    ThreadResumeParams,
+    ThreadResumeResult,
+    ThreadRevertParams,
+    ThreadRevertResult,
     ThreadStartParams,
     ThreadStartResult,
     ThreadSubscribeParams,
@@ -30,6 +45,8 @@ from codex_protocol import (
     TurnInterruptResult,
     TurnStartParams,
     TurnStartResult,
+    TurnSteerParams,
+    TurnSteerResult,
     make_server_request_id,
 )
 
@@ -40,6 +57,7 @@ RpcHandler = Callable[[dict[str, Any]], Awaitable[Any]]
 NotificationSink = Callable[[RpcNotification], Awaitable[None]]
 RequestSink = Callable[[RpcRequest], Awaitable[RpcResponse]]
 ApprovalKind = Literal["commandExecution", "fileChange", "permissions", "mcpToolCall"]
+WireMessage = RpcNotification | RpcRequest | RpcResponse
 
 
 def _coerce_approval_kind(kind: str) -> ApprovalKind:
@@ -64,6 +82,158 @@ def _parse_approval_decision(response: RpcResponse) -> ApprovalDecision:
         return ApprovalDecision(raw_decision)
     except ValueError:
         return ApprovalDecision.CANCEL
+
+
+def _extract_delta_key(message: WireMessage) -> tuple[str, str, str, str] | None:
+    """Return ``(thread_id, turn_id, item_id, field)`` if ``message`` is an ItemDeltaEvent."""
+    if not isinstance(message, RpcNotification) or message.method != "event":
+        return None
+    params = message.params
+    if params.get("type") != "item.delta":
+        return None
+    thread_id = params.get("thread_id")
+    turn_id = params.get("turn_id")
+    item_id = params.get("item_id")
+    field = params.get("field")
+    if (
+        isinstance(thread_id, str)
+        and isinstance(turn_id, str)
+        and isinstance(item_id, str)
+        and isinstance(field, str)
+    ):
+        return (thread_id, turn_id, item_id, field)
+    return None
+
+
+def _merge_delta_notifications(
+    previous: RpcNotification,
+    incoming: RpcNotification,
+) -> RpcNotification:
+    merged = dict(previous.params)
+    merged["delta"] = str(merged.get("delta", "")) + str(incoming.params.get("delta", ""))
+    if "seq" in incoming.params:
+        merged["seq"] = incoming.params["seq"]
+    if "timestamp" in incoming.params:
+        merged["timestamp"] = incoming.params["timestamp"]
+    return RpcNotification(method=previous.method, params=merged)
+
+
+class BoundedEventQueue:
+    """Bounded outgoing message queue with backpressure and ItemDeltaEvent coalescing.
+
+    When queue occupancy reaches ``coalesce_threshold``, consecutive ``ItemDeltaEvent``
+    notifications matching the same ``(thread_id, turn_id, item_id, field)`` are merged
+    in place instead of growing memory unboundedly. Non-delta lifecycle events and RPC
+    responses are never dropped; producers asynchronously wait when at ``max_size``.
+    """
+
+    def __init__(
+        self,
+        max_size: int = 1024,
+        *,
+        coalesce_threshold: int | None = None,
+    ) -> None:
+        if max_size < 1:
+            raise ValueError("max_size must be >= 1")
+        self._max_size = max_size
+        self._coalesce_threshold = (
+            coalesce_threshold
+            if coalesce_threshold is not None
+            else max(1, (max_size * 3) // 4)
+        )
+        self._items: deque[WireMessage] = deque()
+        self._closed = False
+        self._coalesced_count = 0
+        self._cond: asyncio.Condition | None = None
+
+    def _get_cond(self) -> asyncio.Condition:
+        if self._cond is None:
+            self._cond = asyncio.Condition()
+        return self._cond
+
+    @property
+    def max_size(self) -> int:
+        return self._max_size
+
+    @property
+    def coalesce_threshold(self) -> int:
+        return self._coalesce_threshold
+
+    @property
+    def coalesced_count(self) -> int:
+        return self._coalesced_count
+
+    @property
+    def qsize(self) -> int:
+        return len(self._items)
+
+    def _try_coalesce_tail(
+        self,
+        item: WireMessage,
+        delta_key: tuple[str, str, str, str] | None,
+    ) -> bool:
+        if delta_key is None or not self._items:
+            return False
+        tail = self._items[-1]
+        if _extract_delta_key(tail) != delta_key:
+            return False
+        if not isinstance(tail, RpcNotification) or not isinstance(item, RpcNotification):
+            return False
+        self._items[-1] = _merge_delta_notifications(tail, item)
+        self._coalesced_count += 1
+        return True
+
+    async def put(self, item: WireMessage) -> bool:
+        """Enqueue a message, coalescing consecutive deltas when near capacity."""
+        cond = self._get_cond()
+        delta_key = _extract_delta_key(item)
+        async with cond:
+            if self._closed:
+                return False
+
+            if len(self._items) >= self._coalesce_threshold and self._try_coalesce_tail(
+                item, delta_key
+            ):
+                cond.notify()
+                return True
+
+            while len(self._items) >= self._max_size and not self._closed:
+                if self._try_coalesce_tail(item, delta_key):
+                    cond.notify()
+                    return True
+                await cond.wait()
+
+            if self._closed:
+                return False
+
+            if len(self._items) >= self._coalesce_threshold and self._try_coalesce_tail(
+                item, delta_key
+            ):
+                cond.notify()
+                return True
+
+            self._items.append(item)
+            cond.notify()
+            return True
+
+    async def get(self) -> WireMessage | None:
+        """Pop the next message in FIFO order, or ``None`` when closed and drained."""
+        cond = self._get_cond()
+        async with cond:
+            while not self._items and not self._closed:
+                await cond.wait()
+            if not self._items:
+                return None
+            item = self._items.popleft()
+            cond.notify_all()
+            return item
+
+    async def close(self) -> None:
+        """Close the queue and wake all waiting producers and consumers."""
+        cond = self._get_cond()
+        async with cond:
+            self._closed = True
+            cond.notify_all()
 
 
 class _ServerApprovalGate:
@@ -221,17 +391,34 @@ class CodexAppServer:
         self._approval_gate = _ServerApprovalGate(self)
         self._initialized = False
         self._turn_tasks: set[asyncio.Task[Turn]] = set()
+        self._known_threads: set[str] = set()
+        self._unsubscribed_threads: set[str] = set()
+        self._sink_delivered_seq: dict[str, int] = {}
+        self._thread_delivery_locks: dict[str, asyncio.Lock] = {}
         self._handlers: dict[str, RpcHandler] = {
             "initialize": self._handle_initialize,
             "thread/start": self._handle_thread_start,
-            "turn/start": self._handle_turn_start,
-            "turn/interrupt": self._handle_turn_interrupt,
+            "thread/resume": self._handle_thread_resume,
+            "thread/fork": self._handle_thread_fork,
+            "thread/revert": self._handle_thread_revert,
+            "thread/list": self._handle_thread_list,
+            "thread/archive": self._handle_thread_archive,
+            "thread/delete": self._handle_thread_delete,
+            "thread/compact/start": self._handle_thread_compact_start,
+            "thread/subscribe": self._handle_thread_subscribe,
             "thread/read_events": self._handle_thread_read_events,
+            "turn/start": self._handle_turn_start,
+            "turn/steer": self._handle_turn_steer,
+            "turn/interrupt": self._handle_turn_interrupt,
         }
 
     @property
     def initialized(self) -> bool:
         return self._initialized
+
+    @property
+    def approval_gate(self) -> _ServerApprovalGate:
+        return self._approval_gate
 
     @property
     def engine(self) -> CodexEngine:
@@ -247,10 +434,23 @@ class CodexAppServer:
     def set_notification_sink(self, sink: NotificationSink | None) -> None:
         """Attach or detach the async sink for server-to-client notifications."""
         self._notification_sink = sink
+        self._sink_delivered_seq.clear()
+        if sink is not None:
+            self._unsubscribed_threads = set(self._known_threads)
+        else:
+            self._unsubscribed_threads.clear()
 
     def set_request_sink(self, sink: RequestSink | None) -> None:
         """Attach or detach the async sink for server-to-client requests."""
         self._request_sink = sink
+
+    def cancel_pending_approvals(self) -> None:
+        """Fail-closed: resolve all pending approval requests with CANCEL."""
+        self._approval_gate.cancel_all_pending()
+
+    def _mark_thread_subscribed(self, thread_id: str) -> None:
+        self._known_threads.add(thread_id)
+        self._unsubscribed_threads.discard(thread_id)
 
     async def handle_request(self, request: RpcRequest) -> RpcResponse:
         handler = self._handlers.get(request.method)
@@ -292,14 +492,33 @@ class CodexAppServer:
         self._turn_tasks.clear()
 
     async def _emit_event(self, event: ProtocolEvent) -> None:
-        sink = self._notification_sink
-        if sink is None:
+        thread_id: str | None = getattr(event, "thread_id", None)
+        if thread_id is None and hasattr(event, "thread"):
+            thread_obj = getattr(event, "thread", None)
+            if thread_obj is not None and hasattr(thread_obj, "id"):
+                thread_id = str(thread_obj.id)
+
+        if thread_id is None:
+            sink = self._notification_sink
+            if sink is None:
+                return
+            await sink(RpcNotification(method="event", params=event.model_dump(mode="json")))
             return
-        notification = RpcNotification(
-            method="event",
-            params=event.model_dump(mode="json"),
-        )
-        await sink(notification)
+
+        lock = self._thread_delivery_locks.setdefault(thread_id, asyncio.Lock())
+        async with lock:
+            self._known_threads.add(thread_id)
+            sink = self._notification_sink
+            if sink is None:
+                return
+            if thread_id in self._unsubscribed_threads:
+                return
+            if event.seq > 0:
+                last_delivered = self._sink_delivered_seq.get(thread_id, 0)
+                if event.seq <= last_delivered:
+                    return
+                self._sink_delivered_seq[thread_id] = event.seq
+            await sink(RpcNotification(method="event", params=event.model_dump(mode="json")))
 
     async def _emit_thread_event(
         self,
@@ -335,20 +554,136 @@ class CodexAppServer:
             approval_policy=parsed.approval_policy,
             on_event=self._emit_event,
         )
+        self._mark_thread_subscribed(thread.id)
         return ThreadStartResult(thread=thread).model_dump(mode="json")
+
+    async def _handle_thread_resume(self, params: dict[str, Any]) -> dict[str, Any]:
+        parsed = ThreadResumeParams.model_validate(params)
+        self._mark_thread_subscribed(parsed.thread_id)
+        thread, unknown_tool_calls, events = await self.engine.resume_thread(
+            parsed.thread_id,
+            include_events=parsed.include_events,
+            on_event=self._emit_event,
+        )
+        return ThreadResumeResult(
+            thread=thread,
+            unknown_tool_calls=unknown_tool_calls,
+            events=[ev.model_dump(mode="json") for ev in events],
+        ).model_dump(mode="json")
+
+    async def _handle_thread_fork(self, params: dict[str, Any]) -> dict[str, Any]:
+        parsed = ThreadForkParams.model_validate(params)
+        thread = await self.engine.fork_thread(
+            parsed.thread_id,
+            up_to_seq=parsed.up_to_seq,
+            title=parsed.title,
+        )
+        self._mark_thread_subscribed(thread.id)
+        return ThreadForkResult(thread=thread).model_dump(mode="json")
+
+    async def _handle_thread_revert(self, params: dict[str, Any]) -> dict[str, Any]:
+        parsed = ThreadRevertParams.model_validate(params)
+        thread = await self.engine.revert_thread(
+            parsed.thread_id,
+            to_seq=parsed.to_seq,
+        )
+        current_delivered = self._sink_delivered_seq.get(parsed.thread_id, 0)
+        if current_delivered > parsed.to_seq:
+            self._sink_delivered_seq[parsed.thread_id] = parsed.to_seq
+        return ThreadRevertResult(
+            thread=thread,
+            reverted_to_seq=parsed.to_seq,
+        ).model_dump(mode="json")
+
+    async def _handle_thread_list(self, params: dict[str, Any]) -> dict[str, Any]:
+        parsed = ThreadListParams.model_validate(params)
+        threads = await self.engine.list_threads(
+            include_archived=parsed.include_archived,
+            query=parsed.query,
+            limit=parsed.limit,
+        )
+        return ThreadListResult(threads=threads).model_dump(mode="json")
+
+    async def _handle_thread_archive(self, params: dict[str, Any]) -> dict[str, Any]:
+        parsed = ThreadArchiveParams.model_validate(params)
+        thread = await self.engine.archive_thread(
+            parsed.thread_id,
+            archived=parsed.archived,
+        )
+        return ThreadArchiveResult(thread=thread).model_dump(mode="json")
+
+    async def _handle_thread_delete(self, params: dict[str, Any]) -> dict[str, Any]:
+        parsed = ThreadDeleteParams.model_validate(params)
+        deleted = await self.engine.delete_thread(parsed.thread_id)
+        if deleted:
+            self._known_threads.discard(parsed.thread_id)
+            self._unsubscribed_threads.discard(parsed.thread_id)
+            self._sink_delivered_seq.pop(parsed.thread_id, None)
+        return ThreadDeleteResult(deleted=deleted).model_dump(mode="json")
+
+    async def _handle_thread_compact_start(self, params: dict[str, Any]) -> dict[str, Any]:
+        parsed = ThreadCompactParams.model_validate(params)
+        self._mark_thread_subscribed(parsed.thread_id)
+        item = await self.engine.compact_thread(
+            parsed.thread_id,
+            on_event=self._emit_event,
+        )
+        return ThreadCompactResult(item=item).model_dump(mode="json")
+
+    async def _handle_thread_subscribe(self, params: dict[str, Any]) -> dict[str, Any]:
+        parsed = ThreadSubscribeParams.model_validate(params)
+        lock = self._thread_delivery_locks.setdefault(parsed.thread_id, asyncio.Lock())
+        async with lock:
+            self._known_threads.add(parsed.thread_id)
+            events = await self.engine.read_events(
+                parsed.thread_id,
+                after_seq=parsed.after_seq,
+            )
+            replayed = 0
+            last_seq = parsed.after_seq
+            sink = self._notification_sink
+            for ev in events:
+                if ev.seq > parsed.after_seq:
+                    if sink is not None:
+                        await sink(
+                            RpcNotification(
+                                method="event",
+                                params=ev.model_dump(mode="json"),
+                            )
+                        )
+                    replayed += 1
+                    if ev.seq > last_seq:
+                        last_seq = ev.seq
+            self._sink_delivered_seq[parsed.thread_id] = max(
+                self._sink_delivered_seq.get(parsed.thread_id, 0),
+                last_seq,
+            )
+            self._unsubscribed_threads.discard(parsed.thread_id)
+        return {"replayed": replayed, "last_seq": last_seq}
 
     async def _handle_turn_start(self, params: dict[str, Any]) -> dict[str, Any]:
         parsed = TurnStartParams.model_validate(params)
+        self._mark_thread_subscribed(parsed.thread_id)
         turn, task = await self.engine.start_turn_task(
             thread_id=parsed.thread_id,
             inputs=parsed.input,
             mode=parsed.mode,
             idempotency_key=parsed.idempotency_key,
+            output_schema=parsed.output_schema,
             on_event=self._emit_event,
         )
         self._turn_tasks.add(task)
         task.add_done_callback(self._on_turn_task_done)
         return TurnStartResult(turn=turn).model_dump(mode="json")
+
+    async def _handle_turn_steer(self, params: dict[str, Any]) -> dict[str, Any]:
+        parsed = TurnSteerParams.model_validate(params)
+        accepted = await self.engine.steer_turn(
+            parsed.thread_id,
+            parsed.expected_turn_id,
+            parsed.input,
+        )
+        return TurnSteerResult(accepted=accepted).model_dump(mode="json")
 
     async def _handle_turn_interrupt(self, params: dict[str, Any]) -> dict[str, Any]:
         parsed = TurnInterruptParams.model_validate(params)

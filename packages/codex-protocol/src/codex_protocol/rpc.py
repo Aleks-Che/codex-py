@@ -6,7 +6,13 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from codex_protocol.items import InputItem, Thread, Turn, WorkMode
+from codex_protocol.items import (
+    ContextCompactionItem,
+    InputItem,
+    Thread,
+    Turn,
+    WorkMode,
+)
 from codex_protocol.security import ApprovalPolicy
 
 PROTOCOL_VERSION = "2.0.0"
@@ -133,12 +139,27 @@ class TurnStartParams(BaseModel):
     input: list[InputItem]
     mode: WorkMode = WorkMode.DEFAULT
     idempotency_key: str | None = None
+    output_schema: dict[str, Any] | None = None
 
 
 class TurnStartResult(BaseModel):
     """Response for `turn/start` (returns immediately once queued/running)."""
 
     turn: Turn
+
+
+class TurnSteerParams(BaseModel):
+    """Parameters for `turn/steer` (applied strictly at iteration boundaries)."""
+
+    thread_id: str
+    expected_turn_id: str
+    input: list[InputItem]
+
+
+class TurnSteerResult(BaseModel):
+    """Response for `turn/steer`."""
+
+    accepted: bool
 
 
 class TurnInterruptParams(BaseModel):
@@ -152,6 +173,100 @@ class TurnInterruptResult(BaseModel):
     """Response for `turn/interrupt`."""
 
     interrupted: bool
+
+
+class ThreadResumeParams(BaseModel):
+    """Parameters for `thread/resume`."""
+
+    thread_id: str
+    include_events: bool = False
+
+
+class ThreadResumeResult(BaseModel):
+    """Response for `thread/resume`, reporting any crash-interrupted `unknown` tool calls."""
+
+    thread: Thread
+    unknown_tool_calls: list[str] = Field(default_factory=list)
+    events: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class ThreadForkParams(BaseModel):
+    """Parameters for `thread/fork` (strict copy matrix: history only, no allowlists/in-flight)."""
+
+    thread_id: str
+    up_to_seq: int | None = None
+    title: str | None = None
+
+
+class ThreadForkResult(BaseModel):
+    """Response for `thread/fork`."""
+
+    thread: Thread
+
+
+class ThreadRevertParams(BaseModel):
+    """Parameters for `thread/revert` (conversation history only; never touches workspace files)."""
+
+    thread_id: str
+    to_seq: int
+
+
+class ThreadRevertResult(BaseModel):
+    """Response for `thread/revert`."""
+
+    thread: Thread
+    reverted_to_seq: int
+
+
+class ThreadListParams(BaseModel):
+    """Parameters for `thread/list`."""
+
+    include_archived: bool = False
+    query: str | None = None
+    limit: int = 50
+
+
+class ThreadListResult(BaseModel):
+    """Response for `thread/list`."""
+
+    threads: list[Thread] = Field(default_factory=list)
+
+
+class ThreadArchiveParams(BaseModel):
+    """Parameters for `thread/archive`."""
+
+    thread_id: str
+    archived: bool = True
+
+
+class ThreadArchiveResult(BaseModel):
+    """Response for `thread/archive`."""
+
+    thread: Thread
+
+
+class ThreadDeleteParams(BaseModel):
+    """Parameters for `thread/delete`."""
+
+    thread_id: str
+
+
+class ThreadDeleteResult(BaseModel):
+    """Response for `thread/delete`."""
+
+    deleted: bool
+
+
+class ThreadCompactParams(BaseModel):
+    """Parameters for `thread/compact/start`."""
+
+    thread_id: str
+
+
+class ThreadCompactResult(BaseModel):
+    """Response for `thread/compact/start`."""
+
+    item: ContextCompactionItem
 
 
 class ThreadSubscribeParams(BaseModel):

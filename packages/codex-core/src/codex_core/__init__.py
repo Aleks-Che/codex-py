@@ -1,5 +1,10 @@
 """codex-core: pure async Python agent engine."""
 
+from codex_core.compaction import (
+    ContextCompactor,
+    estimate_messages_tokens,
+    estimate_tokens,
+)
 from codex_core.config_loader import (
     ConfigLoadResult,
     deep_merge,
@@ -41,6 +46,7 @@ from codex_core.security import (
     PolicyApprovalGate,
     build_sanitized_env,
 )
+from codex_core.sqlite_index import SqliteThreadIndex
 from codex_core.tools import (
     ApplyPatchTool,
     GrepSearchTool,
@@ -57,6 +63,7 @@ __all__ = [
     "CodexEngine",
     "CommandResult",
     "ConfigLoadResult",
+    "ContextCompactor",
     "EventCallback",
     "FakeModelProvider",
     "GrepSearchTool",
@@ -74,6 +81,7 @@ __all__ = [
     "ReadFileTool",
     "RunCommandTool",
     "SessionStore",
+    "SqliteThreadIndex",
     "Tool",
     "ToolRegistry",
     "ToolResult",
@@ -81,6 +89,8 @@ __all__ = [
     "build_sanitized_env",
     "create_provider",
     "deep_merge",
+    "estimate_messages_tokens",
+    "estimate_tokens",
     "find_project_root",
     "get_codex_home",
     "get_sessions_dir",

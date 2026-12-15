@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import os
 import sys
+import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 from typing import IO
@@ -85,6 +86,31 @@ class JsonlRolloutStore:
             handle.flush()
             if fsync:
                 os.fsync(handle.fileno())
+
+    def _replace_events_sync(self, path: Path, payload: bytes) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_fd, tmp_name = tempfile.mkstemp(
+            dir=path.parent,
+            prefix=f".{path.stem}.",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(tmp_fd, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+            raise
+
+    def _unlink_sync(self, path: Path) -> bool:
+        if not path.exists():
+            return False
+        path.unlink()
+        return True
 
     def _read_events_sync(self, path: Path, after_seq: int) -> list[ProtocolEvent]:
         if not path.exists():
@@ -185,6 +211,45 @@ class JsonlRolloutStore:
         ]
         threads.sort(key=lambda t: t.updated_at, reverse=True)
         return threads
+
+    async def replace_events(self, thread_id: str, events: list[ProtocolEvent]) -> None:
+        """Atomically replace a thread's JSONL rollout (temp + fsync + os.replace)."""
+        path = self.rollout_path(thread_id)
+        payload = "".join(ev.model_dump_json() + "\n" for ev in events).encode("utf-8")
+
+        async with self._get_lock(thread_id):
+            await asyncio.to_thread(self._replace_events_sync, path, payload)
+
+            reconstructed: Thread | None = None
+            max_seq = 0
+            for ev in events:
+                if ev.seq > max_seq:
+                    max_seq = ev.seq
+                if isinstance(ev, ThreadStartedEvent) and reconstructed is None:
+                    reconstructed = ev.thread.model_copy(deep=True)
+
+            if reconstructed is not None:
+                existing = self._threads.get(thread_id)
+                if existing is not None:
+                    reconstructed.archived = existing.archived
+                reconstructed.last_seq = max_seq
+                reconstructed.updated_at = events[-1].timestamp
+                self._threads[thread_id] = reconstructed
+            else:
+                self._threads.pop(thread_id, None)
+
+    async def delete_thread(self, thread_id: str) -> bool:
+        """Remove a thread's rollout file and in-memory cache entries."""
+        path = self.rollout_path(thread_id)
+        async with self._get_lock(thread_id):
+            existed_on_disk = await asyncio.to_thread(self._unlink_sync, path)
+            removed_cache = self._threads.pop(thread_id, None) is not None
+            stale_turn_ids = [
+                turn_id for turn_id, turn in self._turns.items() if turn.thread_id == thread_id
+            ]
+            for turn_id in stale_turn_ids:
+                self._turns.pop(turn_id, None)
+            return existed_on_disk or removed_cache
 
     async def save_turn(self, turn: Turn) -> None:
         """Record turn metadata in memory (turn events are already persisted in JSONL)."""

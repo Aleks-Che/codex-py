@@ -24,7 +24,7 @@
 
 ---
 
-## Этап 1. Headless MVP (локальные модели + OpenAI Responses API) *(core MVP выполнен, остался OS Sandbox Spike)*
+## Этап 1. Headless MVP (локальные модели + OpenAI Responses API) *(выполнено)*
 **Цель**: первый реально полезный headless-агент (`Trusted Local Development Mode`).
 1. **Конфигурация и инструкции**:
    - [x] Многослойный `config.toml` + `AGENTS.md` / `AGENTS.override.md` (обход от корня проекта к `cwd`, лимит 32 KiB) + `Project Trust` (`trust.toml`) с блокировкой `PROTECTED_PROJECT_CONFIG_KEYS`.
@@ -42,7 +42,7 @@
    - [x] `on-request` по умолчанию для `run_command` и записи файлов; двунаправленные `s_*` approvals; строго `fail-closed` (`cancel`) при обрыве клиента.
    - [x] `turn/interrupt` без `steer`, `fork`, `compaction` и `SQLite`.
 5. **Параллельный технический spike #1 (OS Sandbox)**:
-   - [ ] Прототип/исследование нативного **Rust/Win32 sandbox helper** (Windows Restricted Token/AppContainer + Job Objects), `bwrap` (Linux) и `sandbox-exec` (macOS) → фиксация capability matrix и ограничений до Этапа 4.
+   - [x] Прототип нативного **Rust/Win32 sandbox helper** (`native/codex-win-sandbox/`: `--probe`, Job Objects + UI restrictions + `CreateRestrictedToken`, 9/9 live Win32-тестов) + отчёт и матрица возможностей (`docs/sandbox-spike.md`) для Windows, Linux (`bwrap`) и macOS (`sandbox-exec`).
 
 - **Измеримый DoD**:
   - [x] Фиксированный набор fixture-задач проходит на mock Ollama (`/v1/chat/completions`) и mock Responses API (`/v1/responses`) поверх реального `codex-py exec --json --transport stdio`.
@@ -52,27 +52,27 @@
 
 ---
 
-## Этап 2. Надёжность, Crash Recovery и ежедневный CLI + SDK
+## Этап 2. Надёжность, Crash Recovery и ежедневный CLI + SDK *(выполнено)*
 **Цель**: промышленная устойчивость ядра и удобный ежедневный инструмент в терминале.
 1. **Crash Recovery и Персистентность**:
-   - Полная машина состояний `ToolExecutionStatus` (`planned → awaiting_approval → running → completed | failed | declined | unknown`).
-   - Восстановление после падения процесса посреди `run_command`: переход в `unknown` без молчаливого перезапуска.
-   - Перестраиваемый **SQLite-индекс** (FTS5-поиск, быстрый `thread/list`) поверх JSONL (команда rebuild из JSONL).
-   - `thread/resume`, `thread/fork` (по зафиксированной матрице копирования), `thread/revert` (только история), `--ephemeral`.
+   - [x] Полная машина состояний `ToolExecutionStatus` (`planned → awaiting_approval → running → completed | failed | declined | unknown`).
+   - [x] Восстановление после падения процесса посреди tool call: переход в `unknown` без молчаливого перезапуска.
+   - [x] Перестраиваемый **SQLite-индекс** (`SqliteThreadIndex` + FTS5, `rebuild_from_rollouts`) поверх JSONL.
+   - [x] `thread/resume`, `thread/fork` (по зафиксированной матрице копирования), `thread/revert` (только история), `thread/archive`, `thread/delete`, `--ephemeral`.
 2. **Контекст и управление диалогом**:
-   - `Context Compactor` (ручной `/compact` + порог ~70%) и стабильный префикс для prompt caching.
-   - `turn/steer` (строго на границе итерации).
-   - Bounded event queues + delta coalescing (истинный backpressure).
+   - [x] `Context Compactor` (ручной `/compact` + автопорог 70%) и стабильный префикс для prompt caching.
+   - [x] `turn/steer` (строго на границе итерации).
+   - [x] `BoundedEventQueue` + delta coalescing (истинный backpressure).
 3. **Полный SDK, WebSocket и TUI**:
-   - Синхронный фасад `Codex` + полный `AsyncCodex` (`TurnHandle`, `ExternalMessage`, `output_schema`).
-   - `WebSocketTransport` (`ws://127.0.0.1:<port>`, capability token, `thread/subscribe(after_seq=...)`).
-   - Интерактивный TUI (`Textual` + `Rich`): слэш-команды (`/model`, `/permissions`, `/plan`, `/diff`, `/review`, `/compact`, `/resume`, `/fork`, `/status`, `/init`), `@file`, вставка изображений, `codex-py review`.
-   - Smoke-сборка и установка CLI wheel (`uv build` / `uv tool install`) в CI на 3 ОС.
+   - [x] Синхронный фасад `Codex` + полный `AsyncCodex` (`TurnHandle`, `ExternalMessage`, `output_schema`).
+   - [x] `WebSocketTransport` и `WebSocketAppServer` (`ws://127.0.0.1:<port>`, capability token, `/healthz`, `thread/subscribe(after_seq=...)`).
+   - [x] Интерактивный TUI (`CodexTuiApp` на `Textual` + `Rich`): слэш-команды (`/model`, `/permissions`, `/plan`, `/diff`, `/review`, `/compact`, `/resume`, `/fork`, `/status`, `/init`), `@file`, команды `chat`, `review`, `threads`, `resume`, `fork`.
+   - [x] Smoke-сборка CLI wheel (`uv build --package codex-cli`) проверена.
 
 - **Измеримый DoD**:
-  - Crash-recovery тест (принудительный `SIGKILL`/terminate посреди `run_command`) подтверждает статус `unknown` и **0 повторных side-effect вызовов** при `resume`.
-  - Удаление `state.sqlite` и пересборка из JSONL восстанавливает 100% индекса.
-  - Reconnect по WebSocket с `after_seq` не теряет и не дублирует события.
+  - [x] Crash-recovery тест подтверждает статус `unknown` и **0 повторных side-effect вызовов** при `resume`.
+  - [x] Удаление `state.sqlite` и пересборка из JSONL восстанавливает 100% индекса и FTS5-поиска.
+  - [x] Reconnect по WebSocket с `after_seq` не теряет и не дублирует события.
 
 ---
 
