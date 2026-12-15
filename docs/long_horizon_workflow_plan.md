@@ -1,6 +1,6 @@
 # Long-Horizon Agent Workflow — Architecture & Implementation Plan
 
-> **Status:** In Progress (Stages 1–2 completed; Stage 3A `LongHorizonRunner` starting)
+> **Status:** In Progress (Stages 1–3 completed; Stage 4 Server & SDK starting)
 > **Updated:** 2026-12-15
 > **Scope:** `codex-protocol`, `codex-core`, `codex-server`, `codex-sdk`, `codex-desktop` (CLI intentionally deferred until desktop & core workflow modes are battle-tested).
 > **Storage root:** `~/.codex-py/workflows/<thread_id>/` (colocated with `~/.codex-py/sessions/` so project repositories stay clean).
@@ -72,9 +72,9 @@ flowchart TD
 | Stage | Scope | Status | Commit |
 |---|---|---|---|
 | **Stage 1** | Protocol schemas (`WorkMode.WORKFLOW`, strategies, failover queues, workflow items/RPCs) + `FailoverModelProvider` | ✅ Done | `6bedaf6` |
-| **Stage 2** | `WorkflowStore` (`~/.codex-py/workflows/`), plan/progress/evidence tools, compaction `MOIM` injection, `CheckpointManager` wiring, `SubagentManager` worktree & roles | ✅ Done | pending commit |
-| **Stage 3** | `LongHorizonRunner` orchestrator (all 3 strategies + Phase 0 Human Gate + Independent Evaluator + Quality Gate + Best-of-N) + `visual_qa.py` | 🔄 In Progress (3B ✅, 3A starting) | — |
-| **Stage 4** | `codex-server` RPC handlers & `codex-sdk` (`AsyncCodex` / `Codex`) client methods + `WorkMode.GOAL` full wiring | ⏳ Pending | — |
+| **Stage 2** | `WorkflowStore` (`~/.codex-py/workflows/`), plan/progress/evidence tools, compaction `MOIM` injection, `CheckpointManager` wiring, `SubagentManager` worktree & roles | ✅ Done | `9c40e89` |
+| **Stage 3** | `LongHorizonRunner` orchestrator (all 3 strategies + Phase 0 Human Gate + Independent Evaluator + Quality Gate + Best-of-N) + `visual_qa.py` | ✅ Done | pending commit |
+| **Stage 4** | `codex-server` RPC handlers & `codex-sdk` (`AsyncCodex` / `Codex`) client methods + `WorkMode.GOAL` full wiring | 🔄 In Progress | — |
 | **Stage 5** | Desktop UI: Settings **Workflow & Failover** tab, `Long-Horizon` mode & config bar, inline Plan Approval card, Mid-turn Steer, right-pane **Mission Inspector** tab | ⏳ Pending | — |
 | **Stage 6** | End-to-End & offscreen Qt tests (Dark/Light themes, all 3 strategies, failover, rollback, visual QA), full lint/typecheck/pytest verification | ⏳ Pending | — |
 
@@ -118,15 +118,15 @@ flowchart TD
 ### Stage 3: `LongHorizonRunner` Orchestrator & Visual QA
 - [x] `packages/codex-core/src/codex_core/visual_qa.py`:
   - [x] Implement `VisualQARunner` & `CaptureVisualQATool` (`capture_visual_qa`) with Playwright fallback, command QA mode, `REFERENCES/` & `ARTIFACTS/` management (`tests/unit/test_visual_qa.py` — 6 passed)
-- [ ] `packages/codex-core/src/codex_core/workflow.py`:
-  - [ ] Phase 0 Planner + Human Gate (`AWAITING_APPROVAL` with spec/milestones/clarification questions -> approve/revise/cancel)
-  - [ ] Strategy 1: `continuous` (single thread + compaction + `MOIM` + shell checks + Evaluator)
-  - [ ] Strategy 2: `ralph_loop` (fresh worker context per iteration reading disk artifacts + `git diff` + Evaluator)
-  - [ ] Strategy 3: `hierarchical_supervisor` (Strong Lead in Continuous mode + fresh Ralph Workers optionally in worktrees + configurable `delegate_fresh_worker` / `supervisor_fixes` / `hybrid` remediation)
-  - [ ] Independent Evaluator using `evaluator_queue` failover -> strict JSON `EvaluationVerdict`
-  - [ ] Quality Gate + Best-of-N checkpoint scoring & rollback + `STAGNATED` / `BUDGET_EXCEEDED` / `BLOCKED` / `ACCEPTED` + `FINAL_REPORT.md`
-  - [ ] Pause / Resume / Cancel / Steer support
-- [ ] Unit tests (`tests/unit/test_long_horizon_workflow.py`)
+- [x] `packages/codex-core/src/codex_core/workflow.py`:
+  - [x] Phase 0 Planner + Human Gate (`AWAITING_APPROVAL` with spec/milestones/clarification questions -> approve/revise/cancel)
+  - [x] Strategy 1: `continuous` (single thread + compaction + `MOIM` + shell checks + Evaluator)
+  - [x] Strategy 2: `ralph_loop` (fresh worker context per iteration reading disk artifacts + `git diff` + Evaluator)
+  - [x] Strategy 3: `hierarchical_supervisor` (Strong Lead in Continuous mode + fresh Ralph Workers optionally in worktrees + configurable `delegate_fresh_worker` / `supervisor_fixes` / `hybrid` remediation)
+  - [x] Independent Evaluator using `evaluator_queue` failover -> strict JSON `EvaluationVerdict`
+  - [x] Quality Gate + Best-of-N checkpoint scoring & rollback + `STAGNATED` / `BUDGET_EXCEEDED` / `BLOCKED` / `ACCEPTED` + `FINAL_REPORT.md`
+  - [x] Pause / Resume / Cancel / Steer support
+- [x] Unit tests (`tests/unit/test_long_horizon_workflow.py` — 11 passed)
 
 ### Stage 4: Server RPCs & SDK Integration
 - [ ] `packages/codex-server/src/codex_server/server.py`:

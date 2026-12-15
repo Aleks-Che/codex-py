@@ -20,6 +20,7 @@ from uuid import uuid4
 
 if TYPE_CHECKING:
     from codex_core.subagents import SubagentManager
+    from codex_core.workflow import LongHorizonRunner
 
 from codex_core.checkpoints import CheckpointManager, RestoreResult
 from codex_core.compaction import (
@@ -103,6 +104,7 @@ from codex_protocol import (
     TurnStartedEvent,
     TurnStatus,
     UserMessageItem,
+    WorkflowConfig,
     WorkMode,
 )
 
@@ -634,6 +636,7 @@ class CodexEngine:
         visual_qa: VisualQARunner | None = None,
     ) -> None:
         self._explicit_provider: ModelProvider | None = provider
+        self._has_custom_provider_factory: bool = provider_factory is not None
         self._provider_factory: ProviderFactory = provider_factory or create_provider
         self._store: JsonlRolloutStore = store if store is not None else JsonlRolloutStore()
         self._index: SqliteThreadIndex | None = (
@@ -695,6 +698,7 @@ class CodexEngine:
         self._thread_emit_locks: dict[str, asyncio.Lock] = {}
         self._subagent_depths: dict[str, int] = {}
         self._subagents: SubagentManager | None = None
+        self._workflow_runner: LongHorizonRunner | None = None
 
         for workflow_tool in (
             UpdatePlanTool(self._workflow_store, _CURRENT_THREAD_ID.get),
@@ -730,6 +734,15 @@ class CodexEngine:
     def workflow_store(self) -> WorkflowStore:
         """Return the durable file-backed workflow store for long-horizon tasks."""
         return self._workflow_store
+
+    @property
+    def workflow_runner(self) -> LongHorizonRunner:
+        """Return the lazily created ``LongHorizonRunner`` for ``WorkMode.WORKFLOW``."""
+        if self._workflow_runner is None:
+            from codex_core.workflow import LongHorizonRunner
+
+            self._workflow_runner = LongHorizonRunner(self, store=self._workflow_store)
+        return self._workflow_runner
 
     @property
     def checkpoint_manager(self) -> CheckpointManager | None:
@@ -849,9 +862,10 @@ class CodexEngine:
         queue: Sequence[ModelQueueEntry] | None = None,
         on_event: EventCallback | None = None,
         turn_id: str | None = None,
+        on_failover: Callable[[FailoverEvent], Awaitable[None] | None] | None = None,
     ) -> tuple[ModelProvider, str, ReasoningEffort | None]:
         """Resolve a single or failover ``ModelProvider`` for a prioritized model queue."""
-        if self._explicit_provider is not None:
+        if self._explicit_provider is not None and not self._has_custom_provider_factory:
             return self._explicit_provider, primary_model, primary_effort
 
         fallback_queue = queue if queue is not None else cfg.model_failover_queue
@@ -878,6 +892,10 @@ class CodexEngine:
                     ),
                     on_event=on_event,
                 )
+                if on_failover is not None:
+                    res = on_failover(ev)
+                    if inspect.isawaitable(res):
+                        await res
 
             failover_provider = FailoverModelProvider(
                 effective,
@@ -1794,6 +1812,7 @@ class CodexEngine:
         max_goal_rounds: int = 3,
         workflow_id: str | None = None,
         phase: str | None = None,
+        workflow_config: WorkflowConfig | None = None,
         on_event: EventCallback | None = None,
     ) -> tuple[Turn, asyncio.Task[Turn]]:
         """Start a turn in a background ``asyncio.Task`` and immediately return ``(turn, task)``."""
@@ -1882,6 +1901,7 @@ class CodexEngine:
                 output_schema=output_schema,
                 goal_verify_command=goal_verify_command,
                 max_goal_rounds=max_goal_rounds,
+                workflow_config=workflow_config,
                 on_event=on_event,
             ),
             name=f"codex-turn-{turn.id}",
@@ -1904,6 +1924,7 @@ class CodexEngine:
         max_goal_rounds: int = 3,
         workflow_id: str | None = None,
         phase: str | None = None,
+        workflow_config: WorkflowConfig | None = None,
         on_event: EventCallback | None = None,
     ) -> Turn:
         """Run a full turn to completion and return the resulting ``Turn``."""
@@ -1920,6 +1941,7 @@ class CodexEngine:
             max_goal_rounds=max_goal_rounds,
             workflow_id=workflow_id,
             phase=phase,
+            workflow_config=workflow_config,
             on_event=on_event,
         )
         return await task
@@ -1940,6 +1962,12 @@ class CodexEngine:
                     task = cand_task
                     break
             if fallback_key is None or task is None:
+                if (
+                    self._workflow_runner is not None
+                    and self._workflow_runner.is_running(thread_id)
+                ):
+                    await self._workflow_runner.pause(thread_id)
+                    return True
                 return False
             key = fallback_key
 
@@ -2387,6 +2415,7 @@ class CodexEngine:
         output_schema: dict[str, Any] | None = None,
         goal_verify_command: str | None = None,
         max_goal_rounds: int = 3,
+        workflow_config: WorkflowConfig | None = None,
         on_event: EventCallback | None,
     ) -> Turn:
         key = (thread.id, turn.id)
@@ -2412,6 +2441,87 @@ class CodexEngine:
 
         try:
             messages, cfg, thread_approval_policy = await self._ensure_thread_state(thread)
+
+            if turn.mode == WorkMode.WORKFLOW:
+                await self._emit(
+                    thread,
+                    TurnStartedEvent(
+                        thread_id=thread.id,
+                        turn_id=turn.id,
+                        task_id=turn.task_id,
+                        is_continuation=turn.is_continuation,
+                        idempotency_key=turn.idempotency_key,
+                    ),
+                    fsync=True,
+                    on_event=on_event,
+                )
+
+                rendered_wf_text = _render_inputs(inputs)
+                if not _is_empty_resume_inputs(inputs, rendered_wf_text):
+                    user_item = UserMessageItem(
+                        content=list(inputs),
+                        status=ItemStatus.IN_PROGRESS,
+                    )
+                    await self._emit(
+                        thread,
+                        ItemStartedEvent(
+                            thread_id=thread.id,
+                            turn_id=turn.id,
+                            item=user_item.model_copy(deep=True),
+                        ),
+                        on_event=on_event,
+                    )
+                    user_item.status = ItemStatus.COMPLETED
+                    turn.items.append(user_item)
+                    await self._emit(
+                        thread,
+                        ItemCompletedEvent(
+                            thread_id=thread.id,
+                            turn_id=turn.id,
+                            item=user_item.model_copy(deep=True),
+                        ),
+                        on_event=on_event,
+                    )
+                    messages.append({"role": "user", "content": rendered_wf_text})
+
+                final_response = await self.workflow_runner.run_from_turn(
+                    thread=thread,
+                    turn=turn,
+                    inputs=inputs,
+                    workflow_config=workflow_config,
+                    on_event=on_event,
+                )
+                if final_response:
+                    messages.append({"role": "assistant", "content": final_response})
+
+                elapsed_seconds, avg_tps = _compute_turn_metrics()
+                turn.usage = total_usage
+                turn.duration_seconds = elapsed_seconds
+                turn.tokens_per_second = avg_tps
+                turn.status = TurnStatus.COMPLETED
+                turn.completed_at = _utcnow()
+                self._thread_open_task_id.pop(thread.id, None)
+                self._thread_open_task_prompt.pop(thread.id, None)
+                await self._store.save_turn(turn)
+                self._active_turns.pop(key, None)
+                self._active_turn_meta.pop(key, None)
+                self._pending_steers.pop(key, None)
+                await self._emit(
+                    thread,
+                    TurnCompletedEvent(
+                        thread_id=thread.id,
+                        turn_id=turn.id,
+                        status=TurnStatus.COMPLETED,
+                        final_response=final_response,
+                        usage=total_usage.model_copy(deep=True),
+                        duration_seconds=elapsed_seconds,
+                        tokens_per_second=avg_tps,
+                    ),
+                    fsync=True,
+                    on_event=on_event,
+                )
+                return turn
+
             provider, active_model, active_effort = self.resolve_provider_for_queue(
                 thread,
                 cfg,
@@ -2427,7 +2537,7 @@ class CodexEngine:
                 else thread.provider
             )
 
-            if turn.mode in {WorkMode.GOAL, WorkMode.WORKFLOW} and cfg.workflow.auto_checkpoint:
+            if turn.mode == WorkMode.GOAL and cfg.workflow.auto_checkpoint:
                 cp_id = await self.create_checkpoint(
                     thread.id,
                     label=f"{turn.mode.value}:{turn.id}",

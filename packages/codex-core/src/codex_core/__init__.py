@@ -39,6 +39,12 @@ from codex_core.execpolicy import (
     parse_rules_file,
     split_shell_chain,
 )
+from codex_core.failover import (
+    FailoverEvent,
+    FailoverModelProvider,
+    build_effective_queue,
+    is_failover_eligible_error,
+)
 from codex_core.fake_provider import FakeModelProvider
 from codex_core.git_commit import (
     COMMIT_LANGUAGES,
@@ -92,6 +98,7 @@ from codex_core.paths import (
     get_codex_home,
     get_sessions_dir,
     get_state_db_path,
+    get_workflows_dir,
     get_worktrees_dir,
 )
 from codex_core.permissions import (
@@ -176,6 +183,18 @@ from codex_core.tools import (
     ToolRegistry,
     WriteFileTool,
 )
+from codex_core.visual_qa import (
+    CaptureVisualQATool,
+    VisualQAResult,
+    VisualQARunner,
+)
+from codex_core.workflow import LongHorizonRunner
+from codex_core.workflow_store import (
+    RecordEvidenceTool,
+    UpdatePlanTool,
+    UpdateProgressTool,
+    WorkflowStore,
+)
 from codex_core.worktrees import (
     HandoffResult,
     WorktreeError,
@@ -196,6 +215,7 @@ __all__ = [
     "ApprovalGate",
     "AutoReviewGate",
     "BuiltinSkillSpec",
+    "CaptureVisualQATool",
     "CheckpointManager",
     "CheckpointRecord",
     "CloseAgentTool",
@@ -211,6 +231,8 @@ __all__ = [
     "ExecPolicyEngine",
     "ExecPolicyRule",
     "ExecPolicyVerdict",
+    "FailoverEvent",
+    "FailoverModelProvider",
     "FakeModelProvider",
     "GitCommitError",
     "GitDiffSnapshot",
@@ -231,6 +253,7 @@ __all__ = [
     "LoadedInstructions",
     "LoadedSkill",
     "LocalNetworkProxy",
+    "LongHorizonRunner",
     "MacOSSeatbeltSandboxBackend",
     "McpApprovalMode",
     "McpClientManager",
@@ -253,6 +276,7 @@ __all__ = [
     "ProviderError",
     "ProviderProbeResult",
     "ReadFileTool",
+    "RecordEvidenceTool",
     "RestoreResult",
     "RunCommandTool",
     "SandboxBackend",
@@ -271,8 +295,13 @@ __all__ = [
     "Tool",
     "ToolRegistry",
     "ToolResult",
+    "UpdatePlanTool",
+    "UpdateProgressTool",
+    "VisualQAResult",
+    "VisualQARunner",
     "WaitAgentTool",
     "WindowsRustSandboxBackend",
+    "WorkflowStore",
     "WorkspaceGitFile",
     "WorktreeError",
     "WorktreeInfo",
@@ -280,6 +309,7 @@ __all__ = [
     "WriteFileTool",
     "apply_branch_tag",
     "build_commit_system_prompt",
+    "build_effective_queue",
     "build_multi_agent_instructions",
     "build_sanitized_env",
     "build_skills_index_prompt",
@@ -300,9 +330,11 @@ __all__ = [
     "get_codex_home",
     "get_sessions_dir",
     "get_state_db_path",
+    "get_workflows_dir",
     "get_worktrees_dir",
     "has_api_key",
     "is_diff_header_line",
+    "is_failover_eligible_error",
     "is_git_repository",
     "is_project_trusted",
     "is_retryable_stream_error",
