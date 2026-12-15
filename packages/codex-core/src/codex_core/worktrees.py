@@ -37,6 +37,7 @@ class WorktreeInfo:
     base_ref: str
     head_sha: str
     created_at: datetime
+    owner_thread_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -74,6 +75,26 @@ def _force_rmtree(root: Path) -> None:
             with contextlib.suppress(OSError):
                 os.chmod(target, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
     shutil.rmtree(root, ignore_errors=True)
+
+
+def _hardened_git_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Scrub GIT_* overrides and disable LFS smudge/prompts (matching official codex-main)."""
+    source = base_env if base_env is not None else dict(os.environ)
+    cleaned = {k: v for k, v in source.items() if not k.upper().startswith("GIT_")}
+    cleaned["GIT_TERMINAL_PROMPT"] = "0"
+    cleaned["GIT_LFS_SKIP_SMUDGE"] = "1"
+    return cleaned
+
+
+def _hardened_git_config_args() -> tuple[str, ...]:
+    """Disable repository hooks and fsmonitor during worktree creation/population."""
+    null_dev = "NUL" if os.name == "nt" else "/dev/null"
+    return (
+        "-c",
+        f"core.hooksPath={null_dev}",
+        "-c",
+        "core.fsmonitor=false",
+    )
 
 
 def _sha256_file(path: Path) -> str:
@@ -160,12 +181,50 @@ class WorktreeManager:
             "base_ref": info.base_ref,
             "head_sha": info.head_sha,
             "created_at": info.created_at.isoformat(),
+            "owner_thread_id": info.owner_thread_id,
             "copied_untracked_hashes": copied_untracked_hashes,
         }
         self._meta_path(info.id).write_text(
             json.dumps(payload, indent=2, sort_keys=True),
             encoding="utf-8",
         )
+
+    async def is_git_repo(self, path: Path) -> bool:
+        """Return True if ``path`` resides inside a valid git repository."""
+        try:
+            await self._resolve_repo_root(path)
+            return True
+        except WorktreeError:
+            return False
+
+    def bind_thread(self, worktree_id_or_path: str | Path, thread_id: str) -> bool:
+        """Bind an owner ``thread_id`` to a managed worktree's metadata."""
+        wt_id = (
+            worktree_id_or_path.name
+            if isinstance(worktree_id_or_path, Path)
+            else Path(worktree_id_or_path).name
+        )
+        meta = self._read_metadata(wt_id)
+        if meta is None:
+            return False
+        meta["owner_thread_id"] = thread_id
+        self._meta_dir.mkdir(parents=True, exist_ok=True)
+        self._meta_path(wt_id).write_text(
+            json.dumps(meta, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        return True
+
+    def get_repo_root_for_worktree(self, worktree_path: str | Path) -> Path | None:
+        """Look up the originating repository root for a managed worktree path."""
+        wt_path = Path(worktree_path).resolve(strict=False)
+        meta = self._read_metadata(wt_path.name)
+        if meta is None:
+            return None
+        raw_root = meta.get("repo_root")
+        if isinstance(raw_root, str) and raw_root.strip():
+            return Path(raw_root).resolve(strict=False)
+        return None
 
     def _read_metadata(self, wt_id: str) -> dict[str, Any] | None:
         meta_file = self._meta_path(wt_id)
@@ -289,13 +348,16 @@ class WorktreeManager:
         if wt_path.exists():
             raise WorktreeError(f"Worktree path already exists: {wt_path}")
 
+        hardened_env = _hardened_git_env()
         code, _, stderr = await self._run_git(
+            *_hardened_git_config_args(),
             "worktree",
             "add",
             "--detach",
             str(wt_path),
             base_ref,
             cwd=toplevel,
+            env=hardened_env,
         )
         if code != 0:
             raise WorktreeError(
@@ -371,10 +433,14 @@ class WorktreeManager:
 
             base_ref = head_sha or "HEAD"
             created_at: datetime | None = None
+            owner_thread_id: str | None = None
             if meta is not None:
                 raw_base = meta.get("base_ref")
                 if isinstance(raw_base, str) and raw_base:
                     base_ref = raw_base
+                raw_owner = meta.get("owner_thread_id")
+                if isinstance(raw_owner, str) and raw_owner:
+                    owner_thread_id = raw_owner
                 raw_created = meta.get("created_at")
                 if isinstance(raw_created, str):
                     try:
@@ -396,6 +462,7 @@ class WorktreeManager:
                     base_ref=base_ref,
                     head_sha=head_sha,
                     created_at=created_at,
+                    owner_thread_id=owner_thread_id,
                 )
             )
 

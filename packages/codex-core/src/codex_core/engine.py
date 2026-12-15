@@ -660,13 +660,15 @@ class CodexEngine:
         model: str | None = None,
         provider: str | None = None,
         title: str = "New thread",
+        worktree_path: str | None = None,
         ephemeral: bool = False,
         approval_policy: ApprovalPolicy | None = None,
         on_event: EventCallback | None = None,
     ) -> Thread:
         """Create a new thread, persist ``ThreadStartedEvent(seq=1)``, and return it."""
-        cfg = self._load_thread_config_for_cwd(cwd)
-        instructions = self._load_instructions_for_cwd(cwd, cfg)
+        effective_cwd = worktree_path or cwd
+        cfg = self._load_thread_config_for_cwd(effective_cwd)
+        instructions = self._load_instructions_for_cwd(effective_cwd, cfg)
 
         resolved_provider = provider or (
             self._explicit_provider.name
@@ -679,10 +681,11 @@ class CodexEngine:
         )
 
         thread = Thread(
-            cwd=cwd,
+            cwd=effective_cwd,
             model=resolved_model,
             provider=resolved_provider,
             title=title,
+            worktree_path=worktree_path,
             ephemeral=ephemeral,
             last_seq=1,
         )
@@ -693,7 +696,7 @@ class CodexEngine:
         if self._explicit_provider is not None:
             self._thread_providers[thread.id] = self._explicit_provider
         self._thread_messages[thread.id] = [
-            {"role": "system", "content": _build_system_prompt(cwd, instructions)}
+            {"role": "system", "content": _build_system_prompt(effective_cwd, instructions)}
         ]
         self._thread_body_parts[thread.id] = []
 
@@ -847,16 +850,30 @@ class CodexEngine:
         thread_id: str,
         *,
         up_to_seq: int | None = None,
+        before_item_id: str | None = None,
         title: str | None = None,
+        cwd: str | None = None,
+        worktree_path: str | None = None,
+        model: str | None = None,
+        provider: str | None = None,
     ) -> Thread:
-        """Fork completed history into a new thread using the strict fork copy matrix."""
+        """Fork completed history into a new thread (optionally into an isolated worktree)."""
         source = await self._store.get_thread(thread_id)
         if source is None:
             raise KeyError(f"Thread not found: {thread_id}")
 
         source_events = await self._store.read_events(thread_id, after_seq=0)
-        if up_to_seq is not None:
-            source_events = [ev for ev in source_events if ev.seq <= up_to_seq]
+        resolved_up_to_seq = up_to_seq
+        if resolved_up_to_seq is None and before_item_id is not None:
+            for ev in source_events:
+                if (
+                    isinstance(ev, (ItemStartedEvent, ItemCompletedEvent))
+                    and ev.item.id == before_item_id
+                ):
+                    resolved_up_to_seq = max(1, ev.seq - 1)
+                    break
+        if resolved_up_to_seq is not None:
+            source_events = [ev for ev in source_events if ev.seq <= resolved_up_to_seq]
 
         # Track final execution status of every tool call in the copied prefix.
         tool_last_status: dict[str, ToolExecutionStatus] = {}
@@ -881,11 +898,16 @@ class CodexEngine:
                     tool_last_status[tc_id] = exec_status
 
         forked_title = title if title is not None else f"{source.title} (fork)"
+        target_cwd = worktree_path or cwd or source.cwd
+        target_worktree = worktree_path if worktree_path is not None else (
+            None if cwd is not None else source.worktree_path
+        )
         forked = Thread(
             title=forked_title,
-            cwd=source.cwd,
-            model=source.model,
-            provider=source.provider,
+            cwd=target_cwd,
+            model=model or source.model,
+            provider=provider or source.provider,
+            worktree_path=target_worktree,
             parent_thread_id=source.id,
             last_seq=1,
             ephemeral=source.ephemeral,

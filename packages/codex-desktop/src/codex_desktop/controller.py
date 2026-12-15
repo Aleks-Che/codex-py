@@ -13,7 +13,14 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from codex_core import get_codex_home, load_config, save_user_config
+from codex_core import (
+    HandoffResult,
+    WorktreeInfo,
+    WorktreeManager,
+    get_codex_home,
+    load_config,
+    save_user_config,
+)
 from codex_desktop.state import (
     DeltaKey,
     PendingApprovalState,
@@ -163,6 +170,7 @@ class DesktopBackendController:
         config: CodexConfig | None = None,
         state_file: Path | None = None,
         persist_state: bool | None = None,
+        worktree_manager: WorktreeManager | None = None,
     ) -> None:
         self._engine: CodexEngine | None = engine
         self._use_websocket: bool = use_websocket
@@ -185,6 +193,7 @@ class DesktopBackendController:
             persist_state if persist_state is not None else (engine is None)
         )
         self._state_file: Path = state_file or (get_codex_home() / "desktop_state.json")
+        self._worktree_manager: WorktreeManager = worktree_manager or WorktreeManager()
 
         self._throttler = RenderThrottler(on_flush=self._handle_throttler_flush, interval_ms=33)
 
@@ -637,6 +646,7 @@ class DesktopBackendController:
         provider: str | None = None,
         model: str | None = None,
         title: str = "New thread",
+        worktree_path: str | None = None,
         approval_policy: ApprovalPolicy | None = None,
     ) -> ThreadUiModel:
         """Create a new persistent thread via AsyncCodex and register its UI model."""
@@ -651,6 +661,7 @@ class DesktopBackendController:
             provider=resolved_provider,
             model=resolved_model,
             title=title,
+            worktree_path=worktree_path,
             approval_policy=resolved_policy,
         )
         model_obj = self._ensure_thread_model(thread)
@@ -658,16 +669,157 @@ class DesktopBackendController:
         self._notify_state_changed(thread.id)
         return model_obj
 
+    async def is_git_repo(self, cwd: str | Path) -> bool:
+        """Return True if ``cwd`` belongs to a Git repository."""
+        return await self._worktree_manager.is_git_repo(Path(cwd))
+
+    def resolve_thread_project_root(self, thread: Thread) -> str:
+        """Resolve a thread's owning project root (mapping managed worktrees back to repo root)."""
+        if thread.worktree_path:
+            repo_root = self._worktree_manager.get_repo_root_for_worktree(thread.worktree_path)
+            if repo_root is not None:
+                return str(repo_root)
+        return thread.cwd
+
+    async def create_worktree_thread(
+        self,
+        *,
+        repo_cwd: str,
+        base_ref: str = "HEAD",
+        name: str | None = None,
+        title: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+    ) -> tuple[ThreadUiModel, WorktreeInfo]:
+        """Create an isolated detached Git worktree and start a new thread bound to it."""
+        wt = await self._worktree_manager.create_worktree(
+            Path(repo_cwd),
+            name=name,
+            base_ref=base_ref,
+        )
+        resolved_title = title.strip() if title and title.strip() else f"Worktree: {wt.id}"
+        try:
+            model_obj = await self.create_thread(
+                cwd=str(wt.path),
+                worktree_path=str(wt.path),
+                provider=provider,
+                model=model,
+                title=resolved_title,
+            )
+        except Exception:
+            with contextlib.suppress(Exception):
+                await self._worktree_manager.remove_worktree(wt.repo_root, wt.path, force=True)
+            raise
+        self._worktree_manager.bind_thread(wt.path, model_obj.thread.id)
+        wt.owner_thread_id = model_obj.thread.id
+        return model_obj, wt
+
+    async def fork_thread(
+        self,
+        thread_id: str,
+        *,
+        title: str | None = None,
+        up_to_seq: int | None = None,
+        before_item_id: str | None = None,
+        in_new_worktree: bool = False,
+        worktree_base_ref: str = "HEAD",
+        worktree_name: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+    ) -> tuple[ThreadUiModel, WorktreeInfo | None]:
+        """Fork an existing session (at latest state or earlier item), optionally in a worktree."""
+        client = self._require_client()
+        source_model = self._threads.get(thread_id)
+        created_wt: WorktreeInfo | None = None
+        target_cwd: str | None = None
+        target_wt_path: str | None = None
+
+        if in_new_worktree:
+            if source_model is None:
+                raise KeyError(f"Unknown thread: {thread_id}")
+            repo_source = self.resolve_thread_project_root(source_model.thread)
+            created_wt = await self._worktree_manager.create_worktree(
+                Path(repo_source),
+                name=worktree_name,
+                base_ref=worktree_base_ref,
+            )
+            target_cwd = str(created_wt.path)
+            target_wt_path = str(created_wt.path)
+
+        try:
+            forked = await client.thread_fork(
+                thread_id,
+                up_to_seq=up_to_seq,
+                before_item_id=before_item_id,
+                title=title,
+                cwd=target_cwd,
+                worktree_path=target_wt_path,
+                model=model,
+                provider=provider,
+            )
+        except Exception:
+            if created_wt is not None:
+                with contextlib.suppress(Exception):
+                    await self._worktree_manager.remove_worktree(
+                        created_wt.repo_root,
+                        created_wt.path,
+                        force=True,
+                    )
+            raise
+
+        if created_wt is not None:
+            self._worktree_manager.bind_thread(created_wt.path, forked.id)
+            created_wt.owner_thread_id = forked.id
+
+        model_obj = self._ensure_thread_model(forked)
+        await self.load_thread_history(forked.id, force=True)
+        return model_obj, created_wt
+
+    async def list_worktrees(self, repo_cwd: str) -> list[WorktreeInfo]:
+        """List all managed Git worktrees belonging to ``repo_cwd``."""
+        return await self._worktree_manager.list_worktrees(Path(repo_cwd))
+
+    async def handoff_worktree_to_main(
+        self,
+        worktree_path: str,
+        target_repo: str | None = None,
+    ) -> HandoffResult:
+        """Apply uncommitted changes from an isolated worktree cleanly back to the main repo."""
+        wt_path = Path(worktree_path)
+        repo_root = (
+            Path(target_repo)
+            if target_repo
+            else self._worktree_manager.get_repo_root_for_worktree(wt_path)
+        )
+        if repo_root is None:
+            raise RuntimeError(f"Could not determine main repository for worktree: {worktree_path}")
+        return await self._worktree_manager.handoff_to_main(wt_path, repo_root)
+
+    async def remove_worktree(
+        self,
+        repo_cwd: str,
+        worktree_path: str,
+        *,
+        force: bool = False,
+    ) -> bool:
+        """Remove an isolated Git worktree while preserving chat history."""
+        return await self._worktree_manager.remove_worktree(
+            Path(repo_cwd),
+            Path(worktree_path),
+            force=force,
+        )
+
     async def refresh_threads(self, *, query: str | None = None) -> list[Thread]:
         """Fetch threads from the backend (with optional FTS5 query) and sync UI models."""
         client = self._require_client()
         threads = await client.thread_list(query=query)
         for thread in threads:
             self._ensure_thread_model(thread)
-            if thread.cwd and Path(thread.cwd).exists():
-                primary_key = _folder_key(_normalize_folder_path(thread.cwd))
+            project_root = self.resolve_thread_project_root(thread)
+            if project_root and Path(project_root).exists():
+                primary_key = _folder_key(_normalize_folder_path(project_root))
                 if primary_key not in self._project_by_primary:
-                    self.add_project(thread.cwd)
+                    self.add_project(project_root)
         return threads
 
     async def load_thread_history(

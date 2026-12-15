@@ -217,6 +217,8 @@ class ProjectSidebarWidget(QWidget):
     project_removed = Signal(str)  # primary cwd
     thread_selected = Signal(str)
     new_thread_requested = Signal(str)
+    fork_thread_requested = Signal(str, bool)  # (thread_id, prefer_worktree)
+    worktrees_requested = Signal(str)  # project_cwd
     search_changed = Signal(str)
     show_all_changed = Signal(bool)
 
@@ -317,10 +319,37 @@ class ProjectSidebarWidget(QWidget):
 
         self._threads_list = QListWidget(self)
         self._threads_list.setObjectName("threadsList")
+        self._threads_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._threads_list.customContextMenuRequested.connect(self._on_thread_context_menu)
         self._threads_list.currentItemChanged.connect(self._on_thread_changed)
         layout.addWidget(self._threads_list, stretch=1)
 
+        # Compact action row for Fork Session & Git Worktrees
+        thread_actions = QHBoxLayout()
+        thread_actions.setContentsMargins(0, 0, 0, 0)
+        thread_actions.setSpacing(4)
+
+        self._fork_thread_btn = QPushButton("⑂ Fork", self)
+        self._fork_thread_btn.setObjectName("projectActionButton")
+        self._fork_thread_btn.setToolTip(
+            "Fork selected chat (in current directory or a new Git worktree)"
+        )
+        self._fork_thread_btn.clicked.connect(self._on_fork_thread_clicked)
+        thread_actions.addWidget(self._fork_thread_btn)
+
+        self._worktrees_btn = QPushButton("⎇ Worktrees", self)
+        self._worktrees_btn.setObjectName("projectActionButton")
+        self._worktrees_btn.setToolTip(
+            "Create, browse, apply-to-main, or delete isolated Git worktrees"
+        )
+        self._worktrees_btn.clicked.connect(self._on_worktrees_clicked)
+        thread_actions.addWidget(self._worktrees_btn)
+
+        thread_actions.addStretch(1)
+        layout.addLayout(thread_actions)
+
         self._update_project_action_buttons()
+        self._update_thread_action_buttons()
 
     @property
     def search_input(self) -> QLineEdit:
@@ -353,6 +382,14 @@ class ProjectSidebarWidget(QWidget):
     @property
     def new_thread_button(self) -> QPushButton:
         return self._new_thread_btn
+
+    @property
+    def fork_thread_button(self) -> QPushButton:
+        return self._fork_thread_btn
+
+    @property
+    def worktrees_button(self) -> QPushButton:
+        return self._worktrees_btn
 
     @property
     def show_all_chats(self) -> bool:
@@ -483,6 +520,7 @@ class ProjectSidebarWidget(QWidget):
                 self._active_thread_id = previous_id
         finally:
             self._threads_list.blockSignals(False)
+        self._update_thread_action_buttons()
 
     def select_thread(self, thread_id: str) -> None:
         """Programmatically highlight a thread in the list without re-emitting selection."""
@@ -496,6 +534,7 @@ class ProjectSidebarWidget(QWidget):
                     break
         finally:
             self._threads_list.blockSignals(False)
+        self._update_thread_action_buttons()
 
     def selected_project_cwd(self) -> str | None:
         """Return the working directory of the currently selected project, if any."""
@@ -602,6 +641,36 @@ class ProjectSidebarWidget(QWidget):
         elif chosen == del_act:
             self._on_remove_project_clicked()
 
+    def _update_thread_action_buttons(self) -> None:
+        has_thread = bool(self.selected_thread_id() or self._active_thread_id)
+        self._fork_thread_btn.setEnabled(has_thread)
+        self._worktrees_btn.setEnabled(self.selected_project_cwd() is not None)
+
+    def _on_fork_thread_clicked(self) -> None:
+        tid = self.selected_thread_id() or self._active_thread_id
+        if tid:
+            self.fork_thread_requested.emit(tid, False)
+
+    def _on_worktrees_clicked(self) -> None:
+        cwd = self.selected_project_cwd() or str(Path.cwd())
+        self.worktrees_requested.emit(cwd)
+
+    def _on_thread_context_menu(self, pos: QPoint) -> None:
+        item = self._threads_list.itemAt(pos)
+        if item is not None:
+            self._threads_list.setCurrentItem(item)
+        tid = self.selected_thread_id()
+        if not tid:
+            return
+        menu = QMenu(self)
+        fork_act = menu.addAction("⑂ Fork Chat...")
+        fork_wt_act = menu.addAction("⎇ Fork into New Git Worktree...")
+        chosen = menu.exec(self._threads_list.mapToGlobal(pos))
+        if chosen == fork_act:
+            self.fork_thread_requested.emit(tid, False)
+        elif chosen == fork_wt_act:
+            self.fork_thread_requested.emit(tid, True)
+
     def _on_new_thread_clicked(self) -> None:
         cwd = self.selected_project_cwd() or str(Path.cwd())
         self.new_thread_requested.emit(cwd)
@@ -612,6 +681,7 @@ class ProjectSidebarWidget(QWidget):
         _previous: QListWidgetItem | None,
     ) -> None:
         self._update_project_action_buttons()
+        self._update_thread_action_buttons()
         if current is None:
             self._selected_project_cwd = None
             return
@@ -627,6 +697,7 @@ class ProjectSidebarWidget(QWidget):
         current: QListWidgetItem | None,
         _previous: QListWidgetItem | None,
     ) -> None:
+        self._update_thread_action_buttons()
         if current is None:
             return
         val = current.data(_ROLE_PRIMARY_CWD)

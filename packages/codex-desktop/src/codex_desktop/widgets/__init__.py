@@ -16,7 +16,8 @@ from codex_desktop.widgets.settings_dialog import (
     PROVIDER_PRESETS,
     SettingsDialog,
 )
-from codex_desktop.widgets.sidebar import ProjectSidebarWidget
+from codex_desktop.widgets.sidebar import ProjectDialog, ProjectSidebarWidget
+from codex_desktop.widgets.worktree_dialog import ForkSessionDialog, WorktreesDialog
 
 __all__ = [
     "BUILTIN_PROVIDER_IDS",
@@ -26,9 +27,12 @@ __all__ = [
     "ChatPanelWidget",
     "CollapsibleItemWidget",
     "DiffSyntaxHighlighter",
+    "ForkSessionDialog",
     "MessageCardWidget",
     "NativeDiffPanelWidget",
+    "ProjectDialog",
     "ProjectSidebarWidget",
     "SettingsDialog",
     "WorkStepGroupWidget",
+    "WorktreesDialog",
 ]

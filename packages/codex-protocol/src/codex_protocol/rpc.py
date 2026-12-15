@@ -122,6 +122,7 @@ class ThreadStartParams(BaseModel):
     model: str | None = None
     provider: str | None = None
     title: str = "New thread"
+    worktree_path: str | None = None
     ephemeral: bool = False
     approval_policy: ApprovalPolicy | None = None
 
@@ -197,7 +198,12 @@ class ThreadForkParams(BaseModel):
 
     thread_id: str
     up_to_seq: int | None = None
+    before_item_id: str | None = None
     title: str | None = None
+    cwd: str | None = None
+    worktree_path: str | None = None
+    model: str | None = None
+    provider: str | None = None
 
 
 class ThreadForkResult(BaseModel):

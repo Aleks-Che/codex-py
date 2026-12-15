@@ -148,6 +148,37 @@ def _make_stop_icon(color_hex: str) -> QIcon:
     return QIcon(pixmap)
 
 
+def _make_fork_icon(color_hex: str) -> QIcon:
+    """Render a crisp antialiased git-fork icon for branching from a message."""
+    size = 32
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    pen = QPen(QColor(color_hex), 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+
+    # Stem + two branches
+    painter.drawLine(QPointF(16.0, 24.0), QPointF(16.0, 15.0))
+    left_branch = QPainterPath()
+    left_branch.moveTo(16.0, 16.0)
+    left_branch.cubicTo(16.0, 12.5, 10.0, 12.5, 10.0, 9.0)
+    painter.drawPath(left_branch)
+
+    right_branch = QPainterPath()
+    right_branch.moveTo(16.0, 16.0)
+    right_branch.cubicTo(16.0, 12.5, 22.0, 12.5, 22.0, 9.0)
+    painter.drawPath(right_branch)
+
+    painter.setBrush(QColor(color_hex))
+    painter.drawEllipse(QPointF(16.0, 24.5), 2.4, 2.4)
+    painter.drawEllipse(QPointF(10.0, 7.5), 2.4, 2.4)
+    painter.drawEllipse(QPointF(22.0, 7.5), 2.4, 2.4)
+    painter.end()
+    return QIcon(pixmap)
+
+
 class _PromptTextEdit(QPlainTextEdit):
     """Multi-line prompt input: Enter sends, Shift+Enter inserts a newline."""
 
@@ -675,9 +706,10 @@ class WorkStepGroupWidget(QWidget):
 
 
 class MessageCardWidget(QFrame):
-    """Flat Codex-style message block; user messages include bottom-right hover regenerate."""
+    """Flat Codex-style message block; user messages have bottom-right hover regenerate & fork."""
 
     regenerate_requested = Signal(str, str)  # (item_id, raw_text)
+    fork_requested = Signal(str)  # (item_id)
 
     def __init__(
         self,
@@ -757,6 +789,7 @@ class MessageCardWidget(QFrame):
 
         # Bottom-right hover action bar directly underneath user message (extended hover zone!)
         self._regenerate_btn: QPushButton | None = None
+        self._fork_btn: QPushButton | None = None
         if show_regenerate_on_hover:
             footer_holder = QWidget(self)
             footer_holder.setFixedHeight(28)
@@ -764,6 +797,17 @@ class MessageCardWidget(QFrame):
             footer_row.setContentsMargins(0, 2, 2, 0)
             footer_row.setSpacing(4)
             footer_row.addStretch(1)
+
+            fork_btn = QPushButton("", footer_holder)
+            fork_btn.setObjectName("regenerateButton")
+            fork_btn.setFixedSize(24, 24)
+            fork_btn.setIconSize(QSize(16, 16))
+            fork_btn.setToolTip("Fork session before this message")
+            fork_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            fork_btn.setVisible(False)
+            fork_btn.clicked.connect(self._on_fork_clicked)
+            self._fork_btn = fork_btn
+            footer_row.addWidget(fork_btn)
 
             regen_btn = QPushButton("", footer_holder)
             regen_btn.setObjectName("regenerateButton")
@@ -792,6 +836,10 @@ class MessageCardWidget(QFrame):
     def regenerate_button(self) -> QPushButton | None:
         return self._regenerate_btn
 
+    @property
+    def fork_button(self) -> QPushButton | None:
+        return self._fork_btn
+
     def set_theme_mode(self, theme: ThemeName) -> None:
         self._theme_mode = theme
         self._refresh_regenerate_icon()
@@ -800,30 +848,41 @@ class MessageCardWidget(QFrame):
         self._regenerate_enabled = enabled
         if self._regenerate_btn is not None:
             self._regenerate_btn.setEnabled(enabled)
-            self._refresh_regenerate_icon()
+        if self._fork_btn is not None:
+            self._fork_btn.setEnabled(enabled)
+        self._refresh_regenerate_icon()
 
     def _refresh_regenerate_icon(self) -> None:
-        if self._regenerate_btn is None:
-            return
         if not self._regenerate_enabled:
             color = "#6E7681" if self._theme_mode == "dark" else "#8C959F"
         else:
             color = "#C9D1D9" if self._theme_mode == "dark" else "#24292F"
-        self._regenerate_btn.setIcon(_make_regenerate_icon(color))
+        if self._regenerate_btn is not None:
+            self._regenerate_btn.setIcon(_make_regenerate_icon(color))
+        if self._fork_btn is not None:
+            self._fork_btn.setIcon(_make_fork_icon(color))
 
     def _on_regenerate_clicked(self) -> None:
         text = self._raw_text.strip()
         if text and self._regenerate_enabled:
             self.regenerate_requested.emit(self._item_id, text)
 
+    def _on_fork_clicked(self) -> None:
+        if self._item_id and self._regenerate_enabled:
+            self.fork_requested.emit(self._item_id)
+
     def enterEvent(self, event: QEnterEvent) -> None:
         if self._regenerate_btn is not None:
             self._regenerate_btn.setVisible(True)
+        if self._fork_btn is not None:
+            self._fork_btn.setVisible(True)
         super().enterEvent(event)
 
     def leaveEvent(self, event: QEvent) -> None:
         if self._regenerate_btn is not None:
             self._regenerate_btn.setVisible(False)
+        if self._fork_btn is not None:
+            self._fork_btn.setVisible(False)
         super().leaveEvent(event)
 
     def set_text(self, text: str) -> None:
@@ -1078,6 +1137,9 @@ class ChatPanelWidget(QWidget):
 
     prompt_submitted = Signal(str, list)
     regenerate_requested = Signal(str, str)  # (user_item_id, text)
+    fork_from_item_requested = Signal(str)  # (user_item_id)
+    parent_thread_clicked = Signal(str)  # (parent_thread_id)
+    apply_worktree_requested = Signal(str)  # (worktree_path)
     interrupt_requested = Signal()
     approval_decided = Signal(str, str)
     auto_approve_toggled = Signal(bool)
@@ -1087,6 +1149,8 @@ class ChatPanelWidget(QWidget):
         self.setObjectName("chatPanel")
 
         self._active_thread_id: str | None = None
+        self._active_parent_thread_id: str | None = None
+        self._active_worktree_path: str | None = None
         self._workspace_cwd: str | None = None
         self._attachments: list[str] = []
         self._item_widgets: dict[str, QWidget] = {}
@@ -1109,6 +1173,34 @@ class ChatPanelWidget(QWidget):
         self._thread_header = QLabel("No active chat", self)
         self._thread_header.setObjectName("panelTitle")
         root.addWidget(self._thread_header)
+
+        # Official Codex ForkedThread banner (clickable to jump to parent session)
+        self._fork_banner_btn = QPushButton("", self)
+        self._fork_banner_btn.setObjectName("forkBannerButton")
+        self._fork_banner_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._fork_banner_btn.setVisible(False)
+        self._fork_banner_btn.clicked.connect(self._on_fork_banner_clicked)
+        root.addWidget(self._fork_banner_btn)
+
+        # Isolated Git Worktree bar (with quick Apply-to-Main button)
+        self._worktree_bar = QFrame(self)
+        self._worktree_bar.setObjectName("worktreeBanner")
+        self._worktree_bar.setFrameShape(QFrame.Shape.NoFrame)
+        wt_row = QHBoxLayout(self._worktree_bar)
+        wt_row.setContentsMargins(6, 2, 6, 2)
+        wt_row.setSpacing(8)
+        self._worktree_label = QLabel("", self._worktree_bar)
+        self._worktree_label.setObjectName("worktreeBannerLabel")
+        wt_row.addWidget(self._worktree_label, stretch=1)
+        self._apply_worktree_btn = QPushButton("Apply to Main", self._worktree_bar)
+        self._apply_worktree_btn.setObjectName("projectActionButton")
+        self._apply_worktree_btn.setToolTip(
+            "Apply changes from this isolated worktree back to the main repository"
+        )
+        self._apply_worktree_btn.clicked.connect(self._on_apply_worktree_clicked)
+        wt_row.addWidget(self._apply_worktree_btn)
+        self._worktree_bar.setVisible(False)
+        root.addWidget(self._worktree_bar)
 
         # Scrollable conversation area
         self._scroll_area = QScrollArea(self)
@@ -1256,6 +1348,18 @@ class ChatPanelWidget(QWidget):
     def auto_scroll_enabled(self) -> bool:
         return self._auto_scroll_enabled
 
+    @property
+    def fork_banner_button(self) -> QPushButton:
+        return self._fork_banner_btn
+
+    @property
+    def worktree_banner(self) -> QFrame:
+        return self._worktree_bar
+
+    @property
+    def apply_worktree_button(self) -> QPushButton:
+        return self._apply_worktree_btn
+
     def set_workspace_cwd(self, cwd: str | None) -> None:
         self._workspace_cwd = cwd
 
@@ -1312,7 +1416,12 @@ class ChatPanelWidget(QWidget):
                 if widget is not None:
                     widget.deleteLater()
 
-    def render_thread(self, model: ThreadUiModel) -> None:
+    def render_thread(
+        self,
+        model: ThreadUiModel,
+        *,
+        parent_title: str | None = None,
+    ) -> None:
         """Render conversation without fighting user scroll or flashing intermediate frames."""
         thread_id = model.thread.id
         switching_thread = thread_id != self._active_thread_id
@@ -1323,6 +1432,31 @@ class ChatPanelWidget(QWidget):
         self._active_thread_id = thread_id
         header_meta = f"{model.thread.provider} / {model.thread.model}"
         self._thread_header.setText(f"{title}  •  {header_meta}")
+
+        # Update Fork lineage banner & isolated Git Worktree bar
+        self._active_parent_thread_id = model.thread.parent_thread_id
+        if self._active_parent_thread_id:
+            if parent_title and parent_title.strip():
+                self._fork_banner_btn.setText(
+                    f"⑂ Forked from {parent_title.strip()} ({self._active_parent_thread_id})"
+                )
+            else:
+                self._fork_banner_btn.setText(
+                    f"⑂ Forked from {self._active_parent_thread_id}"
+                )
+            self._fork_banner_btn.setToolTip("Click to jump to parent chat")
+            self._fork_banner_btn.setVisible(True)
+        else:
+            self._fork_banner_btn.setVisible(False)
+
+        self._active_worktree_path = model.thread.worktree_path
+        if self._active_worktree_path:
+            wt_name = Path(self._active_worktree_path).name or self._active_worktree_path
+            self._worktree_label.setText(f"⎇ Isolated Git worktree: {wt_name}")
+            self._worktree_label.setToolTip(self._active_worktree_path)
+            self._worktree_bar.setVisible(True)
+        else:
+            self._worktree_bar.setVisible(False)
         is_active = model.run_state in {"running", "needs_approval"}
         self.set_running(is_active)
 
@@ -1519,6 +1653,7 @@ class ChatPanelWidget(QWidget):
             )
             card.set_regenerate_enabled(not self._is_running)
             card.regenerate_requested.connect(self._on_regenerate_requested)
+            card.fork_requested.connect(self._on_fork_from_item_requested)
             return card
         if isinstance(item, AgentMessageItem):
             kind = "commentary" if item.phase == "commentary" else "agent"
@@ -1652,6 +1787,19 @@ class ChatPanelWidget(QWidget):
         if self._is_running or not text.strip():
             return
         self.regenerate_requested.emit(item_id, text.strip())
+
+    def _on_fork_from_item_requested(self, item_id: str) -> None:
+        if self._is_running or not item_id:
+            return
+        self.fork_from_item_requested.emit(item_id)
+
+    def _on_fork_banner_clicked(self) -> None:
+        if self._active_parent_thread_id:
+            self.parent_thread_clicked.emit(self._active_parent_thread_id)
+
+    def _on_apply_worktree_clicked(self) -> None:
+        if self._active_worktree_path:
+            self.apply_worktree_requested.emit(self._active_worktree_path)
 
     def _on_approval_decision(self, request_id: str, decision_value: str) -> None:
         self._approval_card.clear_request(request_id)

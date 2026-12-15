@@ -287,6 +287,7 @@ class AsyncCodex:
         model: str | None = None,
         provider: str | None = None,
         title: str = "New thread",
+        worktree_path: str | None = None,
         ephemeral: bool = False,
         approval_policy: ApprovalPolicy | None = None,
     ) -> Thread:
@@ -295,6 +296,7 @@ class AsyncCodex:
             model=model,
             provider=provider,
             title=title,
+            worktree_path=worktree_path,
             ephemeral=ephemeral,
             approval_policy=approval_policy,
         )
@@ -316,9 +318,23 @@ class AsyncCodex:
         thread_id: str,
         *,
         up_to_seq: int | None = None,
+        before_item_id: str | None = None,
         title: str | None = None,
+        cwd: str | None = None,
+        worktree_path: str | None = None,
+        model: str | None = None,
+        provider: str | None = None,
     ) -> Thread:
-        params = ThreadForkParams(thread_id=thread_id, up_to_seq=up_to_seq, title=title)
+        params = ThreadForkParams(
+            thread_id=thread_id,
+            up_to_seq=up_to_seq,
+            before_item_id=before_item_id,
+            title=title,
+            cwd=cwd,
+            worktree_path=worktree_path,
+            model=model,
+            provider=provider,
+        )
         raw = await self.request("thread/fork", params.model_dump(mode="json"))
         return ThreadForkResult.model_validate(raw).thread
 

@@ -629,7 +629,9 @@ class CodexAppServer:
 
     async def _handle_initialize(self, params: dict[str, Any]) -> dict[str, Any]:
         InitializeParams.model_validate(params)
-        result = InitializeResult(capabilities=ServerCapabilities(supports_pty=True))
+        result = InitializeResult(
+            capabilities=ServerCapabilities(supports_pty=True, supports_worktrees=True)
+        )
         return result.model_dump(mode="json")
 
     async def _handle_config_read(self, _params: dict[str, Any]) -> dict[str, Any]:
@@ -652,6 +654,7 @@ class CodexAppServer:
             model=parsed.model,
             provider=parsed.provider,
             title=parsed.title,
+            worktree_path=parsed.worktree_path,
             ephemeral=parsed.ephemeral,
             approval_policy=parsed.approval_policy,
             on_event=self._emit_event,
@@ -678,7 +681,12 @@ class CodexAppServer:
         thread = await self.engine.fork_thread(
             parsed.thread_id,
             up_to_seq=parsed.up_to_seq,
+            before_item_id=parsed.before_item_id,
             title=parsed.title,
+            cwd=parsed.cwd,
+            worktree_path=parsed.worktree_path,
+            model=parsed.model,
+            provider=parsed.provider,
         )
         self._mark_thread_subscribed(thread.id)
         return ThreadForkResult(thread=thread).model_dump(mode="json")

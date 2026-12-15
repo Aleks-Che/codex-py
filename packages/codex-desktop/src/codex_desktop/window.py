@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMessageBox,
     QProgressBar,
     QPushButton,
     QSplitter,
@@ -34,9 +35,11 @@ from codex_desktop.state import ProjectWorkspace, ThreadRunState, ThreadUiModel
 from codex_desktop.theme import ThemeName, get_stylesheet
 from codex_desktop.widgets import (
     ChatPanelWidget,
+    ForkSessionDialog,
     NativeDiffPanelWidget,
     ProjectSidebarWidget,
     SettingsDialog,
+    WorktreesDialog,
 )
 from codex_protocol import (
     ApprovalDecision,
@@ -354,11 +357,16 @@ class CodexMainWindow(QMainWindow):
         self._sidebar.project_removed.connect(self._on_project_removed)
         self._sidebar.show_all_changed.connect(self._on_show_all_changed)
         self._sidebar.new_thread_requested.connect(self._on_new_thread_requested)
+        self._sidebar.fork_thread_requested.connect(self._on_fork_thread_requested)
+        self._sidebar.worktrees_requested.connect(self._on_worktrees_requested)
         self._sidebar.thread_selected.connect(self.select_thread)
         self._sidebar.search_changed.connect(self._on_search_changed)
 
         self._chat_panel.prompt_submitted.connect(self._on_prompt_submitted)
         self._chat_panel.regenerate_requested.connect(self._on_regenerate_requested)
+        self._chat_panel.fork_from_item_requested.connect(self._on_fork_from_item_requested)
+        self._chat_panel.parent_thread_clicked.connect(self._on_parent_thread_clicked)
+        self._chat_panel.apply_worktree_requested.connect(self._on_apply_worktree_requested)
         self._chat_panel.auto_approve_toggled.connect(self._on_auto_approve_toggled)
         self._chat_panel.interrupt_requested.connect(self._on_interrupt_requested)
         self._chat_panel.approval_decided.connect(self._on_approval_decided)
@@ -592,6 +600,13 @@ class CodexMainWindow(QMainWindow):
             await asyncio.gather(*tasks, return_exceptions=True)
         await self._controller.close()
 
+    def _parent_title_for(self, model: ThreadUiModel) -> str | None:
+        parent_id = model.thread.parent_thread_id
+        if not parent_id:
+            return None
+        parent_model = self._controller.get_thread_model(parent_id)
+        return parent_model.thread.title if parent_model is not None else None
+
     def select_thread(self, thread_id: str) -> None:
         """Switch the active thread shown in the center chat and right diff panels."""
         self._active_thread_id = thread_id
@@ -600,7 +615,7 @@ class CodexMainWindow(QMainWindow):
         model = self._controller.get_thread_model(thread_id)
         if model is None:
             return
-        self._chat_panel.render_thread(model)
+        self._chat_panel.render_thread(model, parent_title=self._parent_title_for(model))
         self._diff_viewer.set_changes(model.changed_files)
         self._update_context_status(model)
         if not model.items and model.thread.last_seq > 1 and self._controller.is_started:
@@ -860,6 +875,192 @@ class CodexMainWindow(QMainWindow):
         if resolved:
             self._status_message.setText(f"Approval {request_id}: {decision.value}")
 
+    def _on_fork_thread_requested(
+        self,
+        thread_id: str,
+        prefer_worktree: bool,
+    ) -> None:
+        self._schedule_task(
+            self._open_fork_dialog_async(
+                thread_id,
+                prefer_worktree=prefer_worktree,
+                before_item_id=None,
+            )
+        )
+
+    def _on_fork_from_item_requested(self, item_id: str) -> None:
+        if self._active_thread_id is None:
+            return
+        self._schedule_task(
+            self._open_fork_dialog_async(
+                self._active_thread_id,
+                prefer_worktree=False,
+                before_item_id=item_id,
+            )
+        )
+
+    async def _open_fork_dialog_async(
+        self,
+        thread_id: str,
+        *,
+        prefer_worktree: bool,
+        before_item_id: str | None,
+    ) -> None:
+        if not self._controller.is_started:
+            await self._controller.start()
+        source = self._controller.get_thread_model(thread_id)
+        if source is None:
+            return
+        repo_root = self._controller.resolve_thread_project_root(source.thread)
+        is_git = await self._controller.is_git_repo(repo_root)
+        default_title = f"{source.thread.title or 'Chat'} (fork)"
+        cutoff_label = (
+            f"Before selected message ({before_item_id})" if before_item_id else None
+        )
+        dialog = ForkSessionDialog(
+            default_title=default_title,
+            is_git_repo=is_git,
+            prefer_worktree=prefer_worktree,
+            cutoff_label=cutoff_label,
+            parent=self,
+        )
+        if dialog.exec() != int(QDialog.DialogCode.Accepted):
+            return
+
+        use_wt = dialog.use_new_worktree()
+        self._status_message.setText(
+            "Creating isolated Git worktree & forking session..."
+            if use_wt
+            else "Forking session..."
+        )
+        try:
+            forked_model, wt = await self._controller.fork_thread(
+                thread_id,
+                title=dialog.fork_title() or default_title,
+                before_item_id=before_item_id,
+                in_new_worktree=use_wt,
+                worktree_base_ref=dialog.base_ref(),
+                worktree_name=dialog.worktree_name(),
+                provider=self.selected_provider(),
+                model=self.selected_model(),
+            )
+        except Exception as exc:
+            self._status_message.setText(f"Fork failed: {exc}")
+            QMessageBox.warning(self, "Fork Session Failed", str(exc))
+            return
+
+        if forked_model.thread.id not in self._thread_order:
+            self._thread_order.insert(0, forked_model.thread.id)
+        self._refresh_sidebar_threads()
+        self.select_thread(forked_model.thread.id)
+        if wt is not None:
+            self._status_message.setText(
+                f"Forked '{forked_model.thread.title}' into worktree '{wt.id}'"
+            )
+        else:
+            self._status_message.setText(f"Forked session: {forked_model.thread.title}")
+
+    def _on_parent_thread_clicked(self, parent_thread_id: str) -> None:
+        if self._controller.get_thread_model(parent_thread_id) is not None:
+            self.select_thread(parent_thread_id)
+
+    def _on_worktrees_requested(self, project_cwd: str) -> None:
+        self._schedule_task(self._open_worktrees_dialog_async(project_cwd))
+
+    async def _open_worktrees_dialog_async(self, project_cwd: str) -> None:
+        if not self._controller.is_started:
+            await self._controller.start()
+        if not await self._controller.is_git_repo(project_cwd):
+            QMessageBox.information(
+                self,
+                "Git Repository Required",
+                f"The selected folder is not a Git repository:\n{project_cwd}\n\n"
+                "Initialize Git (`git init` + initial commit) to use isolated worktrees.",
+            )
+            return
+
+        try:
+            worktrees = await self._controller.list_worktrees(project_cwd)
+        except Exception as exc:
+            QMessageBox.warning(self, "Worktrees Error", str(exc))
+            return
+
+        titles = {
+            tid: m.thread.title
+            for tid in self._thread_order
+            if (m := self._controller.get_thread_model(tid)) is not None
+        }
+
+        async def _create_wt_chat(base_ref: str, name: str | None) -> None:
+            model_obj, wt = await self._controller.create_worktree_thread(
+                repo_cwd=project_cwd,
+                base_ref=base_ref,
+                name=name,
+                provider=self.selected_provider(),
+                model=self.selected_model(),
+            )
+            if model_obj.thread.id not in self._thread_order:
+                self._thread_order.insert(0, model_obj.thread.id)
+            self._refresh_sidebar_threads()
+            self.select_thread(model_obj.thread.id)
+            self._status_message.setText(f"Created isolated worktree chat: {wt.id}")
+
+        dialog = WorktreesDialog(
+            repo_cwd=project_cwd,
+            worktrees=worktrees,
+            thread_titles=titles,
+            on_create_worktree_chat=_create_wt_chat,
+            on_open_thread=self.select_thread,
+            on_apply_to_main=lambda wt_path: self._controller.handoff_worktree_to_main(
+                wt_path, project_cwd
+            ),
+            on_delete_worktree=lambda wt_path, force: self._controller.remove_worktree(
+                project_cwd, wt_path, force=force
+            ),
+            on_refresh=lambda: self._controller.list_worktrees(project_cwd),
+            parent=self,
+        )
+        dialog.exec()
+
+    def _on_apply_worktree_requested(self, worktree_path: str) -> None:
+        self._schedule_task(self._apply_worktree_async(worktree_path))
+
+    async def _apply_worktree_async(self, worktree_path: str) -> None:
+        self._status_message.setText("Applying worktree changes to main repository...")
+        try:
+            res = await self._controller.handoff_worktree_to_main(worktree_path)
+        except Exception as exc:
+            self._status_message.setText(f"Apply failed: {exc}")
+            QMessageBox.warning(self, "Apply Worktree Failed", str(exc))
+            return
+
+        if res.applied:
+            if res.changed_files:
+                summary = "\n".join(f"• {f}" for f in res.changed_files[:20])
+                self._status_message.setText(
+                    f"Applied {len(res.changed_files)} file(s) from worktree to main"
+                )
+                QMessageBox.information(
+                    self,
+                    "Changes Applied to Main",
+                    f"Applied {len(res.changed_files)} file(s) cleanly:\n\n{summary}",
+                )
+            else:
+                self._status_message.setText("Worktree has no uncommitted changes to apply.")
+                QMessageBox.information(
+                    self,
+                    "No Changes",
+                    "This isolated worktree has no uncommitted changes relative to its base HEAD.",
+                )
+        else:
+            self._status_message.setText("Worktree apply conflict — main repo untouched.")
+            QMessageBox.warning(
+                self,
+                "Merge / Apply Conflict",
+                f"Could not apply worktree changes cleanly (main repo was NOT modified):\n\n"
+                f"{res.conflict_error or 'git apply --check failed'}",
+            )
+
     def _on_backend_state_changed(self, thread_id: str) -> None:
         if thread_id not in self._thread_order:
             self._thread_order.insert(0, thread_id)
@@ -867,7 +1068,7 @@ class CodexMainWindow(QMainWindow):
         if thread_id == self._active_thread_id:
             model = self._controller.get_thread_model(thread_id)
             if model is not None:
-                self._chat_panel.render_thread(model)
+                self._chat_panel.render_thread(model, parent_title=self._parent_title_for(model))
                 self._diff_viewer.set_changes(model.changed_files)
                 self._update_context_status(model)
                 if model.run_state == "running" and model.activity_text:
@@ -928,8 +1129,9 @@ class CodexMainWindow(QMainWindow):
             model = self._controller.get_thread_model(tid)
             if model is None:
                 continue
+            project_root = self._controller.resolve_thread_project_root(model.thread)
             model_norm = os.path.normcase(
-                str(Path(model.thread.cwd).expanduser().resolve(strict=False))
+                str(Path(project_root).expanduser().resolve(strict=False))
             )
             if model_norm in norm_folders:
                 visible.append(tid)
@@ -940,7 +1142,13 @@ class CodexMainWindow(QMainWindow):
         for thread_id in self._visible_thread_ids():
             model = self._controller.get_thread_model(thread_id)
             if model is not None:
-                entries.append((thread_id, model.thread.title, model.run_state))
+                badges: list[str] = []
+                if model.thread.parent_thread_id:
+                    badges.append("⑂")
+                if model.thread.worktree_path:
+                    badges.append("⎇")
+                prefix = f"{''.join(badges)} " if badges else ""
+                entries.append((thread_id, f"{prefix}{model.thread.title}", model.run_state))
         self._sidebar.set_threads(entries)
 
     def _update_context_status(self, model: ThreadUiModel) -> None:

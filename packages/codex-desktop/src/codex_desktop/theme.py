@@ -873,6 +873,35 @@ QPushButton#statusTokenButton:hover {{
     color: {p.fg_primary};
 }}
 
+QPushButton#forkBannerButton {{
+    background-color: transparent;
+    border: none;
+    border-radius: 5px;
+    color: {p.fg_muted};
+    text-align: left;
+    padding: 3px 6px;
+    font-size: 11px;
+    font-weight: 500;
+}}
+
+QPushButton#forkBannerButton:hover {{
+    background-color: {p.bg_hover};
+    color: {p.fg_primary};
+}}
+
+QFrame#worktreeBanner {{
+    background-color: {p.bg_elevated};
+    border: 1px solid {p.border_subtle};
+    border-radius: 6px;
+    padding: 3px 8px;
+}}
+
+QLabel#worktreeBannerLabel {{
+    color: {p.fg_secondary};
+    font-size: 11px;
+    font-weight: 600;
+}}
+
 /* === Scrollbars === */
 QScrollBar:vertical {{
     background: transparent;
