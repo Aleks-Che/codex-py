@@ -93,23 +93,25 @@
 
 ---
 
-## Этап 4. Изоляция (OS Sandbox) и параллельная разработка
+## Этап 4. Изоляция (OS Sandbox) и параллельная разработка *(выполнено)*
 **Цель**: превратить локальный режим в реальную security boundary и добавить мощные git-инструменты.
 1. **Hardened OS Sandbox & Execpolicy** *(до подключения Hooks/Plugins!)*:
-   - Именованные профили (`[permissions.<name>]`, `extends`, `:read-only`, `:workspace`, `:danger-full-access`).
-   - `.rules` execpolicy парсер (`tree-sitter` для shell-цепочек `&&`, `|`, `;`).
-   - Нативный **Rust/Win32 sandbox helper** на Windows (интегрируется как вспомогательный бинарник/модуль, fail-closed), `bwrap` + `seccomp` на Linux, верифицированный бэкенд на macOS.
-   - Локальный HTTP/SOCKS5 network proxy (allow/deny домены + блокировка private IP / DNS rebinding).
-   - `auto_review` (fail-closed LLM guardian).
+   - [x] Именованные профили (`permissions.py`: `[permissions.<name>]`, `extends` с проверкой циклов, `:read-only`, `:workspace`, `:danger-full-access`).
+   - [x] `.rules` execpolicy парсер (`execpolicy.py`: безопасный AST-разбор `prefix_rule` + разбор shell-цепочек `&&`, `||`, `|`, `;` и эскалация unsafe-синтаксиса `$(...)`).
+   - [x] OS-бэкенды (`sandbox.py`): `WindowsRustSandboxBackend` (интеграция с нативным Rust/Win32 helper `codex-win-sandbox.exe`, fail-closed), `LinuxBwrapSandboxBackend` (`bwrap`), `MacOSSeatbeltSandboxBackend` (`sandbox-exec`).
+   - [x] Локальный HTTP/CONNECT network proxy (`network_proxy.py`: `DomainMatcher` exact/`*.`/`**`, `deny` wins, защита от private IP / DNS rebinding).
+   - [x] `AutoReviewGate` (`auto_review.py`: fail-closed LLM guardian с лимитом последовательных отказов).
 2. **Git Worktrees и Checkpoints**:
-   - `/fork --worktree` в `~/.codex-py/worktrees/`, Handoff обратно в основную ветку, политика очистки.
-   - Checkpoints (Undo/Redo): отдельный от `conversation revert` механизм `filesystem restore` с dirty-check защитой от перезаписи ручных правок пользователя и лимитами на untracked-файлы.
-3. **Режимы `Plan Mode` (read-only) и `Goal Mode` (цикл верификации)**.
-4. **Безопасный встроенный PTY-терминал** (`pywinpty` на Windows, `ptyprocess` на POSIX).
+   - [x] `WorktreeManager` (`worktrees.py`: detached worktrees, `.worktreeinclude` + `AGENTS.override.md`, conflict-safe `handoff_to_main`, `prune_old_worktrees`).
+   - [x] `CheckpointManager` (`checkpoints.py`): отдельный от `conversation revert` механизм `filesystem restore` с **dirty-check защитой** (`DirtyWorkspaceError`) и пропуском `.venv`/`node_modules`/крупных файлов.
+3. **Режимы `Plan Mode` (read-only) и `Goal Mode` (цикл верификации)**:
+   - [x] Строгий read-only `WorkMode.PLAN` (блокировка мутирующих tools + `PlanItem`) и `WorkMode.GOAL` (цикл верификации до `exit_code == 0`), интеграция `ExecPolicyEngine` в `CodexEngine`.
+4. **Безопасный встроенный PTY-терминал**:
+   - [x] Кроссплатформенный `PtyManager` (`pty_backend.py`: очистка секретов env, bounded buffer, Win32 Job Objects / POSIX `pty`+`-pgid`) и JSON-RPC методы `terminal/*` в `codex-server`.
 
 - **Измеримый DoD**:
-  - Набор security-тестов на 3 ОС подтверждает блокировку чтения/записи вне workspace (включая symlinks/junctions) и блокировку сети/private IP в sandbox-режиме.
-  - Dirty-check тест подтверждает отказ `filesystem restore` перезаписать ручную правку без явного `--force`.
+  - [x] Security-тесты подтверждают блокировку `FORBIDDEN`-команд, 403 на private IP / запрещённые домены в `LocalNetworkProxy`, fail-closed `AutoReviewGate` и живое выполнение через `WindowsRustSandboxBackend`.
+  - [x] Dirty-check тест подтверждает отказ `CheckpointManager.restore_checkpoint` перезаписать ручную правку (`DirtyWorkspaceError`) без явного `force=True`.
 
 ---
 

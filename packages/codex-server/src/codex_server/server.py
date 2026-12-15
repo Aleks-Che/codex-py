@@ -8,7 +8,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from codex_protocol import (
     ApprovalDecision,
@@ -22,6 +22,7 @@ from codex_protocol import (
     RpcNotification,
     RpcRequest,
     RpcResponse,
+    ServerCapabilities,
     ServerRequestResolvedEvent,
     ThreadArchiveParams,
     ThreadArchiveResult,
@@ -49,6 +50,7 @@ from codex_protocol import (
     TurnSteerResult,
     make_server_request_id,
 )
+from codex_server.pty_backend import PtyManager
 
 if TYPE_CHECKING:
     from codex_core import CodexEngine
@@ -374,6 +376,28 @@ class _ServerApprovalGate:
                 fut.set_result(ApprovalDecision.CANCEL)
 
 
+class _TerminalStartParams(BaseModel):
+    cwd: str
+    command: list[str] | None = None
+    cols: int = Field(default=80, ge=1)
+    rows: int = Field(default=24, ge=1)
+
+
+class _TerminalInputParams(BaseModel):
+    session_id: str
+    data: str
+
+
+class _TerminalResizeParams(BaseModel):
+    session_id: str
+    cols: int = Field(ge=1)
+    rows: int = Field(ge=1)
+
+
+class _TerminalSessionParams(BaseModel):
+    session_id: str
+
+
 class CodexAppServer:
     """Routes bidirectional JSON-RPC requests to codex-core subsystems."""
 
@@ -389,6 +413,7 @@ class CodexAppServer:
         self._notification_sink: NotificationSink | None = notification_sink
         self._request_sink: RequestSink | None = request_sink
         self._approval_gate = _ServerApprovalGate(self)
+        self._pty_manager = PtyManager()
         self._initialized = False
         self._turn_tasks: set[asyncio.Task[Turn]] = set()
         self._known_threads: set[str] = set()
@@ -410,6 +435,12 @@ class CodexAppServer:
             "turn/start": self._handle_turn_start,
             "turn/steer": self._handle_turn_steer,
             "turn/interrupt": self._handle_turn_interrupt,
+            "terminal/start": self._handle_terminal_start,
+            "terminal/input": self._handle_terminal_input,
+            "terminal/resize": self._handle_terminal_resize,
+            "terminal/read": self._handle_terminal_read,
+            "terminal/close": self._handle_terminal_close,
+            "terminal/list": self._handle_terminal_list,
         }
 
     @property
@@ -419,6 +450,10 @@ class CodexAppServer:
     @property
     def approval_gate(self) -> _ServerApprovalGate:
         return self._approval_gate
+
+    @property
+    def pty_manager(self) -> PtyManager:
+        return self._pty_manager
 
     @property
     def engine(self) -> CodexEngine:
@@ -479,7 +514,7 @@ class CodexAppServer:
             self._initialized = True
 
     async def shutdown(self) -> None:
-        """Cancel pending approvals and active turn tasks (fail-closed)."""
+        """Cancel pending approvals, active turn tasks, and PTY sessions (fail-closed)."""
         self._approval_gate.cancel_all_pending()
         self._request_sink = None
         self._notification_sink = None
@@ -490,6 +525,7 @@ class CodexAppServer:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._turn_tasks.clear()
+        await self._pty_manager.close_all()
 
     async def _emit_event(self, event: ProtocolEvent) -> None:
         thread_id: str | None = getattr(event, "thread_id", None)
@@ -540,7 +576,7 @@ class CodexAppServer:
 
     async def _handle_initialize(self, params: dict[str, Any]) -> dict[str, Any]:
         InitializeParams.model_validate(params)
-        result = InitializeResult()
+        result = InitializeResult(capabilities=ServerCapabilities(supports_pty=True))
         return result.model_dump(mode="json")
 
     async def _handle_thread_start(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -694,3 +730,48 @@ class CodexAppServer:
         parsed = ThreadSubscribeParams.model_validate(params)
         events = await self.engine.read_events(parsed.thread_id, after_seq=parsed.after_seq)
         return {"events": [ev.model_dump(mode="json") for ev in events]}
+
+    async def _emit_terminal_output(self, session_id: str, data: str) -> None:
+        sink = self._notification_sink
+        if sink is None:
+            return
+        await sink(
+            RpcNotification(
+                method="terminal/output",
+                params={"session_id": session_id, "data": data},
+            )
+        )
+
+    async def _handle_terminal_start(self, params: dict[str, Any]) -> dict[str, Any]:
+        parsed = _TerminalStartParams.model_validate(params)
+        session_id = await self._pty_manager.start(
+            cwd=parsed.cwd,
+            command=parsed.command,
+            cols=parsed.cols,
+            rows=parsed.rows,
+            on_output=self._emit_terminal_output,
+        )
+        return {"session_id": session_id, "cols": parsed.cols, "rows": parsed.rows}
+
+    async def _handle_terminal_input(self, params: dict[str, Any]) -> dict[str, Any]:
+        parsed = _TerminalInputParams.model_validate(params)
+        await self._pty_manager.write(parsed.session_id, parsed.data)
+        return {"ok": True}
+
+    async def _handle_terminal_resize(self, params: dict[str, Any]) -> dict[str, Any]:
+        parsed = _TerminalResizeParams.model_validate(params)
+        resized = await self._pty_manager.resize(parsed.session_id, parsed.cols, parsed.rows)
+        return {"resized": resized}
+
+    async def _handle_terminal_read(self, params: dict[str, Any]) -> dict[str, Any]:
+        parsed = _TerminalSessionParams.model_validate(params)
+        output = await self._pty_manager.read_buffer(parsed.session_id)
+        return {"output": output}
+
+    async def _handle_terminal_close(self, params: dict[str, Any]) -> dict[str, Any]:
+        parsed = _TerminalSessionParams.model_validate(params)
+        closed = await self._pty_manager.close(parsed.session_id)
+        return {"closed": closed}
+
+    async def _handle_terminal_list(self, _params: dict[str, Any]) -> dict[str, Any]:
+        return {"sessions": self._pty_manager.list_sessions()}

@@ -13,10 +13,13 @@ from uuid import uuid4
 
 from codex_core.compaction import ContextCompactor
 from codex_core.config_loader import load_config
+from codex_core.execpolicy import ExecPolicyEngine
 from codex_core.instructions import load_agents_instructions
 from codex_core.interfaces import ApprovalGate, ModelProvider, ToolResult
+from codex_core.process import run_command_bounded
 from codex_core.providers import create_provider
 from codex_core.rollout import JsonlRolloutStore
+from codex_core.security import build_sanitized_env
 from codex_core.sqlite_index import SqliteThreadIndex, extract_body_text, extract_event_text
 from codex_core.tools import ToolRegistry
 from codex_protocol import (
@@ -27,6 +30,7 @@ from codex_protocol import (
     CollabToolCallItem,
     CommandExecutionItem,
     ContextCompactionItem,
+    ExecDecision,
     ExternalMessage,
     FileChangeEntry,
     FileChangeItem,
@@ -41,6 +45,7 @@ from codex_protocol import (
     LocalImageInput,
     McpToolCallItem,
     MentionInput,
+    PlanItem,
     ProtocolEvent,
     ReasoningItem,
     SkillInput,
@@ -64,6 +69,10 @@ ToolThreadItem = CommandExecutionItem | FileChangeItem | FunctionCallOutputItem
 
 _MAX_TURN_ITERATIONS = 8
 _DECLINED_TOOL_OUTPUT = "Tool execution declined by approval policy."
+_PLAN_MODE_INSTRUCTION = (
+    "You are in strict read-only PLAN MODE. Inspect the codebase and output a "
+    "structured markdown plan without modifying files or running shell commands."
+)
 _TERMINAL_TOOL_STATUSES: frozenset[ToolExecutionStatus] = frozenset(
     {
         ToolExecutionStatus.COMPLETED,
@@ -323,21 +332,31 @@ def _unknown_tool_notice(tool_call_id: str, tool_name: str) -> str:
     )
 
 
+def _inject_system_instruction(
+    messages: list[dict[str, Any]],
+    instruction: str,
+) -> list[dict[str, Any]]:
+    instruction_msg: dict[str, Any] = {
+        "role": "system",
+        "content": instruction,
+    }
+    if messages and messages[0].get("role") == "system":
+        return [messages[0], instruction_msg, *messages[1:]]
+    return [instruction_msg, *messages]
+
+
 def _inject_output_schema_instruction(
     messages: list[dict[str, Any]],
     output_schema: dict[str, Any],
 ) -> list[dict[str, Any]]:
     schema_json = json.dumps(output_schema, sort_keys=True)
-    instruction_msg: dict[str, Any] = {
-        "role": "system",
-        "content": (
+    return _inject_system_instruction(
+        messages,
+        (
             "You MUST respond ONLY with valid JSON conforming to the following JSON Schema "
             f"(no markdown code fences or extra text):\n{schema_json}"
         ),
-    }
-    if messages and messages[0].get("role") == "system":
-        return [messages[0], instruction_msg, *messages[1:]]
-    return [instruction_msg, *messages]
+    )
 
 
 def _validate_output_schema(final_response: str, output_schema: dict[str, Any]) -> None:
@@ -381,6 +400,7 @@ class CodexEngine:
         approval_gate: ApprovalGate | None = None,
         provider_factory: Callable[[str, CodexConfig], ModelProvider] | None = None,
         index: SqliteThreadIndex | None = None,
+        execpolicy: ExecPolicyEngine | None = None,
     ) -> None:
         self._explicit_provider: ModelProvider | None = provider
         self._provider_factory: ProviderFactory = provider_factory or create_provider
@@ -395,6 +415,7 @@ class CodexEngine:
             tools if tools is not None else ToolRegistry.default(config=self._config)
         )
         self._approval_gate: ApprovalGate | None = approval_gate
+        self._execpolicy: ExecPolicyEngine | None = execpolicy
 
         self._seq: dict[str, int] = {}
         self._active_turns: dict[tuple[str, str], asyncio.Task[Turn]] = {}
@@ -436,6 +457,10 @@ class CodexEngine:
     @property
     def approval_gate(self) -> ApprovalGate | None:
         return self._approval_gate
+
+    @property
+    def execpolicy(self) -> ExecPolicyEngine | None:
+        return self._execpolicy
 
     def _next_seq(self, thread_id: str) -> int:
         current = self._seq.get(thread_id, 0) + 1
@@ -822,7 +847,11 @@ class CodexEngine:
             item = ev.item
             if isinstance(
                 item,
-                UserMessageItem | AgentMessageItem | ReasoningItem | ContextCompactionItem,
+                UserMessageItem
+                | AgentMessageItem
+                | ReasoningItem
+                | ContextCompactionItem
+                | PlanItem,
             ):
                 if item.status != ItemStatus.COMPLETED:
                     continue
@@ -1106,6 +1135,8 @@ class CodexEngine:
         mode: WorkMode = WorkMode.DEFAULT,
         idempotency_key: str | None = None,
         output_schema: dict[str, Any] | None = None,
+        goal_verify_command: str | None = None,
+        max_goal_rounds: int = 3,
         on_event: EventCallback | None = None,
     ) -> tuple[Turn, asyncio.Task[Turn]]:
         """Start a turn in a background ``asyncio.Task`` and immediately return ``(turn, task)``."""
@@ -1145,6 +1176,8 @@ class CodexEngine:
                 turn=turn,
                 inputs=list(inputs),
                 output_schema=output_schema,
+                goal_verify_command=goal_verify_command,
+                max_goal_rounds=max_goal_rounds,
                 on_event=on_event,
             ),
             name=f"codex-turn-{turn.id}",
@@ -1160,6 +1193,8 @@ class CodexEngine:
         mode: WorkMode = WorkMode.DEFAULT,
         idempotency_key: str | None = None,
         output_schema: dict[str, Any] | None = None,
+        goal_verify_command: str | None = None,
+        max_goal_rounds: int = 3,
         on_event: EventCallback | None = None,
     ) -> Turn:
         """Run a full turn to completion and return the resulting ``Turn``."""
@@ -1169,6 +1204,8 @@ class CodexEngine:
             mode=mode,
             idempotency_key=idempotency_key,
             output_schema=output_schema,
+            goal_verify_command=goal_verify_command,
+            max_goal_rounds=max_goal_rounds,
             on_event=on_event,
         )
         return await task
@@ -1208,6 +1245,51 @@ class CodexEngine:
             self._active_turn_meta.pop(key, None)
         return True
 
+    async def _decline_tool_call(
+        self,
+        *,
+        thread: Thread,
+        turn: Turn,
+        item: ToolThreadItem,
+        tool_call_id: str,
+        tool_name: str,
+        message: str,
+        on_event: EventCallback | None,
+    ) -> tuple[ToolThreadItem, dict[str, Any]]:
+        _set_execution_status(item, ToolExecutionStatus.DECLINED)
+        item.status = ItemStatus.DECLINED
+        if isinstance(item, FunctionCallOutputItem):
+            item.output = message
+        elif isinstance(item, CommandExecutionItem):
+            item.stderr = message
+        await self._emit(
+            thread,
+            ItemStatusChangedEvent(
+                thread_id=thread.id,
+                turn_id=turn.id,
+                item_id=item.id,
+                tool_call_id=tool_call_id,
+                execution_status=ToolExecutionStatus.DECLINED,
+            ),
+            fsync=True,
+            on_event=on_event,
+        )
+        await self._emit(
+            thread,
+            ItemCompletedEvent(
+                thread_id=thread.id,
+                turn_id=turn.id,
+                item=item.model_copy(deep=True),
+            ),
+            on_event=on_event,
+        )
+        return item, {
+            "role": "tool",
+            "tool_call_id": tool_call_id,
+            "name": tool_name,
+            "content": message,
+        }
+
     async def _execute_single_tool_call(
         self,
         *,
@@ -1237,6 +1319,39 @@ class CodexEngine:
 
         tool = self._tools.get(tool_name)
         is_mutating = self._tools.is_mutating(tool_name)
+
+        # Strict Plan Mode enforcement: never approve or execute any mutating tool.
+        if turn.mode == WorkMode.PLAN and is_mutating:
+            return await self._decline_tool_call(
+                thread=thread,
+                turn=turn,
+                item=item,
+                tool_call_id=tool_call_id,
+                tool_name=tool_name,
+                message=f"Mutating tool '{tool_name}' is forbidden in Plan Mode (read-only).",
+                on_event=on_event,
+            )
+
+        # Execpolicy enforcement: block FORBIDDEN shell commands before approval or execution.
+        if (
+            parse_error is None
+            and tool_name == "run_command"
+            and self._execpolicy is not None
+        ):
+            raw_command = arguments.get("command", "")
+            command_str = raw_command if isinstance(raw_command, str) else str(raw_command)
+            verdict = self._execpolicy.evaluate(command_str)
+            if verdict.decision == ExecDecision.FORBIDDEN:
+                reason = verdict.reason or "command matches a forbidden execpolicy rule"
+                return await self._decline_tool_call(
+                    thread=thread,
+                    turn=turn,
+                    item=item,
+                    tool_call_id=tool_call_id,
+                    tool_name=tool_name,
+                    message=f"Command blocked by execpolicy: {reason}",
+                    on_event=on_event,
+                )
 
         if (
             parse_error is None
@@ -1300,37 +1415,15 @@ class CodexEngine:
                 raise asyncio.CancelledError("Tool execution cancelled by approval gate")
 
             if decision == ApprovalDecision.DECLINE:
-                _set_execution_status(item, ToolExecutionStatus.DECLINED)
-                item.status = ItemStatus.DECLINED
-                if isinstance(item, FunctionCallOutputItem):
-                    item.output = _DECLINED_TOOL_OUTPUT
-                await self._emit(
-                    thread,
-                    ItemStatusChangedEvent(
-                        thread_id=thread.id,
-                        turn_id=turn.id,
-                        item_id=item.id,
-                        tool_call_id=tool_call_id,
-                        execution_status=ToolExecutionStatus.DECLINED,
-                    ),
-                    fsync=True,
+                return await self._decline_tool_call(
+                    thread=thread,
+                    turn=turn,
+                    item=item,
+                    tool_call_id=tool_call_id,
+                    tool_name=tool_name,
+                    message=_DECLINED_TOOL_OUTPUT,
                     on_event=on_event,
                 )
-                await self._emit(
-                    thread,
-                    ItemCompletedEvent(
-                        thread_id=thread.id,
-                        turn_id=turn.id,
-                        item=item.model_copy(deep=True),
-                    ),
-                    on_event=on_event,
-                )
-                return item, {
-                    "role": "tool",
-                    "tool_call_id": tool_call_id,
-                    "name": tool_name,
-                    "content": _DECLINED_TOOL_OUTPUT,
-                }
 
         _set_execution_status(item, ToolExecutionStatus.RUNNING)
         await self._emit(
@@ -1440,6 +1533,102 @@ class CodexEngine:
             messages.append({"role": "user", "content": _render_inputs(steer_inputs)})
         return True
 
+    async def _run_goal_verification(
+        self,
+        *,
+        thread: Thread,
+        turn: Turn,
+        cfg: CodexConfig,
+        command: str,
+        goal_round: int,
+        on_event: EventCallback | None,
+    ) -> tuple[bool, str]:
+        """Run Goal Mode verification via ``run_command_bounded`` and emit a command item."""
+        verify_call_id = f"goal_verify_{goal_round}_{uuid4().hex[:8]}"
+        verify_item = CommandExecutionItem(
+            tool_call_id=verify_call_id,
+            command=command,
+            cwd=thread.cwd,
+            status=ItemStatus.IN_PROGRESS,
+            execution_status=ToolExecutionStatus.PLANNED,
+        )
+        await self._emit(
+            thread,
+            ItemStartedEvent(
+                thread_id=thread.id,
+                turn_id=turn.id,
+                item=verify_item.model_copy(deep=True),
+            ),
+            on_event=on_event,
+        )
+        verify_item.execution_status = ToolExecutionStatus.RUNNING
+        await self._emit(
+            thread,
+            ItemStatusChangedEvent(
+                thread_id=thread.id,
+                turn_id=turn.id,
+                item_id=verify_item.id,
+                tool_call_id=verify_call_id,
+                execution_status=ToolExecutionStatus.RUNNING,
+            ),
+            fsync=True,
+            on_event=on_event,
+        )
+
+        workspace_lock = self._get_workspace_lock(thread.cwd)
+        async with workspace_lock:
+            env = build_sanitized_env(cfg.shell_environment_policy)
+            cmd_result = await run_command_bounded(
+                command,
+                cwd=Path(thread.cwd),
+                env=env,
+                max_output_bytes=cfg.max_command_output_bytes,
+            )
+
+        passed = not cmd_result.timed_out and cmd_result.exit_code == 0
+        exec_status = ToolExecutionStatus.COMPLETED if passed else ToolExecutionStatus.FAILED
+        item_status = ItemStatus.COMPLETED if passed else ItemStatus.FAILED
+
+        verify_item.stdout = cmd_result.stdout
+        verify_item.stderr = cmd_result.stderr
+        verify_item.exit_code = cmd_result.exit_code
+        verify_item.stdout_truncated = cmd_result.stdout_truncated
+        verify_item.stderr_truncated = cmd_result.stderr_truncated
+        verify_item.status = item_status
+        verify_item.execution_status = exec_status
+
+        await self._emit(
+            thread,
+            ItemStatusChangedEvent(
+                thread_id=thread.id,
+                turn_id=turn.id,
+                item_id=verify_item.id,
+                tool_call_id=verify_call_id,
+                execution_status=exec_status,
+            ),
+            fsync=True,
+            on_event=on_event,
+        )
+        turn.items.append(verify_item)
+        await self._emit(
+            thread,
+            ItemCompletedEvent(
+                thread_id=thread.id,
+                turn_id=turn.id,
+                item=verify_item.model_copy(deep=True),
+            ),
+            on_event=on_event,
+        )
+
+        lines = [f"Command: {command}", f"exit_code: {cmd_result.exit_code}"]
+        if cmd_result.timed_out:
+            lines.append("timed_out: true")
+        if cmd_result.stdout:
+            lines.append(f"stdout:\n{cmd_result.stdout}")
+        if cmd_result.stderr:
+            lines.append(f"stderr:\n{cmd_result.stderr}")
+        return passed, "\n".join(lines)
+
     async def _execute_turn(
         self,
         *,
@@ -1447,6 +1636,8 @@ class CodexEngine:
         turn: Turn,
         inputs: list[InputItem],
         output_schema: dict[str, Any] | None = None,
+        goal_verify_command: str | None = None,
+        max_goal_rounds: int = 3,
         on_event: EventCallback | None,
     ) -> Turn:
         key = (thread.id, turn.id)
@@ -1493,9 +1684,30 @@ class CodexEngine:
 
             messages.append({"role": "user", "content": _render_inputs(inputs)})
 
-            tool_schemas = self._tools.list_schemas()
+            normalized_verify_cmd = (
+                goal_verify_command.strip()
+                if isinstance(goal_verify_command, str) and goal_verify_command.strip()
+                else None
+            )
+            effective_max_goal_rounds = max(1, max_goal_rounds)
+            goal_mode_active = turn.mode == WorkMode.GOAL and normalized_verify_cmd is not None
+            goal_round = 0
 
-            for _iteration in range(_MAX_TURN_ITERATIONS):
+            tool_schemas = self._tools.list_schemas()
+            if turn.mode == WorkMode.PLAN:
+                tool_schemas = [
+                    schema
+                    for schema in tool_schemas
+                    if not self._tools.is_mutating(str(schema.get("name", "")))
+                ]
+
+            max_iterations = (
+                _MAX_TURN_ITERATIONS * effective_max_goal_rounds
+                if goal_mode_active
+                else _MAX_TURN_ITERATIONS
+            )
+
+            for _iteration in range(max_iterations):
                 if self._compactor.should_compact(messages, cfg):
                     compacted_messages, compaction_item = await self._compactor.compact(messages)
                     messages[:] = compacted_messages
@@ -1530,11 +1742,15 @@ class CodexEngine:
                 tool_calls: list[dict[str, Any]] = []
                 partial_text = ""
 
-                request_messages = (
-                    _inject_output_schema_instruction(messages, output_schema)
-                    if output_schema is not None
-                    else list(messages)
-                )
+                request_messages = list(messages)
+                if turn.mode == WorkMode.PLAN:
+                    request_messages = _inject_system_instruction(
+                        request_messages, _PLAN_MODE_INSTRUCTION
+                    )
+                if output_schema is not None:
+                    request_messages = _inject_output_schema_instruction(
+                        request_messages, output_schema
+                    )
 
                 stream = provider.stream(
                     model=thread.model,
@@ -1676,6 +1892,31 @@ class CodexEngine:
                         on_event=on_event,
                     ):
                         continue
+                    if goal_mode_active and normalized_verify_cmd is not None:
+                        goal_round += 1
+                        passed, verify_output = await self._run_goal_verification(
+                            thread=thread,
+                            turn=turn,
+                            cfg=cfg,
+                            command=normalized_verify_cmd,
+                            goal_round=goal_round,
+                            on_event=on_event,
+                        )
+                        if passed:
+                            break
+                        if goal_round < effective_max_goal_rounds:
+                            messages.append(
+                                {
+                                    "role": "user",
+                                    "content": (
+                                        f"[GOAL VERIFICATION FAILED "
+                                        f"(round {goal_round}/{effective_max_goal_rounds})]\n"
+                                        f"{verify_output}\n"
+                                        "Please fix the issue and satisfy the goal verification."
+                                    ),
+                                }
+                            )
+                            continue
                     break
 
                 all_read_only = all(
@@ -1721,6 +1962,32 @@ class CodexEngine:
 
             if output_schema is not None:
                 _validate_output_schema(final_response, output_schema)
+
+            if turn.mode == WorkMode.PLAN and final_response.strip():
+                plan_item = PlanItem(
+                    markdown=final_response,
+                    status=ItemStatus.IN_PROGRESS,
+                )
+                await self._emit(
+                    thread,
+                    ItemStartedEvent(
+                        thread_id=thread.id,
+                        turn_id=turn.id,
+                        item=plan_item.model_copy(deep=True),
+                    ),
+                    on_event=on_event,
+                )
+                plan_item.status = ItemStatus.COMPLETED
+                turn.items.append(plan_item)
+                await self._emit(
+                    thread,
+                    ItemCompletedEvent(
+                        thread_id=thread.id,
+                        turn_id=turn.id,
+                        item=plan_item.model_copy(deep=True),
+                    ),
+                    on_event=on_event,
+                )
 
             turn.usage = total_usage
             turn.status = TurnStatus.COMPLETED

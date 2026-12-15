@@ -1,5 +1,6 @@
 """codex-server: headless JSON-RPC 2.0 app-server daemon."""
 
+from codex_server.pty_backend import PtyManager, PtySession
 from codex_server.server import (
     BoundedEventQueue,
     CodexAppServer,
@@ -13,6 +14,8 @@ __all__ = [
     "BoundedEventQueue",
     "CodexAppServer",
     "NotificationSink",
+    "PtyManager",
+    "PtySession",
     "RequestSink",
     "WebSocketAppServer",
     "run_stdio_server",
