@@ -472,6 +472,10 @@ class CodexMainWindow(QMainWindow):
         else:
             self._token_label.setText(f"0 / {config.model_context_window:,} tokens")
 
+        from codex_desktop.main import configure_desktop_logging
+
+        configure_desktop_logging(enabled=config.debug_logging)
+
         self._status_message.setText(
             f"Settings updated ({config.model_provider} / {config.model})"
         )

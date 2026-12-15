@@ -18,29 +18,50 @@ from codex_desktop.theme import ThemeName
 logger = logging.getLogger("codex_desktop")
 
 
-def _configure_desktop_logging() -> Path:
-    """Write desktop diagnostics and uncaught exceptions to ``<codex_home>/desktop.log``."""
+_DESKTOP_LOG_HANDLER_ATTR = "_codex_desktop_log_handler"
+
+
+def configure_desktop_logging(*, enabled: bool) -> Path | None:
+    """Enable or disable debug file logging to ``<codex_home>/desktop.log``."""
+    root_logger = logging.getLogger()
+
+    if not enabled:
+        for handler in list(root_logger.handlers):
+            if getattr(handler, _DESKTOP_LOG_HANDLER_ATTR, False):
+                root_logger.removeHandler(handler)
+                handler.close()
+        sys.excepthook = sys.__excepthook__
+        return None
+
     log_dir = get_codex_home()
     log_dir.mkdir(parents=True, exist_ok=True)
-    log_path = log_dir / "desktop.log"
+    log_path = (log_dir / "desktop.log").resolve()
 
-    root_logger = logging.getLogger()
-    if not any(
-        isinstance(h, RotatingFileHandler) and Path(h.baseFilename) == log_path.resolve()
-        for h in root_logger.handlers
-    ):
+    # Remove stale desktop log handler if pointing to a different CODEX_PY_HOME
+    already_attached = False
+    for handler in list(root_logger.handlers):
+        if getattr(handler, _DESKTOP_LOG_HANDLER_ATTR, False):
+            if isinstance(handler, RotatingFileHandler) and Path(handler.baseFilename) == log_path:
+                already_attached = True
+            else:
+                root_logger.removeHandler(handler)
+                handler.close()
+
+    if not already_attached:
         handler = RotatingFileHandler(
             log_path,
             maxBytes=2 * 1024 * 1024,
             backupCount=2,
             encoding="utf-8",
         )
+        setattr(handler, _DESKTOP_LOG_HANDLER_ATTR, True)
         handler.setFormatter(
             logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
         )
         root_logger.addHandler(handler)
         if root_logger.level == logging.NOTSET or root_logger.level > logging.INFO:
             root_logger.setLevel(logging.INFO)
+        logger.info("Desktop debug logging enabled: %s", log_path)
 
     def _excepthook(
         exc_type: type[BaseException],
@@ -124,13 +145,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         app.setOrganizationName("codex-py")
         created_app = True
 
-    if not args.smoke_exit:
-        _configure_desktop_logging()
-
     controller = DesktopBackendController(
         use_websocket=bool(args.websocket),
         persist_state=not args.smoke_exit,
     )
+    if not args.smoke_exit:
+        configure_desktop_logging(enabled=controller.config.debug_logging)
     window = CodexMainWindow(
         controller=controller,
         provider=args.provider,

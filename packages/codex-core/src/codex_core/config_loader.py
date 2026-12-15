@@ -289,6 +289,7 @@ def save_user_config(config: CodexConfig, *, home: Path | None = None) -> Path:
         f"compact_threshold_ratio = {_toml_value(config.compact_threshold_ratio)}",
         f"max_turn_iterations = {_toml_value(config.max_turn_iterations)}",
         f"unlimited_turn_iterations = {_toml_value(config.unlimited_turn_iterations)}",
+        f"debug_logging = {_toml_value(config.debug_logging)}",
         f"approval_policy = {_toml_value(config.approval_policy.value)}",
         f"approvals_reviewer = {_toml_value(config.approvals_reviewer.value)}",
         f"sandbox_mode = {_toml_value(config.sandbox_mode.value)}",

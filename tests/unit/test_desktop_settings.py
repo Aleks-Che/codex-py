@@ -176,6 +176,8 @@ async def test_settings_dialog_add_preset_probe_and_accept(
 
         dialog.max_turn_iterations_spin.setValue(120)
         dialog.unlimited_iterations_checkbox.setChecked(True)
+        assert dialog.debug_logging_checkbox.isChecked() is False
+        dialog.debug_logging_checkbox.setChecked(True)
         app.processEvents()
         assert dialog.max_turn_iterations_spin.isEnabled() is False
 
@@ -201,6 +203,7 @@ async def test_settings_dialog_add_preset_probe_and_accept(
         assert result_cfg.model_context_window == 200_000
         assert result_cfg.max_turn_iterations == 120
         assert result_cfg.unlimited_turn_iterations is True
+        assert result_cfg.debug_logging is True
 
         assert dialog.pending_api_keys() == {"openrouter": "sk-or-test-secret-123"}
         assert dialog.cleared_api_keys() == set()
@@ -277,6 +280,7 @@ async def test_main_window_settings_save_persists_and_live_reloads(
         updated_cfg.model_context_window = 256_000
         updated_cfg.max_turn_iterations = 150
         updated_cfg.unlimited_turn_iterations = True
+        updated_cfg.debug_logging = True
 
         await window.apply_settings(
             updated_cfg,
@@ -294,13 +298,23 @@ async def test_main_window_settings_save_persists_and_live_reloads(
         assert "qwen3-coder:30b" in raw_toml
         assert "sk-or-live-secret" not in raw_toml
 
+        # Debug log file created when debug_logging=True
+        assert (codex_home / "desktop.log").is_file()
+
         # Reloading from disk reflects the persisted defaults and provider.
         reloaded = load_config(cwd=workspace, home=codex_home).config
         assert reloaded.model_provider == "openrouter"
         assert reloaded.model == "qwen3-coder:30b"
         assert reloaded.max_turn_iterations == 150
         assert reloaded.unlimited_turn_iterations is True
+        assert reloaded.debug_logging is True
         assert "openrouter" in reloaded.model_providers
+
+        # Disabling debug_logging live detaches the desktop.log handler cleanly
+        off_cfg = reloaded.model_copy(update={"debug_logging": False})
+        await window.apply_settings(off_cfg, persist=True)
+        reloaded_off = load_config(cwd=workspace, home=codex_home).config
+        assert reloaded_off.debug_logging is False
 
         # 2. API key stored in OS keyring under provider display name.
         assert keyring_store[("codex-py", "OpenRouter")] == "sk-or-live-secret"

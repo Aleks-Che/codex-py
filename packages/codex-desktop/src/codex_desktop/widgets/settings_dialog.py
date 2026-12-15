@@ -459,6 +459,15 @@ class SettingsDialog(QDialog):
         limit_row.addWidget(self.unlimited_iterations_checkbox)
         form.addRow("Turn Step Limit:", limit_row)
 
+        self.debug_logging_checkbox = QCheckBox(
+            "Enable debug log file (~/.codex-py/desktop.log)", tab
+        )
+        self.debug_logging_checkbox.setObjectName("debugLoggingCheckbox")
+        self.debug_logging_checkbox.setToolTip(
+            "Write application diagnostics and uncaught exceptions to desktop.log (off by default)"
+        )
+        form.addRow("Diagnostics:", self.debug_logging_checkbox)
+
         outer.addLayout(form)
         outer.addStretch(1)
         return tab
@@ -647,6 +656,7 @@ class SettingsDialog(QDialog):
         updated.model_context_window = int(self.context_window_spin.value())
         updated.max_turn_iterations = int(self.max_turn_iterations_spin.value())
         updated.unlimited_turn_iterations = self.unlimited_iterations_checkbox.isChecked()
+        updated.debug_logging = self.debug_logging_checkbox.isChecked()
         return CodexConfig.model_validate(updated.model_dump(mode="json"))
 
     def pending_api_keys(self) -> dict[str, str]:
@@ -768,6 +778,7 @@ class SettingsDialog(QDialog):
         unlimited = bool(self._original_config.unlimited_turn_iterations)
         self.unlimited_iterations_checkbox.setChecked(unlimited)
         self.max_turn_iterations_spin.setEnabled(not unlimited)
+        self.debug_logging_checkbox.setChecked(bool(self._original_config.debug_logging))
 
     def _on_unlimited_iterations_toggled(self, checked: bool) -> None:
         self.max_turn_iterations_spin.setEnabled(not checked)
