@@ -28,15 +28,12 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QSplitter,
     QTabWidget,
-    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from codex_core import (
     BUILTIN_SKILLS,
-    COMMIT_LANGUAGES,
-    COMMIT_PROMPT_PRESETS,
     ProviderProbeResult,
     SkillMetadata,
     delete_user_skill,
@@ -49,7 +46,6 @@ from codex_core import (
 from codex_protocol import (
     ApprovalPolicy,
     CodexConfig,
-    CommitConfig,
     ModelProviderConfig,
     ProviderCapabilities,
     ReasoningEffort,
@@ -231,11 +227,9 @@ class SettingsDialog(QDialog):
 
         self._providers_tab = self._build_providers_tab()
         self._general_tab = self._build_general_tab()
-        self._commit_tab = self._build_commit_prompts_tab()
         self._skills_tab = self._build_skills_tab()
         self.tabs.addTab(self._providers_tab, "API Providers")
         self.tabs.addTab(self._general_tab, "General Defaults")
-        self.tabs.addTab(self._commit_tab, "Commit Prompts")
         self.tabs.addTab(self._skills_tab, "Skills")
 
         self.button_box = QDialogButtonBox(
@@ -569,88 +563,6 @@ class SettingsDialog(QDialog):
         outer.addStretch(1)
         return tab
 
-    def _build_commit_prompts_tab(self) -> QWidget:
-        tab = QWidget(self.tabs)
-        layout = QVBoxLayout(tab)
-        layout.setContentsMargins(16, 14, 16, 14)
-        layout.setSpacing(10)
-
-        header = QLabel("AI Commit Message · Summary + Description", tab)
-        header.setProperty("secondary", True)
-        layout.addWidget(header)
-
-        lang_row = QHBoxLayout()
-        lang_row.setSpacing(8)
-        lang_row.addWidget(QLabel("Message language:", tab))
-        self.commit_language_combo = QComboBox(tab)
-        self.commit_language_combo.setObjectName("commitLanguageCombo")
-        self.commit_language_combo.setEditable(True)
-        for lang in COMMIT_LANGUAGES:
-            self.commit_language_combo.addItem(lang, lang)
-        lang_row.addWidget(self.commit_language_combo, stretch=1)
-        layout.addLayout(lang_row)
-
-        preset_caption = QLabel(
-            "Style presets — click to apply (the prompt remains editable):", tab
-        )
-        preset_caption.setProperty("muted", True)
-        layout.addWidget(preset_caption)
-
-        presets_row = QHBoxLayout()
-        presets_row.setSpacing(6)
-        self._commit_preset_buttons: dict[str, QToolButton] = {}
-        for key, (label, _prompt_text) in COMMIT_PROMPT_PRESETS.items():
-            btn = QToolButton(tab)
-            btn.setObjectName(f"commitPreset_{key}")
-            btn.setText(label)
-            btn.setCheckable(True)
-            btn.setToolTip("Apply this commit message style preset")
-            btn.clicked.connect(
-                lambda _checked=False, preset_key=key: self._apply_commit_preset(preset_key)
-            )
-            presets_row.addWidget(btn)
-            self._commit_preset_buttons[key] = btn
-        presets_row.addStretch(1)
-        layout.addLayout(presets_row)
-
-        self.commit_prompt_edit = QPlainTextEdit(tab)
-        self.commit_prompt_edit.setObjectName("commitPromptEdit")
-        self.commit_prompt_edit.setMinimumHeight(130)
-        layout.addWidget(self.commit_prompt_edit, stretch=1)
-
-        self.commit_include_branch_checkbox = QCheckBox(
-            "Include branch name ([branch])", tab
-        )
-        self.commit_include_branch_checkbox.setObjectName("commitIncludeBranchCheckbox")
-        layout.addWidget(self.commit_include_branch_checkbox)
-
-        self._commit_branch_targets = QWidget(tab)
-        branch_row = QHBoxLayout(self._commit_branch_targets)
-        branch_row.setContentsMargins(24, 0, 0, 0)
-        branch_row.setSpacing(12)
-        self.commit_branch_summary_checkbox = QCheckBox(
-            "In summary", self._commit_branch_targets
-        )
-        self.commit_branch_summary_checkbox.setObjectName("commitBranchSummaryCheckbox")
-        self.commit_branch_description_checkbox = QCheckBox(
-            "In description", self._commit_branch_targets
-        )
-        self.commit_branch_description_checkbox.setObjectName("commitBranchDescriptionCheckbox")
-        branch_row.addWidget(self.commit_branch_summary_checkbox)
-        branch_row.addWidget(self.commit_branch_description_checkbox)
-        branch_row.addStretch(1)
-        layout.addWidget(self._commit_branch_targets)
-
-        hint = QLabel(
-            "Language and strict JSON summary/description format are applied automatically. "
-            "Git Flow uses the branch name only as a hint; the actual diff takes precedence.",
-            tab,
-        )
-        hint.setWordWrap(True)
-        hint.setProperty("muted", True)
-        layout.addWidget(hint)
-        return tab
-
     def _build_skills_tab(self) -> QWidget:
         tab = QWidget(self.tabs)
         layout = QVBoxLayout(tab)
@@ -785,8 +697,6 @@ class SettingsDialog(QDialog):
         self.test_connection_button.clicked.connect(self._on_test_connection_clicked)
         self.use_default_model_button.clicked.connect(self._on_use_default_model_clicked)
         self.unlimited_iterations_checkbox.toggled.connect(self._on_unlimited_iterations_toggled)
-        self.commit_prompt_edit.textChanged.connect(self._sync_commit_preset_buttons)
-        self.commit_include_branch_checkbox.toggled.connect(self._on_commit_include_branch_toggled)
 
         self.skills_list.currentItemChanged.connect(self._on_skill_list_changed)
         self.skills_list.itemChanged.connect(self._on_skill_item_check_changed)
@@ -949,21 +859,6 @@ class SettingsDialog(QDialog):
         updated.max_turn_iterations = int(self.max_turn_iterations_spin.value())
         updated.unlimited_turn_iterations = self.unlimited_iterations_checkbox.isChecked()
         updated.debug_logging = self.debug_logging_checkbox.isChecked()
-
-        commit_prompt = self.commit_prompt_edit.toPlainText().strip()
-        commit_preset = next(
-            (key for key, (_label, text) in COMMIT_PROMPT_PRESETS.items() if text == commit_prompt),
-            "custom",
-        )
-        updated.commit = CommitConfig(
-            language=self.commit_language_combo.currentText().strip() or "Русский",
-            preset=commit_preset,
-            prompt=commit_prompt or updated.commit.prompt,
-            include_branch_name=self.commit_include_branch_checkbox.isChecked(),
-            branch_in_summary=self.commit_branch_summary_checkbox.isChecked(),
-            branch_in_description=self.commit_branch_description_checkbox.isChecked(),
-            max_diff_chars=updated.commit.max_diff_chars,
-        )
         updated.disabled_skills = sorted(self._disabled_skills)
         return CodexConfig.model_validate(updated.model_dump(mode="json"))
 
@@ -1091,32 +986,8 @@ class SettingsDialog(QDialog):
         self.max_turn_iterations_spin.setEnabled(not unlimited)
         self.debug_logging_checkbox.setChecked(bool(self._original_config.debug_logging))
 
-        commit_cfg = self._original_config.commit
-        self.commit_language_combo.setCurrentText(commit_cfg.language)
-        self.commit_prompt_edit.setPlainText(commit_cfg.prompt)
-        self.commit_include_branch_checkbox.setChecked(commit_cfg.include_branch_name)
-        self.commit_branch_summary_checkbox.setChecked(commit_cfg.branch_in_summary)
-        self.commit_branch_description_checkbox.setChecked(commit_cfg.branch_in_description)
-        self._commit_branch_targets.setVisible(commit_cfg.include_branch_name)
-        self._sync_commit_preset_buttons()
-
     def _on_unlimited_iterations_toggled(self, checked: bool) -> None:
         self.max_turn_iterations_spin.setEnabled(not checked)
-
-    def _apply_commit_preset(self, preset_key: str) -> None:
-        preset_entry = COMMIT_PROMPT_PRESETS.get(preset_key)
-        if preset_entry is None:
-            return
-        self.commit_prompt_edit.setPlainText(preset_entry[1])
-        self._sync_commit_preset_buttons()
-
-    def _sync_commit_preset_buttons(self) -> None:
-        current_prompt = self.commit_prompt_edit.toPlainText().strip()
-        for key, btn in self._commit_preset_buttons.items():
-            btn.setChecked(current_prompt == COMMIT_PROMPT_PRESETS[key][1])
-
-    def _on_commit_include_branch_toggled(self, checked: bool) -> None:
-        self._commit_branch_targets.setVisible(checked)
 
     # ------------------------------------------------------------------
     # Skills Management

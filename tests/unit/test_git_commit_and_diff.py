@@ -237,17 +237,22 @@ def test_commit_config_toml_roundtrip_and_settings_dialog_tab(tmp_path: Path) ->
     app = _ensure_qapp()
     codex_home = tmp_path / "codex_home"
 
-    dialog = SettingsDialog(CodexConfig(), cwd=tmp_path, skills_home=codex_home)
+    base_cfg = CodexConfig(
+        commit=CommitConfig(
+            language="English",
+            preset="git_flow",
+            prompt=COMMIT_PROMPT_PRESETS["git_flow"][1],
+            include_branch_name=True,
+            branch_in_summary=True,
+            branch_in_description=True,
+        )
+    )
+    dialog = SettingsDialog(base_cfg, cwd=tmp_path, skills_home=codex_home)
     try:
-        assert dialog.tabs.count() == 4
-        assert dialog.tabs.tabText(2) == "Commit Prompts"
-        assert dialog.tabs.tabText(3) == "Skills"
-
-        dialog.commit_language_combo.setCurrentText("English")
-        dialog._apply_commit_preset("git_flow")
-        dialog.commit_include_branch_checkbox.setChecked(True)
-        dialog.commit_branch_summary_checkbox.setChecked(True)
-        dialog.commit_branch_description_checkbox.setChecked(True)
+        assert dialog.tabs.count() == 3
+        assert dialog.tabs.tabText(0) == "API Providers"
+        assert dialog.tabs.tabText(1) == "General Defaults"
+        assert dialog.tabs.tabText(2) == "Skills"
 
         # Verify Skills tab: built-ins listed, auto-commit unchecked by default, toggle + CRUD.
         assert dialog.select_skill("auto-commit")
@@ -273,12 +278,7 @@ def test_commit_config_toml_roundtrip_and_settings_dialog_tab(tmp_path: Path) ->
         assert not (codex_home / "skills" / "release-notes").exists()
 
         result_cfg = dialog.result_config()
-        assert result_cfg.commit.language == "English"
-        assert result_cfg.commit.preset == "git_flow"
-        assert result_cfg.commit.prompt == COMMIT_PROMPT_PRESETS["git_flow"][1]
-        assert result_cfg.commit.include_branch_name is True
-        assert result_cfg.commit.branch_in_summary is True
-        assert result_cfg.commit.branch_in_description is True
+        assert result_cfg.commit == base_cfg.commit
         assert "auto-commit" not in result_cfg.disabled_skills
     finally:
         dialog.close()
