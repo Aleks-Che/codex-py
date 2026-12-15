@@ -25,6 +25,7 @@ from codex_desktop.widgets.chat_panel import (
 from codex_desktop.widgets.sidebar import ProjectDialog, ProjectSidebarWidget
 from codex_protocol import (
     AgentMessageItem,
+    CodexConfig,
     CommandExecutionItem,
     FileChangeEntry,
     FileChangeItem,
@@ -32,6 +33,7 @@ from codex_protocol import (
     ReasoningItem,
     TextInput,
     Thread,
+    TurnStatus,
     UserMessageItem,
 )
 
@@ -608,3 +610,59 @@ def test_chat_scroll_is_user_owned_and_auto_scrolls_only_at_bottom() -> None:
     assert sb.value() == sb.maximum()
 
     panel.close()
+
+
+def test_empty_composer_submit_resumes_existing_chat_only() -> None:
+    _ensure_qapp()
+    panel = ChatPanelWidget()
+    submitted: list[tuple[str, list[object]]] = []
+    panel.prompt_submitted.connect(lambda text, att: submitted.append((text, att)))
+
+    # Brand-new chat with no history: empty send is ignored.
+    panel.send_button.click()
+    assert submitted == []
+
+    # Chat with existing history (e.g. interrupted session): empty send resumes cleanly.
+    thread = Thread(cwd="/repo", model="m1", provider="fake")
+    model = ThreadUiModel(thread=thread, run_state="idle")
+    model.upsert_item(UserMessageItem(content=[TextInput(text="Build game")]))
+    panel.render_thread(model)
+
+    panel.send_button.click()
+    assert submitted == [("", [])]
+    panel.close()
+
+
+async def test_empty_resume_turn_continues_session_without_blank_user_bubble(
+    tmp_path: Path,
+) -> None:
+    provider = FakeModelProvider(
+        scripted_responses=[
+            [ModelChunk(text_delta="Part 1", finish_reason="stop")],
+            [ModelChunk(text_delta="Part 2 resumed!", finish_reason="stop")],
+        ]
+    )
+    store = JsonlRolloutStore(tmp_path / "sessions")
+    engine = CodexEngine(
+        provider=provider,
+        store=store,
+        config=CodexConfig(model_provider="fake", model="fake"),
+        enable_subagents=False,
+    )
+    thread = await engine.start_thread(cwd=str(tmp_path), provider="fake", model="fake")
+    first_turn = await engine.run_turn(
+        thread_id=thread.id,
+        inputs=[TextInput(text="Start task")],
+    )
+    assert first_turn.status == TurnStatus.COMPLETED
+
+    resumed_turn = await engine.run_turn(
+        thread_id=thread.id,
+        inputs=[],
+    )
+    assert resumed_turn.status == TurnStatus.COMPLETED
+    assert not any(isinstance(item, UserMessageItem) for item in resumed_turn.items)
+    assert any(
+        isinstance(item, AgentMessageItem) and item.text == "Part 2 resumed!"
+        for item in resumed_turn.items
+    )

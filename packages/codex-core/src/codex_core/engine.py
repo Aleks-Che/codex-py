@@ -1981,29 +1981,44 @@ class CodexEngine:
                 on_event=on_event,
             )
 
-            user_item = UserMessageItem(content=list(inputs), status=ItemStatus.IN_PROGRESS)
-            await self._emit(
-                thread,
-                ItemStartedEvent(
-                    thread_id=thread.id,
-                    turn_id=turn.id,
-                    item=user_item.model_copy(deep=True),
-                ),
-                on_event=on_event,
+            rendered_user_text = _render_inputs(inputs)
+            is_resume_turn = not inputs or (
+                not rendered_user_text.strip()
+                and all(isinstance(inp, TextInput) for inp in inputs)
             )
-            user_item.status = ItemStatus.COMPLETED
-            turn.items.append(user_item)
-            await self._emit(
-                thread,
-                ItemCompletedEvent(
-                    thread_id=thread.id,
-                    turn_id=turn.id,
-                    item=user_item.model_copy(deep=True),
-                ),
-                on_event=on_event,
-            )
+            if not is_resume_turn:
+                user_item = UserMessageItem(content=list(inputs), status=ItemStatus.IN_PROGRESS)
+                await self._emit(
+                    thread,
+                    ItemStartedEvent(
+                        thread_id=thread.id,
+                        turn_id=turn.id,
+                        item=user_item.model_copy(deep=True),
+                    ),
+                    on_event=on_event,
+                )
+                user_item.status = ItemStatus.COMPLETED
+                turn.items.append(user_item)
+                await self._emit(
+                    thread,
+                    ItemCompletedEvent(
+                        thread_id=thread.id,
+                        turn_id=turn.id,
+                        item=user_item.model_copy(deep=True),
+                    ),
+                    on_event=on_event,
+                )
 
-            messages.append({"role": "user", "content": _render_inputs(inputs)})
+                messages.append({"role": "user", "content": rendered_user_text})
+            else:
+                last_role = str(messages[-1].get("role", "")) if messages else ""
+                if last_role not in {"user", "tool"}:
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": "Continue from where you left off.",
+                        }
+                    )
 
             normalized_verify_cmd = (
                 goal_verify_command.strip()

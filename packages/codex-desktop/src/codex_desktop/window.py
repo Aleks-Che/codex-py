@@ -862,13 +862,18 @@ class CodexMainWindow(QMainWindow):
 
     def _on_prompt_submitted(self, text: str, raw_attachments: list[object]) -> None:
         attachments = _convert_attachments(raw_attachments)
+        is_resume = not text.strip() and not attachments
+        if is_resume and self._active_thread_id is None:
+            return
         self._chat_panel.set_running(True)
+        action_label = "Resuming session" if is_resume else "Sending prompt"
         self._chat_panel.set_activity(
             "running",
-            f"Sending prompt ({self.selected_provider()} / {self.selected_model()})...",
+            f"{action_label} ({self.selected_provider()} / {self.selected_model()})...",
         )
         self._status_message.setText(
-            f"Working ({self.selected_provider()} / {self.selected_model()})..."
+            f"{'Resuming' if is_resume else 'Working'} "
+            f"({self.selected_provider()} / {self.selected_model()})..."
         )
         self._schedule_task(self._send_prompt_async(text, attachments))
 

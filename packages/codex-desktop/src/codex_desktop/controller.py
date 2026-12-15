@@ -906,7 +906,7 @@ class DesktopBackendController:
         """Start a turn on ``thread_id`` concurrently without blocking other threads."""
         client = self._require_client()
         inputs: list[InputItem] = []
-        if text or not attachments:
+        if text.strip():
             inputs.append(TextInput(text=text))
         if attachments:
             inputs.extend(attachments)

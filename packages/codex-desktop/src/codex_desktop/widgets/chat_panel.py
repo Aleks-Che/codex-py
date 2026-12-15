@@ -1214,6 +1214,7 @@ class ChatPanelWidget(QWidget):
         self._expanded_groups: set[str] = set()
         self._expanded_steps: set[str] = set()
         self._is_running = False
+        self._has_history = False
         self._theme_mode: ThemeName = "dark"
         self._auto_scroll_enabled: bool = True
         self._is_rebuilding: bool = False
@@ -1467,6 +1468,9 @@ class ChatPanelWidget(QWidget):
         self._item_widgets.clear()
         self._step_groups.clear()
         self._last_render_sig = None
+        if not self._is_rebuilding:
+            self._has_history = False
+            self._send_btn.setToolTip("Send message (Enter)")
         while self._messages_layout.count() > 1:
             child = self._messages_layout.takeAt(0)
             if child is not None:
@@ -1538,6 +1542,12 @@ class ChatPanelWidget(QWidget):
             self._approval_card.clear_request()
 
         ordered_items = _extract_model_items(model)
+        self._has_history = bool(ordered_items)
+        self._send_btn.setToolTip(
+            "Send message — or click/Enter empty to continue session"
+            if self._has_history
+            else "Send message (Enter)"
+        )
         render_sig: tuple[object, ...] = (
             thread_id,
             is_active,
@@ -1840,7 +1850,7 @@ class ChatPanelWidget(QWidget):
             return
         text = self._prompt_edit.toPlainText().strip()
         attachments = list(self._attachments)
-        if not text and not attachments:
+        if not text and not attachments and not self._has_history:
             return
         self._prompt_edit.clear()
         self._clear_attachments()
