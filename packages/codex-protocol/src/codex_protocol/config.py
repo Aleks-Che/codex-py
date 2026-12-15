@@ -60,6 +60,8 @@ class ModelProviderConfig(BaseModel):
     capabilities: ProviderCapabilities = Field(default_factory=ProviderCapabilities)
     default_headers: dict[str, str] = Field(default_factory=dict)
     timeout_seconds: float = 120.0
+    stream_idle_timeout_seconds: float = Field(default=120.0, gt=0.0, le=3600.0)
+    stream_max_retries: int = Field(default=3, ge=0, le=10)
     context_window: int | None = Field(default=None, ge=1_024)
     max_concurrent_sessions: int = Field(default=4, ge=1, le=64)
 
@@ -206,3 +208,19 @@ class CodexConfig(BaseModel):
     def effective_max_subagents(self, provider_id: str | None = None) -> int:
         """Return max concurrent subagents allowed (provider sessions minus the root agent)."""
         return max(0, self.effective_max_concurrent_sessions(provider_id) - 1)
+
+    def effective_stream_idle_timeout(self, provider_id: str | None = None) -> float:
+        """Return per-chunk SSE idle watchdog timeout (seconds) for ``provider_id``."""
+        pid = provider_id or self.model_provider
+        provider = self.model_providers.get(pid)
+        if provider is not None and provider.stream_idle_timeout_seconds > 0.0:
+            return float(provider.stream_idle_timeout_seconds)
+        return 120.0
+
+    def effective_stream_max_retries(self, provider_id: str | None = None) -> int:
+        """Return automatic stream reconnect retry limit for ``provider_id``."""
+        pid = provider_id or self.model_provider
+        provider = self.model_providers.get(pid)
+        if provider is not None:
+            return max(0, int(provider.stream_max_retries))
+        return 3

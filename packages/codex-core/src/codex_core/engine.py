@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import json
 import os
 import platform
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -27,9 +28,14 @@ from codex_core.config_loader import load_config
 from codex_core.execpolicy import ExecPolicyEngine
 from codex_core.fake_provider import FakeModelProvider
 from codex_core.instructions import load_agents_instructions
-from codex_core.interfaces import ApprovalGate, ModelProvider, ToolResult
+from codex_core.interfaces import ApprovalGate, ModelChunk, ModelProvider, ToolResult
 from codex_core.process import run_command_bounded
-from codex_core.providers import create_provider
+from codex_core.providers import (
+    ProviderError,
+    StreamIdleTimeoutError,
+    create_provider,
+    is_retryable_stream_error,
+)
 from codex_core.rollout import JsonlRolloutStore
 from codex_core.security import build_sanitized_env
 from codex_core.skills import (
@@ -48,6 +54,7 @@ from codex_protocol import (
     CollabToolCallItem,
     CommandExecutionItem,
     ContextCompactionItem,
+    ErrorEvent,
     ExecDecision,
     ExternalMessage,
     FileChangeEntry,
@@ -504,6 +511,38 @@ async def _return_existing_turn(turn: Turn) -> Turn:
     return turn
 
 
+async def _iter_with_idle_timeout(
+    stream: AsyncIterator[ModelChunk],
+    *,
+    idle_timeout_seconds: float,
+    provider_name: str,
+) -> AsyncIterator[ModelChunk]:
+    """Yield chunks from ``stream``, aborting with ``StreamIdleTimeoutError`` if silent too long.
+
+    Mirrors official Codex ``process_sse_with_treatment`` (``codex-api/src/sse/responses.rs``):
+    every chunk read resets the idle deadline, so healthy long-running turns never time out while
+    a stalled/half-open stream is detected promptly.
+    """
+    iterator = aiter(stream)
+    try:
+        while True:
+            try:
+                chunk = await asyncio.wait_for(
+                    anext(iterator),
+                    timeout=idle_timeout_seconds,
+                )
+            except StopAsyncIteration:
+                return
+            except TimeoutError as exc:
+                raise StreamIdleTimeoutError(idle_timeout_seconds, provider_name) from exc
+            yield chunk
+    finally:
+        aclose = getattr(iterator, "aclose", None)
+        if callable(aclose):
+            with contextlib.suppress(BaseException):
+                await asyncio.wait_for(aclose(), timeout=2.0)
+
+
 class CodexEngine:
     """Core async turn execution loop with durable JSONL event emission."""
 
@@ -518,6 +557,7 @@ class CodexEngine:
         index: SqliteThreadIndex | None = None,
         execpolicy: ExecPolicyEngine | None = None,
         enable_subagents: bool = True,
+        stream_retry_base_delay: float = 1.0,
     ) -> None:
         self._explicit_provider: ModelProvider | None = provider
         self._provider_factory: ProviderFactory = provider_factory or create_provider
@@ -533,6 +573,7 @@ class CodexEngine:
         )
         self._approval_gate: ApprovalGate | None = approval_gate
         self._execpolicy: ExecPolicyEngine | None = execpolicy
+        self._stream_retry_base_delay: float = max(0.0, float(stream_retry_base_delay))
 
         self._seq: dict[str, int] = {}
         self._active_turns: dict[tuple[str, str], asyncio.Task[Turn]] = {}
@@ -2141,6 +2182,10 @@ class CodexEngine:
                     await _run_compaction_step()
                     compacted_this_step = True
 
+                stream_idle_timeout = cfg.effective_stream_idle_timeout(thread.provider)
+                stream_max_retries = cfg.effective_stream_max_retries(thread.provider)
+                stream_retries = 0
+
                 while True:
                     reasoning_item: ReasoningItem | None = None
                     reasoning_parts: list[str] = []
@@ -2168,14 +2213,19 @@ class CodexEngine:
                         )
 
                     try:
-                        stream = provider.stream(
+                        raw_stream = provider.stream(
                             model=thread.model,
                             messages=request_messages,
                             tools=tool_schemas,
                             reasoning_effort=cfg.model_reasoning_effort.value,
                         )
+                        guarded_stream = _iter_with_idle_timeout(
+                            raw_stream,
+                            idle_timeout_seconds=stream_idle_timeout,
+                            provider_name=getattr(provider, "name", thread.provider),
+                        )
 
-                        async for chunk in stream:
+                        async for chunk in guarded_stream:
                             if chunk.reasoning_delta:
                                 if reasoning_item is None:
                                     reasoning_item = ReasoningItem(
@@ -2267,6 +2317,37 @@ class CodexEngine:
                                     )
                         break
                     except Exception as exc:
+                        # Cleanly close any dangling IN_PROGRESS items before retry or failure
+                        # so the durable JSONL rollout never contains unterminated items.
+                        if reasoning_item is not None:
+                            reasoning_item.summary = "".join(reasoning_parts)
+                            reasoning_item.status = ItemStatus.FAILED
+                            turn.items.append(reasoning_item)
+                            await self._emit(
+                                thread,
+                                ItemCompletedEvent(
+                                    thread_id=thread.id,
+                                    turn_id=turn.id,
+                                    item=reasoning_item.model_copy(deep=True),
+                                ),
+                                on_event=on_event,
+                            )
+                            reasoning_item = None
+                        if agent_item is not None:
+                            agent_item.text = "".join(text_parts)
+                            agent_item.status = ItemStatus.FAILED
+                            turn.items.append(agent_item)
+                            await self._emit(
+                                thread,
+                                ItemCompletedEvent(
+                                    thread_id=thread.id,
+                                    turn_id=turn.id,
+                                    item=agent_item.model_copy(deep=True),
+                                ),
+                                on_event=on_event,
+                            )
+                            agent_item = None
+
                         # Official Codex one-shot ContextWindowExceeded recovery
                         if (
                             not compacted_this_step
@@ -2277,6 +2358,45 @@ class CodexEngine:
                         ):
                             await _run_compaction_step()
                             compacted_this_step = True
+                            continue
+
+                        # Official Codex stream stall / disconnect retry loop (responses_retry.rs)
+                        if (
+                            not tool_calls
+                            and stream_retries < stream_max_retries
+                            and is_retryable_stream_error(exc)
+                        ):
+                            stream_retries += 1
+                            retry_after = (
+                                exc.retry_after_seconds
+                                if isinstance(exc, ProviderError)
+                                and exc.retry_after_seconds is not None
+                                else None
+                            )
+                            delay = (
+                                retry_after
+                                if retry_after is not None
+                                else min(
+                                    30.0,
+                                    self._stream_retry_base_delay * (2 ** (stream_retries - 1)),
+                                )
+                            )
+                            await self._emit(
+                                thread,
+                                ErrorEvent(
+                                    code="stream_reconnecting",
+                                    message=(
+                                        f"Reconnecting... {stream_retries}/{stream_max_retries} "
+                                        f"({exc})"
+                                    ),
+                                    thread_id=thread.id,
+                                    turn_id=turn.id,
+                                    recoverable=True,
+                                ),
+                                on_event=on_event,
+                            )
+                            if delay > 0.0:
+                                await asyncio.sleep(delay)
                             continue
                         raise
 

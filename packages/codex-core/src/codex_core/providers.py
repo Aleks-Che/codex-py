@@ -40,10 +40,46 @@ class ProviderError(RuntimeError):
         *,
         status_code: int | None = None,
         retryable: bool = False,
+        retry_after_seconds: float | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.retryable = retryable
+        self.retry_after_seconds = retry_after_seconds
+
+
+class StreamIdleTimeoutError(ProviderError):
+    """Raised when a model response stream produces no chunks within the idle timeout."""
+
+    def __init__(self, timeout_seconds: float, provider_name: str = "") -> None:
+        who = f" from '{provider_name}'" if provider_name else ""
+        super().__init__(
+            f"Stream idle timeout after {timeout_seconds:.1f}s waiting for model output{who}",
+            retryable=True,
+        )
+        self.timeout_seconds = timeout_seconds
+
+
+def is_retryable_stream_error(exc: BaseException) -> bool:
+    """Return True if ``exc`` is a transient stream/connection/timeout error safe to retry."""
+    if isinstance(exc, StreamIdleTimeoutError):
+        return True
+    if isinstance(exc, ProviderError):
+        return exc.retryable or (exc.status_code in _RETRYABLE_STATUS_CODES)
+    return isinstance(exc, (httpx.TimeoutException, httpx.TransportError))
+
+
+def _parse_retry_after(headers: httpx.Headers) -> float | None:
+    raw = headers.get("retry-after")
+    if not raw:
+        return None
+    try:
+        parsed = float(raw.strip())
+    except ValueError:
+        return None
+    if parsed <= 0.0:
+        return None
+    return min(parsed, 60.0)
 
 
 @dataclass(slots=True)
@@ -600,6 +636,7 @@ async def _open_sse_stream_with_retry(
     *,
     http_client: httpx.AsyncClient | None,
     timeout_seconds: float,
+    stream_idle_timeout_seconds: float | None = None,
     url: str,
     headers: dict[str, str],
     payload: dict[str, Any],
@@ -609,8 +646,20 @@ async def _open_sse_stream_with_retry(
     """Open an SSE POST stream, retrying ONLY pre-stream transport or retryable HTTP errors."""
     owned_client: httpx.AsyncClient | None = None
     client = http_client
+    read_timeout = (
+        stream_idle_timeout_seconds
+        if stream_idle_timeout_seconds is not None and stream_idle_timeout_seconds > 0.0
+        else timeout_seconds
+    )
     if client is None:
-        owned_client = httpx.AsyncClient(timeout=timeout_seconds)
+        owned_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(
+                connect=timeout_seconds,
+                read=read_timeout,
+                write=timeout_seconds,
+                pool=timeout_seconds,
+            )
+        )
         client = owned_client
 
     attempts = max(0, max_retries) + 1
@@ -634,6 +683,7 @@ async def _open_sse_stream_with_retry(
                 ) from exc
 
             if response.status_code >= 400:
+                retry_after = _parse_retry_after(response.headers)
                 try:
                     raw_body = await response.aread()
                 finally:
@@ -642,7 +692,12 @@ async def _open_sse_stream_with_retry(
                 body_text = raw_body.decode("utf-8", errors="replace").strip()
                 is_retryable = response.status_code in _RETRYABLE_STATUS_CODES
                 if is_retryable and attempt < attempts - 1:
-                    await asyncio.sleep(base_delay * (2**attempt))
+                    delay = (
+                        retry_after
+                        if retry_after is not None
+                        else base_delay * (2**attempt)
+                    )
+                    await asyncio.sleep(delay)
                     continue
 
                 detail = f": {body_text[:500]}" if body_text else ""
@@ -650,6 +705,7 @@ async def _open_sse_stream_with_retry(
                     f"Provider HTTP {response.status_code} from '{url}'{detail}",
                     status_code=response.status_code,
                     retryable=is_retryable,
+                    retry_after_seconds=retry_after,
                 )
 
             try:
@@ -713,10 +769,13 @@ class OpenAICompatibleProvider:
         tool_call_accum: dict[int, dict[str, Any]] = {}
         final_usage: TokenUsage | None = None
         finish_reason: str | None = None
+        emitted_output = False
+        saw_done = False
 
         async with _open_sse_stream_with_retry(
             http_client=self._http_client,
             timeout_seconds=self._config.timeout_seconds,
+            stream_idle_timeout_seconds=self._config.stream_idle_timeout_seconds,
             url=url,
             headers=headers,
             payload=payload,
@@ -729,6 +788,7 @@ class OpenAICompatibleProvider:
                     if not stripped:
                         continue
                     if stripped == "[DONE]":
+                        saw_done = True
                         break
 
                     try:
@@ -781,6 +841,7 @@ class OpenAICompatibleProvider:
                         text_delta = delta.get("content")
                         reasoning_delta = delta.get("reasoning_content")
                         if text_delta or reasoning_delta:
+                            emitted_output = True
                             yield ModelChunk(
                                 text_delta=str(text_delta) if text_delta else "",
                                 reasoning_delta=str(reasoning_delta) if reasoning_delta else "",
@@ -807,11 +868,32 @@ class OpenAICompatibleProvider:
 
                     if choice.get("finish_reason") is not None:
                         finish_reason = str(choice["finish_reason"])
+            except httpx.TimeoutException as exc:
+                raise StreamIdleTimeoutError(
+                    self._config.stream_idle_timeout_seconds,
+                    self.name,
+                ) from exc
+            except httpx.TransportError as exc:
+                raise ProviderError(
+                    f"Mid-stream error from '{self.name}': {exc}",
+                    retryable=not emitted_output,
+                ) from exc
             except httpx.HTTPError as exc:
                 raise ProviderError(
                     f"Mid-stream error from '{self.name}': {exc}",
                     retryable=False,
                 ) from exc
+
+        if (
+            not saw_done
+            and finish_reason is None
+            and not tool_call_accum
+            and not emitted_output
+        ):
+            raise ProviderError(
+                f"Stream from '{self.name}' closed prematurely with no response",
+                retryable=True,
+            )
 
         finalized_tool_calls: list[dict[str, Any]] = []
         for idx in sorted(tool_call_accum):
@@ -879,10 +961,12 @@ class OpenAIResponsesProvider:
 
         tool_calls: list[dict[str, Any]] = []
         completed_emitted = False
+        emitted_output = False
 
         async with _open_sse_stream_with_retry(
             http_client=self._http_client,
             timeout_seconds=self._config.timeout_seconds,
+            stream_idle_timeout_seconds=self._config.stream_idle_timeout_seconds,
             url=url,
             headers=headers,
             payload=payload,
@@ -911,11 +995,13 @@ class OpenAIResponsesProvider:
                     if event_type == "response.output_text.delta":
                         delta = event_data.get("delta")
                         if delta:
+                            emitted_output = True
                             yield ModelChunk(text_delta=str(delta))
 
                     elif event_type == "response.reasoning_summary_text.delta":
                         delta = event_data.get("delta")
                         if delta:
+                            emitted_output = True
                             yield ModelChunk(reasoning_delta=str(delta))
 
                     elif event_type == "response.output_item.done":
@@ -980,6 +1066,16 @@ class OpenAIResponsesProvider:
                             f"Responses API error event '{event_type}' from '{self.name}'",
                         )
                         raise ProviderError(msg, retryable=False)
+            except httpx.TimeoutException as exc:
+                raise StreamIdleTimeoutError(
+                    self._config.stream_idle_timeout_seconds,
+                    self.name,
+                ) from exc
+            except httpx.TransportError as exc:
+                raise ProviderError(
+                    f"Mid-stream error from '{self.name}': {exc}",
+                    retryable=not emitted_output,
+                ) from exc
             except httpx.HTTPError as exc:
                 raise ProviderError(
                     f"Mid-stream error from '{self.name}': {exc}",
@@ -990,6 +1086,11 @@ class OpenAIResponsesProvider:
             yield ModelChunk(
                 tool_calls=list(tool_calls),
                 finish_reason="tool_calls",
+            )
+        elif not completed_emitted and not emitted_output:
+            raise ProviderError(
+                f"Stream from '{self.name}' closed prematurely before response.completed",
+                retryable=True,
             )
 
 

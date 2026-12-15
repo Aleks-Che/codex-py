@@ -369,6 +369,30 @@ class SettingsDialog(QDialog):
         self.timeout_spin.setSuffix(" s")
         form.addRow("Timeout:", self.timeout_spin)
 
+        self.stream_idle_timeout_spin = QDoubleSpinBox(self._editor_container)
+        self.stream_idle_timeout_spin.setObjectName("providerStreamIdleTimeoutSpin")
+        self.stream_idle_timeout_spin.setRange(5.0, 3600.0)
+        self.stream_idle_timeout_spin.setDecimals(1)
+        self.stream_idle_timeout_spin.setSingleStep(10.0)
+        self.stream_idle_timeout_spin.setSuffix(" s")
+        self.stream_idle_timeout_spin.setToolTip(
+            "Per-chunk SSE hang watchdog timeout (Codex stream_idle_timeout): "
+            "if no tokens/events arrive for this duration, the stalled stream is aborted "
+            "and automatically retried."
+        )
+        form.addRow("Stream Idle Timeout:", self.stream_idle_timeout_spin)
+
+        self.stream_max_retries_spin = QSpinBox(self._editor_container)
+        self.stream_max_retries_spin.setObjectName("providerStreamMaxRetriesSpin")
+        self.stream_max_retries_spin.setRange(0, 10)
+        self.stream_max_retries_spin.setSingleStep(1)
+        self.stream_max_retries_spin.setSuffix(" retries")
+        self.stream_max_retries_spin.setToolTip(
+            "Maximum automatic reconnect attempts with exponential backoff when a model "
+            "stream stalls or disconnects (0 disables retries)."
+        )
+        form.addRow("Stream Max Retries:", self.stream_max_retries_spin)
+
         self.provider_context_window_spin = QSpinBox(self._editor_container)
         self.provider_context_window_spin.setObjectName("providerContextWindowSpin")
         self.provider_context_window_spin.setRange(0, 2_000_000)
@@ -681,6 +705,8 @@ class SettingsDialog(QDialog):
         self.api_key_env_edit.textChanged.connect(self._on_api_key_env_changed)
         self.require_api_key_checkbox.toggled.connect(self._on_provider_field_changed)
         self.timeout_spin.valueChanged.connect(self._on_provider_field_changed)
+        self.stream_idle_timeout_spin.valueChanged.connect(self._on_provider_field_changed)
+        self.stream_max_retries_spin.valueChanged.connect(self._on_provider_field_changed)
         self.provider_context_window_spin.valueChanged.connect(self._on_provider_field_changed)
         self.provider_max_sessions_spin.valueChanged.connect(self._on_provider_max_sessions_changed)
 
@@ -1242,6 +1268,8 @@ class SettingsDialog(QDialog):
             self.api_key_env_edit.setText(cfg.api_key_env)
             self.require_api_key_checkbox.setChecked(cfg.require_api_key)
             self.timeout_spin.setValue(cfg.timeout_seconds)
+            self.stream_idle_timeout_spin.setValue(cfg.stream_idle_timeout_seconds)
+            self.stream_max_retries_spin.setValue(cfg.stream_max_retries)
             self.provider_context_window_spin.setValue(cfg.context_window or 0)
             self.provider_max_sessions_spin.setValue(cfg.max_concurrent_sessions)
             self._refresh_subagent_slots_label(cfg.max_concurrent_sessions)
@@ -1317,6 +1345,8 @@ class SettingsDialog(QDialog):
             api_key_env=self.api_key_env_edit.text().strip(),
             require_api_key=self.require_api_key_checkbox.isChecked(),
             timeout_seconds=float(self.timeout_spin.value()),
+            stream_idle_timeout_seconds=float(self.stream_idle_timeout_spin.value()),
+            stream_max_retries=int(self.stream_max_retries_spin.value()),
             context_window=prov_ctx if prov_ctx >= 1_024 else None,
             max_concurrent_sessions=int(self.provider_max_sessions_spin.value()),
             default_headers=dict(existing.default_headers),

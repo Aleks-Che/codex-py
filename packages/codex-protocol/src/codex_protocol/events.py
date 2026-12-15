@@ -125,6 +125,7 @@ class ErrorEvent(BaseEvent):
     message: str
     thread_id: str | None = None
     turn_id: str | None = None
+    recoverable: bool = False
 
 
 ProtocolEvent = Annotated[

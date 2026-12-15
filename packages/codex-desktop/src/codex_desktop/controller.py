@@ -7,6 +7,7 @@ import contextlib
 import json
 import os
 import tempfile
+import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from types import TracebackType
@@ -1104,10 +1105,12 @@ class DesktopBackendController:
             callback(thread_id, request_id)
 
     def _handle_throttler_flush(self, batch: dict[DeltaKey, str]) -> None:
+        now = time.monotonic()
         for (thread_id, item_id, field_name), delta in batch.items():
             model = self._threads.get(thread_id)
             if model is not None:
                 model.apply_delta(item_id, field_name, delta)
+                model.last_activity_at = now
         callback = self._on_delta_flush
         if callback is not None:
             callback(batch)
@@ -1166,6 +1169,7 @@ class DesktopBackendController:
                 model.thread.last_seq = max(model.thread.last_seq, event.seq)
                 model.run_state = "running"
                 model.last_error = None
+                model.last_activity_at = time.monotonic()
                 model.activity_text = (
                     f"Thinking ({model.thread.provider} / {model.thread.model})..."
                 )
@@ -1177,6 +1181,7 @@ class DesktopBackendController:
             if model is not None:
                 model.thread.last_seq = max(model.thread.last_seq, event.seq)
                 model.upsert_item(event.item.model_copy(deep=True))
+                model.last_activity_at = time.monotonic()
                 activity = _describe_item_activity(event.item)
                 if activity:
                     model.activity_text = activity
@@ -1188,6 +1193,7 @@ class DesktopBackendController:
             if model is not None:
                 model.thread.last_seq = max(model.thread.last_seq, event.seq)
                 model.update_item_execution_status(event.item_id, event.execution_status)
+                model.last_activity_at = time.monotonic()
                 if event.execution_status == ToolExecutionStatus.AWAITING_APPROVAL:
                     model.activity_text = "Waiting for your approval..."
                 elif event.execution_status == ToolExecutionStatus.RUNNING:
@@ -1203,6 +1209,7 @@ class DesktopBackendController:
                 model.thread.last_seq = max(model.thread.last_seq, event.seq)
                 completed_copy = event.item.model_copy(deep=True)
                 model.upsert_item(completed_copy)
+                model.last_activity_at = time.monotonic()
                 if isinstance(completed_copy, ContextCompactionItem):
                     model.context_tokens = completed_copy.tokens_after
                 else:
@@ -1233,6 +1240,7 @@ class DesktopBackendController:
                     model.usage.context_tokens = event.usage.context_tokens
                     model.context_tokens = event.usage.context_tokens
 
+                model.last_activity_at = None
                 if event.status == TurnStatus.FAILED:
                     model.run_state = "error"
                     model.activity_text = ""
@@ -1258,6 +1266,7 @@ class DesktopBackendController:
                 model.run_state = "error"
                 model.last_error = event.error
                 model.activity_text = ""
+                model.last_activity_at = None
                 self._notify_state_changed(event.thread_id)
             return
 
@@ -1291,7 +1300,14 @@ class DesktopBackendController:
             model = self._threads.get(event.thread_id)
             if model is not None:
                 model.thread.last_seq = max(model.thread.last_seq, event.seq)
-                model.run_state = "error"
+                if event.recoverable:
+                    model.activity_text = event.message
+                    model.last_activity_at = time.monotonic()
+                else:
+                    model.run_state = "error"
+                    model.last_error = event.message
+                    model.activity_text = ""
+                    model.last_activity_at = None
                 self._notify_state_changed(event.thread_id)
 
     def _cancel_thread_pending_approvals(self, thread_id: str) -> None:

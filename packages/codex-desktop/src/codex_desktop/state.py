@@ -66,6 +66,7 @@ class ThreadUiModel:
     context_tokens: int = 0
     context_window: int = 128_000
     activity_text: str = ""
+    last_activity_at: float | None = None
     last_error: str | None = None
 
     @property

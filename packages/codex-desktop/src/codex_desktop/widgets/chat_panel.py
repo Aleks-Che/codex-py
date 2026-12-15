@@ -208,6 +208,7 @@ class ActivityIndicatorWidget(QWidget):
         self._status_text: str = ""
         self._frame_idx = 0
         self._started_at: float | None = None
+        self._last_activity_at: float | None = None
 
         row = QHBoxLayout(self)
         row.setContentsMargins(4, 0, 6, 0)
@@ -237,6 +238,11 @@ class ActivityIndicatorWidget(QWidget):
     def timer_text(self) -> str:
         return self._timer_label.text()
 
+    def note_activity(self) -> None:
+        """Record fresh model/tool output so idle-silence hints reset immediately."""
+        if self._state == "running":
+            self._last_activity_at = time.monotonic()
+
     def set_activity(self, state: ThreadRunState, message: str = "") -> None:
         """Update inline spinner/timer state cleanly without a separate banner box."""
         prev_state = self._state
@@ -248,6 +254,7 @@ class ActivityIndicatorWidget(QWidget):
         if state == "idle":
             self._timer.stop()
             self._started_at = None
+            self._last_activity_at = None
             self._status_text = ""
             self._timer_label.clear()
             self.setToolTip("")
@@ -257,6 +264,7 @@ class ActivityIndicatorWidget(QWidget):
         if state == "error":
             self._timer.stop()
             self._started_at = None
+            self._last_activity_at = None
             self._status_text = message or "Agent turn failed"
             self._spinner_label.setText("✖")
             self._timer_label.setText("Error")
@@ -264,13 +272,20 @@ class ActivityIndicatorWidget(QWidget):
             self.setVisible(True)
             return
 
+        now = time.monotonic()
         if prev_state not in {"running", "needs_approval"} or self._started_at is None:
-            self._started_at = time.monotonic()
+            self._started_at = now
+            self._last_activity_at = now
             self._frame_idx = 0
+        elif message and message != self._status_text:
+            self._last_activity_at = now
 
         if state == "needs_approval":
             self._spinner_label.setText("⚠")
             self._status_text = message or "Waiting for your approval..."
+        elif message.startswith("Reconnecting"):
+            self._spinner_label.setText("⟳")
+            self._status_text = message
         else:
             self._spinner_label.setText(_SPINNER_FRAMES[self._frame_idx])
             self._status_text = message or "Agent is working..."
@@ -283,17 +298,35 @@ class ActivityIndicatorWidget(QWidget):
 
     def _on_tick(self) -> None:
         if self._state == "running":
-            self._frame_idx = (self._frame_idx + 1) % len(_SPINNER_FRAMES)
-            self._spinner_label.setText(_SPINNER_FRAMES[self._frame_idx])
+            if self._status_text.startswith("Reconnecting"):
+                self._spinner_label.setText("⟳")
+            else:
+                self._frame_idx = (self._frame_idx + 1) % len(_SPINNER_FRAMES)
+                self._spinner_label.setText(_SPINNER_FRAMES[self._frame_idx])
         self._update_elapsed_label()
 
     def _update_elapsed_label(self) -> None:
         if self._started_at is None:
             self._timer_label.clear()
             return
-        elapsed = max(0, int(time.monotonic() - self._started_at))
+        now = time.monotonic()
+        elapsed = max(0, int(now - self._started_at))
         mins, secs = divmod(elapsed, 60)
-        self._timer_label.setText(f"{mins:02d}:{secs:02d}")
+        base = f"{mins:02d}:{secs:02d}"
+        if self._state == "running" and self._status_text.startswith("Reconnecting"):
+            self._timer_label.setText(f"{base} · retry")
+            self.setToolTip(self._status_text)
+            return
+        if self._state == "running" and self._last_activity_at is not None:
+            silent_secs = max(0, int(now - self._last_activity_at))
+            if silent_secs >= 45:
+                self._timer_label.setText(f"{base} · idle {silent_secs}s")
+                self.setToolTip(
+                    f"{self._status_text} (no output for {silent_secs}s — "
+                    "stream watchdog active)"
+                )
+                return
+        self._timer_label.setText(base)
 
 
 class CollapsibleItemWidget(QFrame):
@@ -1592,8 +1625,10 @@ class ChatPanelWidget(QWidget):
                 else:
                     widget.append_body(chunk)
 
-        if updated and self._auto_scroll_enabled:
-            self._scroll_to_bottom()
+        if updated:
+            self._activity_banner.note_activity()
+            if self._auto_scroll_enabled:
+                self._scroll_to_bottom()
 
     def show_approval(self, event: ApprovalRequestedEvent) -> None:
         self._approval_card.show_request(event)
