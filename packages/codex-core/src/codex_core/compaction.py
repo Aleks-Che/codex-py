@@ -17,6 +17,9 @@ COMPACT_USER_MESSAGE_MAX_TOKENS = 20_000
 _MAX_SNIPPET_CHARS = 160
 _MAX_SUMMARY_ENTRIES = 12
 _PER_MESSAGE_OVERHEAD_TOKENS = 4
+_MAX_WORKFLOW_CONTEXT_TOKENS = 2_000
+_ACTIVE_WORKFLOW_TAG_OPEN = "<active-workflow-state>"
+_ACTIVE_WORKFLOW_TAG_CLOSE = "</active-workflow-state>"
 
 _COMPACTION_HANDOFF_PROMPT = (
     "You are performing a CONTEXT CHECKPOINT COMPACTION. "
@@ -36,6 +39,43 @@ _COMPACTION_SUMMARY_PREFIX = (
     "context checkpoint summary. Use it along with the preserved user messages to continue "
     "seamlessly without redoing completed work:\n\n"
 )
+
+
+def _normalize_workflow_context(workflow_context: str | None) -> str | None:
+    """Normalize optional MOIM workflow context, capping only excessively large inputs."""
+    if not isinstance(workflow_context, str):
+        return None
+    cleaned = workflow_context.strip()
+    if not cleaned:
+        return None
+    if estimate_tokens(cleaned) > _MAX_WORKFLOW_CONTEXT_TOKENS:
+        cleaned, _ = truncate_middle_out(cleaned, max_tokens=_MAX_WORKFLOW_CONTEXT_TOKENS)
+    return cleaned
+
+
+def _format_active_workflow_block(workflow_context: str) -> str:
+    """Wrap normalized workflow context in an ``<active-workflow-state>`` anchor block."""
+    if (
+        workflow_context.startswith(_ACTIVE_WORKFLOW_TAG_OPEN)
+        and workflow_context.endswith(_ACTIVE_WORKFLOW_TAG_CLOSE)
+    ):
+        return workflow_context
+    return f"{_ACTIVE_WORKFLOW_TAG_OPEN}\n{workflow_context}\n{_ACTIVE_WORKFLOW_TAG_CLOSE}"
+
+
+def _build_compaction_handoff_prompt(workflow_context: str | None = None) -> str:
+    """Build the LLM compaction handoff prompt, anchoring active workflow state when present."""
+    if not workflow_context:
+        return _COMPACTION_HANDOFF_PROMPT
+    block = _format_active_workflow_block(workflow_context)
+    return (
+        f"{_COMPACTION_HANDOFF_PROMPT}\n\n"
+        "ACTIVE LONG-HORIZON WORKFLOW STATE (MOIM — MUST PRESERVE):\n"
+        "You MUST preserve the active goal, remaining milestones, acceptance criteria, "
+        "and latest review findings verbatim in the handoff summary so execution can "
+        "continue seamlessly without losing track of the plan.\n\n"
+        f"{block}"
+    )
 
 
 def estimate_tokens(text: str) -> int:
@@ -304,16 +344,18 @@ class ContextCompactor:
         *,
         provider: ModelProvider,
         model: str,
+        workflow_context: str | None = None,
     ) -> str | None:
         """Ask the active LLM for a structured Codex handoff summary, trimming front on overflow."""
         working_body = list(body)
+        handoff_prompt = _build_compaction_handoff_prompt(workflow_context)
         for _attempt in range(4):
             if not working_body:
                 return None
             request_msgs: list[dict[str, Any]] = [
                 *system_messages,
                 *working_body,
-                {"role": "user", "content": _COMPACTION_HANDOFF_PROMPT},
+                {"role": "user", "content": handoff_prompt},
             ]
             chunks: list[str] = []
             try:
@@ -343,8 +385,14 @@ class ContextCompactor:
         keep_recent: int = 4,
         provider: ModelProvider | None = None,
         model: str | None = None,
+        workflow_context: str | None = None,
     ) -> tuple[list[dict[str, Any]], ContextCompactionItem]:
-        """Compact history via LLM handoff summary (with deterministic fallback)."""
+        """Compact history via LLM handoff summary (with deterministic fallback).
+
+        When ``workflow_context`` (MOIM long-horizon state) is provided, it is anchored into
+        both the LLM compaction prompt and the resulting compacted handoff message so
+        compaction never erases the active plan, milestones, or review findings.
+        """
         tokens_before = estimate_messages_tokens(messages)
         if not messages:
             item = ContextCompactionItem(
@@ -354,6 +402,13 @@ class ContextCompactor:
                 status=ItemStatus.COMPLETED,
             )
             return [], item
+
+        cleaned_workflow = _normalize_workflow_context(workflow_context)
+        workflow_block = (
+            _format_active_workflow_block(cleaned_workflow)
+            if cleaned_workflow is not None
+            else None
+        )
 
         has_system = messages[0].get("role") == "system"
         system_messages = [dict(messages[0])] if has_system else []
@@ -379,17 +434,26 @@ class ContextCompactor:
                 body,
                 provider=provider,
                 model=model,
+                workflow_context=cleaned_workflow,
             )
             if llm_summary:
+                effective_summary = llm_summary
+                if (
+                    workflow_block is not None
+                    and cleaned_workflow is not None
+                    and cleaned_workflow not in effective_summary
+                ):
+                    effective_summary = f"{effective_summary}\n\n{workflow_block}"
+
                 retained_users = _collect_retained_user_messages(body)
                 summary_msg: dict[str, Any] = {
                     "role": "user",
-                    "content": f"{_COMPACTION_SUMMARY_PREFIX}{llm_summary}",
+                    "content": f"{_COMPACTION_SUMMARY_PREFIX}{effective_summary}",
                 }
                 new_messages = [*system_messages, *retained_users, summary_msg]
                 tokens_after = estimate_messages_tokens(new_messages)
                 compaction_item = ContextCompactionItem(
-                    summary=llm_summary,
+                    summary=effective_summary,
                     tokens_before=tokens_before,
                     tokens_after=tokens_after,
                     status=ItemStatus.COMPLETED,
@@ -410,6 +474,8 @@ class ContextCompactor:
             return preserved, item
 
         summary_text = _summarize_older_messages(older)
+        if workflow_block is not None:
+            summary_text = f"{summary_text}\n\n{workflow_block}"
         summary_message: dict[str, Any] = {
             "role": "system",
             "content": summary_text,

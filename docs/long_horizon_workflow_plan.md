@@ -1,6 +1,6 @@
 # Long-Horizon Agent Workflow — Architecture & Implementation Plan
 
-> **Status:** In Progress (Stage 1 completed; Stage 2B starting)
+> **Status:** In Progress (Stages 1–2 completed; Stage 3A `LongHorizonRunner` starting)
 > **Updated:** 2026-12-15
 > **Scope:** `codex-protocol`, `codex-core`, `codex-server`, `codex-sdk`, `codex-desktop` (CLI intentionally deferred until desktop & core workflow modes are battle-tested).
 > **Storage root:** `~/.codex-py/workflows/<thread_id>/` (colocated with `~/.codex-py/sessions/` so project repositories stay clean).
@@ -71,9 +71,9 @@ flowchart TD
 
 | Stage | Scope | Status | Commit |
 |---|---|---|---|
-| **Stage 1** | Protocol schemas (`WorkMode.WORKFLOW`, strategies, failover queues, workflow items/RPCs) + `FailoverModelProvider` | ✅ Done | pending commit |
-| **Stage 2** | `WorkflowStore` (`~/.codex-py/workflows/`), plan/progress/evidence tools, compaction `MOIM` injection, `CheckpointManager` wiring, `SubagentManager` worktree & roles | 🔄 In Progress (2A ✅, 2B starting) | — |
-| **Stage 3** | `LongHorizonRunner` orchestrator (all 3 strategies + Phase 0 Human Gate + Independent Evaluator + Quality Gate + Best-of-N) + `visual_qa.py` | 🔄 Partial (3B `visual_qa.py` ✅) | — |
+| **Stage 1** | Protocol schemas (`WorkMode.WORKFLOW`, strategies, failover queues, workflow items/RPCs) + `FailoverModelProvider` | ✅ Done | `6bedaf6` |
+| **Stage 2** | `WorkflowStore` (`~/.codex-py/workflows/`), plan/progress/evidence tools, compaction `MOIM` injection, `CheckpointManager` wiring, `SubagentManager` worktree & roles | ✅ Done | pending commit |
+| **Stage 3** | `LongHorizonRunner` orchestrator (all 3 strategies + Phase 0 Human Gate + Independent Evaluator + Quality Gate + Best-of-N) + `visual_qa.py` | 🔄 In Progress (3B ✅, 3A starting) | — |
 | **Stage 4** | `codex-server` RPC handlers & `codex-sdk` (`AsyncCodex` / `Codex`) client methods + `WorkMode.GOAL` full wiring | ⏳ Pending | — |
 | **Stage 5** | Desktop UI: Settings **Workflow & Failover** tab, `Long-Horizon` mode & config bar, inline Plan Approval card, Mid-turn Steer, right-pane **Mission Inspector** tab | ⏳ Pending | — |
 | **Stage 6** | End-to-End & offscreen Qt tests (Dark/Light themes, all 3 strategies, failover, rollback, visual QA), full lint/typecheck/pytest verification | ⏳ Pending | — |
@@ -106,14 +106,14 @@ flowchart TD
 - [x] `packages/codex-core/src/codex_core/workflow_store.py`:
   - [x] Durable atomic storage under `~/.codex-py/workflows/<thread_id>/` (`SPEC.md`, `ACCEPTANCE.md`, `PLAN.json`, `PROGRESS.md`, `REVIEW.json`, `STATE.json`, `REFERENCES/`, `ARTIFACTS/`, `FINAL_REPORT.md`)
   - [x] `UpdatePlanTool`, `UpdateProgressTool`, `RecordEvidenceTool` + `build_moim_context` & `build_cold_start_handoff` (`tests/unit/test_workflow_store.py` — 5 passed)
-- [ ] `packages/codex-core/src/codex_core/compaction.py` & `engine.py`:
-  - [ ] Wire `FailoverModelProvider` into `CodexEngine` provider resolution (emitting recoverable `ErrorEvent` on failover!)
-  - [ ] Inject active workflow `MOIM` (spec summary, milestone statuses, iteration budget) into every turn and into `ContextCompactor` handoff prompts
-  - [ ] Wire `CheckpointManager` into `CodexEngine` (auto-snapshot before mutating workflow iterations, `turn.checkpoint_ref`, `restore_checkpoint`)
-  - [ ] Enforce read-only tools for `WorkMode.REVIEW` and anti-spin guard (0 tool calls suppresses blind continuation)
-- [ ] `packages/codex-core/src/codex_core/subagents.py`:
-  - [ ] Support `worktree: bool = False`, explicit `provider`/`model`/`reasoning_effort`, configurable `wait_agent` timeout, and built-in `planner` & `evaluator` read-only roles
-- [ ] Unit tests (`tests/unit/test_workflow_core_wiring.py`)
+- [x] `packages/codex-core/src/codex_core/compaction.py` & `engine.py`:
+  - [x] Wire `FailoverModelProvider` into `CodexEngine` provider resolution (emitting recoverable `ErrorEvent` on failover!)
+  - [x] Inject active workflow `MOIM` (spec summary, milestone statuses, iteration budget) into every turn and into `ContextCompactor` handoff prompts
+  - [x] Wire `CheckpointManager` into `CodexEngine` (auto-snapshot before mutating workflow iterations, `turn.checkpoint_ref`, `restore_checkpoint`)
+  - [x] Enforce read-only tools for `WorkMode.REVIEW` and anti-spin guard (0 tool calls suppresses blind continuation)
+- [x] `packages/codex-core/src/codex_core/subagents.py`:
+  - [x] Support `worktree: bool = False`, explicit `provider`/`model`/`reasoning_effort`, configurable `wait_agent` timeout, and built-in `planner` & `evaluator` read-only roles
+- [x] Unit tests (`tests/unit/test_compaction_and_subagents_lh.py` & `tests/unit/test_engine_lh_wiring.py`)
 
 ### Stage 3: `LongHorizonRunner` Orchestrator & Visual QA
 - [x] `packages/codex-core/src/codex_core/visual_qa.py`:

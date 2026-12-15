@@ -11,7 +11,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
 
@@ -39,6 +39,9 @@ from codex_protocol import (
     WorkMode,
 )
 
+if TYPE_CHECKING:
+    from codex_core.worktrees import WorktreeManager
+
 logger = logging.getLogger(__name__)
 
 SUBAGENT_TOOL_NAMES: frozenset[str] = frozenset(
@@ -46,6 +49,8 @@ SUBAGENT_TOOL_NAMES: frozenset[str] = frozenset(
 )
 
 DEFAULT_AGENT_MAX_DEPTH = 1
+DEFAULT_WAIT_TIMEOUT_SECONDS = 60.0
+MAX_WAIT_TIMEOUT_SECONDS = 600.0
 
 FORBIDDEN_SUBAGENT_TOML_KEYS: frozenset[str] = frozenset(
     {
@@ -154,6 +159,36 @@ BUILTIN_SUBAGENT_ROLES: dict[str, SubagentRole] = {
             "You are a read-only codebase explorer subagent. Inspect files and search the "
             "workspace without modifying files or running mutating commands, and return "
             "concise factual findings with exact file paths and line numbers."
+        ),
+        read_only=True,
+    ),
+    "planner": SubagentRole(
+        name="planner",
+        description=(
+            "Read-only specification and milestone planner subagent for concrete SPEC.md "
+            "and PLAN.json design without editing project code."
+        ),
+        developer_instructions=(
+            "You are a read-only specification and milestone planner subagent. "
+            "Inspect the workspace without editing project code or running mutating commands. "
+            "Produce a concrete SPEC.md and PLAN.json with ordered milestones, explicit file "
+            "ownership, verifiable acceptance criteria, edge cases, and verification commands."
+        ),
+        read_only=True,
+    ),
+    "evaluator": SubagentRole(
+        name="evaluator",
+        description=(
+            "Independent skeptical read-only QA verifier subagent that audits diffs, tests, "
+            "and artifacts against acceptance criteria."
+        ),
+        developer_instructions=(
+            "You are an independent, skeptical read-only QA evaluator subagent. "
+            "Do not edit project code and never accept plausibility without concrete evidence. "
+            "Verify actual diffs, file contents, test results, and artifacts against every "
+            "acceptance criterion, and return a structured JSON verdict with "
+            '{"verdict": "PASS" | "NEEDS_WORK" | "BLOCKED", "summary": "...", '
+            '"evidence": [...], "findings": [...], "blocking_issues": [...]}.'
         ),
         read_only=True,
     ),
@@ -495,6 +530,7 @@ class SubagentResult:
     status: TurnStatus
     final_response: str
     error: str | None = None
+    worktree_path: str | None = None
 
 
 @dataclass(slots=True)
@@ -506,6 +542,7 @@ class _ManagedSubagent:
     task: asyncio.Task[Turn]
     read_only: bool
     title: str
+    worktree_path: str | None = None
     created_at: datetime = field(default_factory=_utcnow)
 
 
@@ -529,6 +566,7 @@ class SubagentManager:
         max_concurrent: int | None = 4,
         max_depth: int = DEFAULT_AGENT_MAX_DEPTH,
         roles: dict[str, SubagentRole] | None = None,
+        worktree_manager: WorktreeManager | None = None,
     ) -> None:
         if max_concurrent is not None and max_concurrent < 1:
             raise ValueError("max_concurrent must be >= 1")
@@ -537,6 +575,7 @@ class SubagentManager:
         self._engine = engine
         self._max_concurrent = max_concurrent
         self._max_depth = max_depth
+        self._worktree_manager = worktree_manager
         self._explicit_roles: dict[str, SubagentRole] | None = (
             {name: role.model_copy(deep=True) for name, role in roles.items()}
             if roles is not None
@@ -598,6 +637,10 @@ class SubagentManager:
         title: str | None = None,
         fork_context: bool = False,
         requested_overrides: dict[str, Any] | None = None,
+        worktree: bool = False,
+        provider: str | None = None,
+        model: str | None = None,
+        reasoning_effort: ReasoningEffort | None = None,
     ) -> str:
         """Spawn an isolated child thread and start its turn in the background."""
         parent_thread = await self._engine.get_thread(parent_thread_id)
@@ -638,9 +681,22 @@ class SubagentManager:
             requested_overrides,
         )
 
-        # Resolve model and reasoning effort without widening security boundaries.
+        # Resolve provider, model, and reasoning effort without widening security boundaries.
         overrides = requested_overrides or {}
-        if "model" in overrides:
+        if provider is not None:
+            if not isinstance(provider, str) or not provider.strip():
+                raise ValueError("Invalid 'provider' override: expected a non-empty string")
+            child_provider = provider.strip()
+            child_cfg.model_provider = child_provider
+        else:
+            child_provider = parent_thread.provider
+
+        if model is not None:
+            if not isinstance(model, str) or not model.strip():
+                raise ValueError("Invalid 'model' override: expected a non-empty string")
+            child_model = model.strip()
+            child_cfg.model = child_model
+        elif "model" in overrides:
             child_model = child_cfg.model
         elif role_spec.model is not None:
             child_model = role_spec.model
@@ -649,12 +705,15 @@ class SubagentManager:
             child_model = parent_thread.model
             child_cfg.model = child_model
 
-        if (
-            "reasoning_effort" not in overrides
-            and "model_reasoning_effort" not in overrides
-            and role_spec.reasoning_effort is not None
-        ):
-            child_cfg.model_reasoning_effort = role_spec.reasoning_effort
+        resolved_effort: ReasoningEffort | None = None
+        if reasoning_effort is not None:
+            resolved_effort = ReasoningEffort(reasoning_effort)
+            child_cfg.model_reasoning_effort = resolved_effort
+        elif "reasoning_effort" in overrides or "model_reasoning_effort" in overrides:
+            resolved_effort = child_cfg.model_reasoning_effort
+        elif role_spec.reasoning_effort is not None:
+            resolved_effort = role_spec.reasoning_effort
+            child_cfg.model_reasoning_effort = resolved_effort
 
         effective_read_only = (
             role_spec.read_only
@@ -667,6 +726,34 @@ class SubagentManager:
         else:
             turn_mode = WorkMode.DEFAULT
 
+        child_cwd = parent_thread.cwd
+        child_worktree_path: str | None = None
+        worktree_warning: str | None = None
+        wt_manager: WorktreeManager | None = None
+
+        if worktree:
+            try:
+                from codex_core.worktrees import WorktreeManager
+
+                wt_manager = self._worktree_manager or WorktreeManager()
+                parent_cwd_path = Path(parent_thread.cwd)
+                if await wt_manager.is_git_repo(parent_cwd_path):
+                    wt_info = await wt_manager.create_worktree(parent_cwd_path)
+                    child_worktree_path = str(wt_info.path)
+                    child_cwd = child_worktree_path
+                else:
+                    worktree_warning = (
+                        f"Requested isolated git worktree, but '{parent_thread.cwd}' is not a "
+                        "git repository; falling back to shared parent workspace."
+                    )
+                    logger.warning(worktree_warning)
+            except Exception as exc:
+                worktree_warning = (
+                    f"Requested isolated git worktree, but creation failed ({exc}); "
+                    "falling back to shared parent workspace."
+                )
+                logger.warning(worktree_warning)
+
         prompt_preview = " ".join(prompt.split())[:48] or "subagent"
         resolved_title = title if title is not None else f"[{role_spec.name}] {prompt_preview}"
 
@@ -674,16 +761,23 @@ class SubagentManager:
             child_thread = await self._engine.fork_thread(
                 parent_thread_id,
                 title=resolved_title,
+                cwd=child_cwd if child_worktree_path is not None else None,
+                worktree_path=child_worktree_path,
                 model=child_model,
+                provider=child_provider,
             )
             child_thread.parent_thread_id = parent_thread_id
+            if resolved_effort is not None:
+                child_thread.reasoning_effort = resolved_effort
             await self._engine.store.save_thread(child_thread)
         else:
             child_thread = await self._engine.start_thread(
-                cwd=parent_thread.cwd,
+                cwd=child_cwd,
                 model=child_model,
-                provider=parent_thread.provider,
+                provider=child_provider,
+                reasoning_effort=resolved_effort,
                 title=resolved_title,
+                worktree_path=child_worktree_path,
                 ephemeral=parent_thread.ephemeral,
                 approval_policy=child_policy,
             )
@@ -697,23 +791,38 @@ class SubagentManager:
             if self._engine.index is not None and not child_thread.ephemeral:
                 await self._engine.index.upsert_thread(child_thread, body_text="")
 
+        if child_worktree_path is not None and wt_manager is not None:
+            with contextlib.suppress(Exception):
+                wt_manager.bind_thread(child_worktree_path, child_thread.id)
+
         self._engine._subagent_depths[child_thread.id] = parent_depth + 1
         self._engine._thread_configs[child_thread.id] = child_cfg
         self._engine._thread_approval_policies[child_thread.id] = child_policy
-        if parent_thread_id in self._engine._thread_providers:
+        if (
+            child_provider == parent_thread.provider
+            and parent_thread_id in self._engine._thread_providers
+        ):
             self._engine._thread_providers[child_thread.id] = self._engine._thread_providers[
                 parent_thread_id
             ]
+        elif child_provider != parent_thread.provider and self._engine._explicit_provider is None:
+            self._engine._thread_providers.pop(child_thread.id, None)
 
+        extra_blocks: list[str] = []
         role_instructions = role_spec.developer_instructions.strip()
         if role_instructions:
-            role_block = f"Subagent Role ({role_spec.name}):\n{role_instructions}"
+            extra_blocks.append(f"Subagent Role ({role_spec.name}):\n{role_instructions}")
+        if worktree_warning:
+            extra_blocks.append(f"Subagent Worktree Notice:\n{worktree_warning}")
+
+        if extra_blocks:
+            combined_block = "\n\n".join(extra_blocks)
             existing_messages = self._engine._thread_messages.get(child_thread.id)
             if existing_messages is not None:
-                existing_messages.append({"role": "system", "content": role_block})
+                existing_messages.append({"role": "system", "content": combined_block})
             existing_instr = self._engine._thread_instructions.get(child_thread.id, "")
             self._engine._thread_instructions[child_thread.id] = (
-                f"{existing_instr}\n\n{role_block}" if existing_instr else role_block
+                f"{existing_instr}\n\n{combined_block}" if existing_instr else combined_block
             )
 
         turn, task = await self._engine.start_turn_task(
@@ -729,6 +838,7 @@ class SubagentManager:
             task=task,
             read_only=effective_read_only,
             title=resolved_title,
+            worktree_path=child_worktree_path,
         )
         return child_thread.id
 
@@ -736,11 +846,13 @@ class SubagentManager:
         self,
         child_thread_id: str,
         *,
-        timeout_seconds: float = 60.0,
+        timeout_seconds: float = DEFAULT_WAIT_TIMEOUT_SECONDS,
     ) -> SubagentResult:
-        """Await a spawned subagent's turn completion up to ``timeout_seconds``."""
-        if timeout_seconds <= 0:
-            raise ValueError("timeout_seconds must be > 0")
+        """Await a spawned subagent's turn completion up to ``timeout_seconds`` (max 600s)."""
+        if timeout_seconds <= 0 or timeout_seconds > MAX_WAIT_TIMEOUT_SECONDS:
+            raise ValueError(
+                f"timeout_seconds must be in (0, {MAX_WAIT_TIMEOUT_SECONDS}]"
+            )
         entry = self._agents.get(child_thread_id)
         if entry is None:
             raise KeyError(f"Subagent thread not found: {child_thread_id}")
@@ -754,6 +866,7 @@ class SubagentManager:
                 status=TurnStatus.INTERRUPTED,
                 final_response="",
                 error=None,
+                worktree_path=entry.worktree_path,
             )
 
         final_response = _extract_turn_final_response(turn)
@@ -770,13 +883,14 @@ class SubagentManager:
             status=turn.status,
             final_response=final_response,
             error=turn.error,
+            worktree_path=entry.worktree_path,
         )
 
     async def wait_agents(
         self,
         child_thread_ids: Sequence[str],
         *,
-        timeout_seconds: float = 60.0,
+        timeout_seconds: float = DEFAULT_WAIT_TIMEOUT_SECONDS,
     ) -> list[SubagentResult]:
         """Await multiple spawned subagents concurrently up to ``timeout_seconds``."""
         if not child_thread_ids:
@@ -872,6 +986,7 @@ class SubagentManager:
                     "read_only": entry.read_only,
                     "active": active,
                     "status": status_str,
+                    "worktree_path": entry.worktree_path,
                 }
             )
         return result
@@ -926,6 +1041,27 @@ class SpawnAgentTool:
                     "type": "object",
                     "description": "Optional non-escalating overrides for the child subagent.",
                 },
+                "worktree": {
+                    "type": "boolean",
+                    "description": (
+                        "When true, create an isolated detached Git worktree for the child "
+                        "subagent's workspace (falls back gracefully if not a Git repo)."
+                    ),
+                    "default": False,
+                },
+                "provider": {
+                    "type": "string",
+                    "description": "Optional model provider ID to pin the child subagent to.",
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Optional model ID to pin the child subagent to.",
+                },
+                "reasoning_effort": {
+                    "type": "string",
+                    "enum": [e.value for e in ReasoningEffort],
+                    "description": "Optional reasoning effort level for the child subagent.",
+                },
             },
             "required": ["prompt"],
             "additionalProperties": False,
@@ -975,6 +1111,49 @@ class SpawnAgentTool:
                 is_error=True,
             )
 
+        raw_worktree = arguments.get("worktree", False)
+        if not isinstance(raw_worktree, bool):
+            return ToolResult(
+                output="Invalid argument 'worktree': expected a boolean.",
+                is_error=True,
+            )
+
+        raw_provider = arguments.get("provider")
+        if raw_provider is not None and (
+            not isinstance(raw_provider, str) or not raw_provider.strip()
+        ):
+            return ToolResult(
+                output="Invalid argument 'provider': expected a non-empty string.",
+                is_error=True,
+            )
+
+        raw_model = arguments.get("model")
+        if raw_model is not None and (not isinstance(raw_model, str) or not raw_model.strip()):
+            return ToolResult(
+                output="Invalid argument 'model': expected a non-empty string.",
+                is_error=True,
+            )
+
+        raw_effort = arguments.get("reasoning_effort")
+        parsed_effort: ReasoningEffort | None = None
+        if raw_effort is not None:
+            if not isinstance(raw_effort, str):
+                return ToolResult(
+                    output="Invalid argument 'reasoning_effort': expected a string.",
+                    is_error=True,
+                )
+            try:
+                parsed_effort = ReasoningEffort(raw_effort)
+            except ValueError:
+                allowed = ", ".join(e.value for e in ReasoningEffort)
+                return ToolResult(
+                    output=(
+                        f"Invalid argument 'reasoning_effort': {raw_effort!r} "
+                        f"(expected one of: {allowed})."
+                    ),
+                    is_error=True,
+                )
+
         try:
             child_thread_id = await self._manager.spawn_agent(
                 parent_thread_id,
@@ -983,14 +1162,20 @@ class SpawnAgentTool:
                 title=raw_title,
                 fork_context=raw_fork,
                 requested_overrides=raw_overrides,
+                worktree=raw_worktree,
+                provider=raw_provider.strip() if isinstance(raw_provider, str) else None,
+                model=raw_model.strip() if isinstance(raw_model, str) else None,
+                reasoning_effort=parsed_effort,
             )
         except (SubagentSecurityError, KeyError, RuntimeError, ValueError) as exc:
             return ToolResult(output=str(exc), is_error=True)
 
-        payload = {
+        entry = self._manager._agents.get(child_thread_id)
+        payload: dict[str, Any] = {
             "child_thread_id": child_thread_id,
             "parent_thread_id": parent_thread_id,
             "role": role.strip(),
+            "worktree_path": entry.worktree_path if entry is not None else None,
         }
         return ToolResult(
             output=json.dumps(payload),
@@ -1027,9 +1212,13 @@ class WaitAgentTool:
                 },
                 "timeout_seconds": {
                     "type": "number",
-                    "description": "Maximum seconds to wait for completion.",
-                    "default": 60.0,
+                    "description": (
+                        "Maximum seconds to wait for completion "
+                        f"(default {DEFAULT_WAIT_TIMEOUT_SECONDS}, max {MAX_WAIT_TIMEOUT_SECONDS})."
+                    ),
+                    "default": DEFAULT_WAIT_TIMEOUT_SECONDS,
                     "exclusiveMinimum": 0,
+                    "maximum": MAX_WAIT_TIMEOUT_SECONDS,
                 },
             },
             "additionalProperties": False,
@@ -1037,14 +1226,18 @@ class WaitAgentTool:
 
     async def execute(self, arguments: dict[str, Any], *, cwd: Path) -> ToolResult:
         del cwd
-        raw_timeout = arguments.get("timeout_seconds", 60.0)
+        raw_timeout = arguments.get("timeout_seconds", DEFAULT_WAIT_TIMEOUT_SECONDS)
         if (
             isinstance(raw_timeout, bool)
             or not isinstance(raw_timeout, int | float)
             or raw_timeout <= 0
+            or raw_timeout > MAX_WAIT_TIMEOUT_SECONDS
         ):
             return ToolResult(
-                output="Invalid argument 'timeout_seconds': expected a positive number.",
+                output=(
+                    "Invalid argument 'timeout_seconds': expected a number in "
+                    f"(0, {MAX_WAIT_TIMEOUT_SECONDS}]."
+                ),
                 is_error=True,
             )
         timeout = float(raw_timeout)
@@ -1075,6 +1268,7 @@ class WaitAgentTool:
                     "status": res.status.value,
                     "final_response": res.final_response,
                     "error": res.error,
+                    "worktree_path": res.worktree_path,
                 }
                 for res in results
             ]
@@ -1107,6 +1301,7 @@ class WaitAgentTool:
             "status": result.status.value,
             "final_response": result.final_response,
             "error": result.error,
+            "worktree_path": result.worktree_path,
         }
         return ToolResult(
             output=json.dumps(payload),

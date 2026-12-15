@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import hashlib
+import inspect
 import json
 import os
 import platform
 import sys
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -19,6 +21,7 @@ from uuid import uuid4
 if TYPE_CHECKING:
     from codex_core.subagents import SubagentManager
 
+from codex_core.checkpoints import CheckpointManager, RestoreResult
 from codex_core.compaction import (
     DEFAULT_MAX_TOOL_OUTPUT_TOKENS,
     ContextCompactor,
@@ -27,6 +30,11 @@ from codex_core.compaction import (
 )
 from codex_core.config_loader import load_config
 from codex_core.execpolicy import ExecPolicyEngine
+from codex_core.failover import (
+    FailoverEvent,
+    FailoverModelProvider,
+    build_effective_queue,
+)
 from codex_core.fake_provider import FakeModelProvider
 from codex_core.instructions import load_agents_instructions
 from codex_core.interfaces import ApprovalGate, ModelChunk, ModelProvider, ToolResult
@@ -47,6 +55,13 @@ from codex_core.skills import (
 )
 from codex_core.sqlite_index import SqliteThreadIndex, extract_body_text, extract_event_text
 from codex_core.tools import ToolRegistry
+from codex_core.visual_qa import CaptureVisualQATool, VisualQARunner
+from codex_core.workflow_store import (
+    RecordEvidenceTool,
+    UpdatePlanTool,
+    UpdateProgressTool,
+    WorkflowStore,
+)
 from codex_protocol import (
     AgentMessageItem,
     ApprovalDecision,
@@ -71,6 +86,7 @@ from codex_protocol import (
     LocalImageInput,
     McpToolCallItem,
     MentionInput,
+    ModelQueueEntry,
     PlanItem,
     ProtocolEvent,
     ReasoningEffort,
@@ -110,6 +126,11 @@ _PLAN_MODE_INSTRUCTION = (
     "You are in strict read-only PLAN MODE. Inspect the codebase and output a "
     "structured markdown plan without modifying files or running shell commands."
 )
+_REVIEW_MODE_INSTRUCTION = (
+    "You are in strict read-only REVIEW MODE. Inspect the codebase and evaluate "
+    "the implementation objectively without modifying files or running mutating commands."
+)
+_READ_ONLY_WORK_MODES: frozenset[WorkMode] = frozenset({WorkMode.PLAN, WorkMode.REVIEW})
 _TERMINAL_TOOL_STATUSES: frozenset[ToolExecutionStatus] = frozenset(
     {
         ToolExecutionStatus.COMPLETED,
@@ -608,6 +629,9 @@ class CodexEngine:
         execpolicy: ExecPolicyEngine | None = None,
         enable_subagents: bool = True,
         stream_retry_base_delay: float = 1.0,
+        workflow_store: WorkflowStore | None = None,
+        checkpoint_manager: CheckpointManager | None = None,
+        visual_qa: VisualQARunner | None = None,
     ) -> None:
         self._explicit_provider: ModelProvider | None = provider
         self._provider_factory: ProviderFactory = provider_factory or create_provider
@@ -624,6 +648,29 @@ class CodexEngine:
         self._approval_gate: ApprovalGate | None = approval_gate
         self._execpolicy: ExecPolicyEngine | None = execpolicy
         self._stream_retry_base_delay: float = max(0.0, float(stream_retry_base_delay))
+
+        sessions_dir = getattr(store, "sessions_dir", None) if store is not None else None
+        if workflow_store is not None:
+            self._workflow_store: WorkflowStore = workflow_store
+        elif isinstance(sessions_dir, Path):
+            self._workflow_store = WorkflowStore(sessions_dir.parent / "workflows")
+        else:
+            self._workflow_store = WorkflowStore()
+
+        self._checkpoint_manager: CheckpointManager | None = checkpoint_manager
+        self._checkpoints_root: Path | None = (
+            sessions_dir.parent / "checkpoints" if isinstance(sessions_dir, Path) else None
+        )
+        self._workspace_checkpoint_managers: dict[str, CheckpointManager] = {}
+
+        self._visual_qa: VisualQARunner = (
+            visual_qa
+            if visual_qa is not None
+            else VisualQARunner(
+                self._workflow_store.root_dir,
+                shell_environment_policy=self._config.shell_environment_policy,
+            )
+        )
 
         self._seq: dict[str, int] = {}
         self._active_turns: dict[tuple[str, str], asyncio.Task[Turn]] = {}
@@ -649,6 +696,15 @@ class CodexEngine:
         self._subagent_depths: dict[str, int] = {}
         self._subagents: SubagentManager | None = None
 
+        for workflow_tool in (
+            UpdatePlanTool(self._workflow_store, _CURRENT_THREAD_ID.get),
+            UpdateProgressTool(self._workflow_store, _CURRENT_THREAD_ID.get),
+            RecordEvidenceTool(self._workflow_store, _CURRENT_THREAD_ID.get),
+            CaptureVisualQATool(self._visual_qa, _CURRENT_THREAD_ID.get),
+        ):
+            if self._tools.get(workflow_tool.name) is None:
+                self._tools.register(workflow_tool)
+
         if enable_subagents:
             from codex_core.subagents import (
                 CloseAgentTool,
@@ -669,6 +725,21 @@ class CodexEngine:
             ):
                 if self._tools.get(subagent_tool.name) is None:
                     self._tools.register(subagent_tool)
+
+    @property
+    def workflow_store(self) -> WorkflowStore:
+        """Return the durable file-backed workflow store for long-horizon tasks."""
+        return self._workflow_store
+
+    @property
+    def checkpoint_manager(self) -> CheckpointManager | None:
+        """Return the explicitly configured ``CheckpointManager``, if provided."""
+        return self._checkpoint_manager
+
+    @property
+    def visual_qa(self) -> VisualQARunner:
+        """Return the visual/E2E QA runner backing ``capture_visual_qa``."""
+        return self._visual_qa
 
     @property
     def subagents(self) -> SubagentManager | None:
@@ -767,14 +838,152 @@ class CodexEngine:
             self._thread_approval_policies[thread.id] = policy
         return policy
 
-    def _resolve_thread_provider(self, thread: Thread, cfg: CodexConfig) -> ModelProvider:
+    def resolve_provider_for_queue(
+        self,
+        thread: Thread,
+        cfg: CodexConfig,
+        *,
+        primary_provider: str,
+        primary_model: str,
+        primary_effort: ReasoningEffort | None = None,
+        queue: Sequence[ModelQueueEntry] | None = None,
+        on_event: EventCallback | None = None,
+        turn_id: str | None = None,
+    ) -> tuple[ModelProvider, str, ReasoningEffort | None]:
+        """Resolve a single or failover ``ModelProvider`` for a prioritized model queue."""
         if self._explicit_provider is not None:
-            return self._explicit_provider
-        provider = self._thread_providers.get(thread.id)
-        if provider is None:
-            provider = self._provider_factory(thread.provider, cfg)
-            self._thread_providers[thread.id] = provider
+            return self._explicit_provider, primary_model, primary_effort
+
+        fallback_queue = queue if queue is not None else cfg.model_failover_queue
+        effective = build_effective_queue(
+            primary_provider,
+            primary_model,
+            primary_effort,
+            fallback_queue,
+        )
+
+        if len(effective) > 1:
+            async def _on_failover(ev: FailoverEvent) -> None:
+                await self._emit(
+                    thread,
+                    ErrorEvent(
+                        code="model_failover",
+                        thread_id=thread.id,
+                        turn_id=turn_id,
+                        recoverable=True,
+                        message=(
+                            f"Failover: {ev.from_provider}/{ev.from_model} -> "
+                            f"{ev.to_provider}/{ev.to_model} ({ev.reason})"
+                        ),
+                    ),
+                    on_event=on_event,
+                )
+
+            failover_provider = FailoverModelProvider(
+                effective,
+                config=cfg,
+                provider_factory=self._provider_factory,
+                on_failover=_on_failover,
+            )
+            return (
+                failover_provider,
+                failover_provider.active_model_name,
+                failover_provider.active_entry.reasoning_effort,
+            )
+
+        target_provider = effective[0].provider if effective else primary_provider
+        target_model = effective[0].model if effective else primary_model
+        target_effort = effective[0].reasoning_effort if effective else primary_effort
+
+        if target_provider == thread.provider:
+            cached = self._thread_providers.get(thread.id)
+            if cached is None or isinstance(cached, FailoverModelProvider):
+                cached = self._provider_factory(target_provider, cfg)
+                self._thread_providers[thread.id] = cached
+            return cached, target_model, target_effort
+
+        return self._provider_factory(target_provider, cfg), target_model, target_effort
+
+    def _resolve_thread_provider(
+        self,
+        thread: Thread,
+        cfg: CodexConfig,
+        *,
+        on_event: EventCallback | None = None,
+    ) -> ModelProvider:
+        provider, _model, _effort = self.resolve_provider_for_queue(
+            thread,
+            cfg,
+            primary_provider=thread.provider,
+            primary_model=thread.model,
+            primary_effort=thread.reasoning_effort,
+            on_event=on_event,
+        )
         return provider
+
+    def _load_moim_context(self, thread_id: str) -> str:
+        """Load compaction-safe ``<workflow-context>`` for ``thread_id``, if any exists."""
+        try:
+            return self._workflow_store.build_moim_context(thread_id)
+        except (OSError, ValueError):
+            return ""
+
+    def _resolve_checkpoint_manager(self, cwd: str | Path) -> CheckpointManager:
+        if self._checkpoint_manager is not None:
+            cp_root = getattr(self._checkpoint_manager, "workspace_root", None)
+            if cp_root is None or _normalize_workspace_key(cp_root) == _normalize_workspace_key(
+                cwd
+            ):
+                return self._checkpoint_manager
+
+        norm_cwd = _normalize_workspace_key(cwd)
+        cached = self._workspace_checkpoint_managers.get(norm_cwd)
+        if cached is not None:
+            return cached
+
+        ws_path = Path(cwd).resolve()
+        storage_dir: Path | None = None
+        if self._checkpoints_root is not None:
+            ws_key = hashlib.sha256(str(ws_path).encode("utf-8")).hexdigest()[:16]
+            storage_dir = self._checkpoints_root / ws_key
+        manager = CheckpointManager(ws_path, storage_dir=storage_dir)
+        self._workspace_checkpoint_managers[norm_cwd] = manager
+        return manager
+
+    async def create_checkpoint(self, thread_id: str, *, label: str = "") -> str | None:
+        """Create a filesystem workspace checkpoint for ``thread_id`` safely."""
+        thread = await self._store.get_thread(thread_id)
+        if thread is None:
+            raise KeyError(f"Thread not found: {thread_id}")
+        cwd_path = Path(thread.cwd)
+        if not cwd_path.is_dir():
+            return None
+        try:
+            manager = self._resolve_checkpoint_manager(cwd_path)
+            record = await asyncio.to_thread(manager.create_checkpoint, label)
+            return record.id
+        except (OSError, ValueError):
+            return None
+
+    async def restore_checkpoint(
+        self,
+        thread_id: str,
+        checkpoint_id: str,
+        *,
+        force: bool = False,
+    ) -> RestoreResult:
+        """Restore workspace files for ``thread_id`` to ``checkpoint_id``."""
+        thread = await self._store.get_thread(thread_id)
+        if thread is None:
+            raise KeyError(f"Thread not found: {thread_id}")
+        workspace_lock = self._get_workspace_lock(thread.cwd)
+        async with workspace_lock:
+            manager = self._resolve_checkpoint_manager(thread.cwd)
+            return await asyncio.to_thread(
+                manager.restore_checkpoint,
+                checkpoint_id,
+                force=force,
+            )
 
     def _record_event_body_text(self, thread_id: str, event: ProtocolEvent) -> None:
         chunk = extract_event_text(event).strip()
@@ -1268,7 +1477,17 @@ class CodexEngine:
             raise KeyError(f"Thread not found: {thread_id}")
 
         messages, _cfg, _approval_policy = await self._ensure_thread_state(thread)
-        new_messages, compaction_item = await self._compactor.compact(messages)
+        moim_context = self._load_moim_context(thread_id)
+        compact_kwargs: dict[str, Any] = {}
+        if (
+            moim_context
+            and "workflow_context" in inspect.signature(self._compactor.compact).parameters
+        ):
+            compact_kwargs["workflow_context"] = moim_context
+        new_messages, compaction_item = await self._compactor.compact(
+            messages,
+            **compact_kwargs,
+        )
         self._thread_messages[thread_id] = new_messages
 
         compact_turn_id = f"compact_{uuid4().hex[:12]}"
@@ -1573,6 +1792,8 @@ class CodexEngine:
         output_schema: dict[str, Any] | None = None,
         goal_verify_command: str | None = None,
         max_goal_rounds: int = 3,
+        workflow_id: str | None = None,
+        phase: str | None = None,
         on_event: EventCallback | None = None,
     ) -> tuple[Turn, asyncio.Task[Turn]]:
         """Start a turn in a background ``asyncio.Task`` and immediately return ``(turn, task)``."""
@@ -1620,6 +1841,8 @@ class CodexEngine:
 
         turn = Turn(
             thread_id=thread_id,
+            workflow_id=workflow_id,
+            phase=phase,
             idempotency_key=idempotency_key,
             mode=mode,
             status=TurnStatus.RUNNING,
@@ -1679,6 +1902,8 @@ class CodexEngine:
         output_schema: dict[str, Any] | None = None,
         goal_verify_command: str | None = None,
         max_goal_rounds: int = 3,
+        workflow_id: str | None = None,
+        phase: str | None = None,
         on_event: EventCallback | None = None,
     ) -> Turn:
         """Run a full turn to completion and return the resulting ``Turn``."""
@@ -1693,6 +1918,8 @@ class CodexEngine:
             output_schema=output_schema,
             goal_verify_command=goal_verify_command,
             max_goal_rounds=max_goal_rounds,
+            workflow_id=workflow_id,
+            phase=phase,
             on_event=on_event,
         )
         return await task
@@ -1833,15 +2060,16 @@ class CodexEngine:
         tool = self._tools.get(tool_name)
         is_mutating = self._tools.is_mutating(tool_name)
 
-        # Strict Plan Mode enforcement: never approve or execute any mutating tool.
-        if turn.mode == WorkMode.PLAN and is_mutating:
+        # Strict Plan/Review Mode enforcement: never approve or execute any mutating tool.
+        if turn.mode in _READ_ONLY_WORK_MODES and is_mutating:
+            mode_label = "Plan Mode" if turn.mode == WorkMode.PLAN else "Review Mode"
             return await self._decline_tool_call(
                 thread=thread,
                 turn=turn,
                 item=item,
                 tool_call_id=tool_call_id,
                 tool_name=tool_name,
-                message=f"Mutating tool '{tool_name}' is forbidden in Plan Mode (read-only).",
+                message=f"Mutating tool '{tool_name}' is forbidden in {mode_label} (read-only).",
                 on_event=on_event,
             )
 
@@ -2184,7 +2412,29 @@ class CodexEngine:
 
         try:
             messages, cfg, thread_approval_policy = await self._ensure_thread_state(thread)
-            provider = self._resolve_thread_provider(thread, cfg)
+            provider, active_model, active_effort = self.resolve_provider_for_queue(
+                thread,
+                cfg,
+                primary_provider=thread.provider,
+                primary_model=thread.model,
+                primary_effort=reasoning_effort or thread.reasoning_effort,
+                on_event=on_event,
+                turn_id=turn.id,
+            )
+            active_provider_name = (
+                provider.active_provider_name
+                if isinstance(provider, FailoverModelProvider)
+                else thread.provider
+            )
+
+            if turn.mode in {WorkMode.GOAL, WorkMode.WORKFLOW} and cfg.workflow.auto_checkpoint:
+                cp_id = await self.create_checkpoint(
+                    thread.id,
+                    label=f"{turn.mode.value}:{turn.id}",
+                )
+                if cp_id is not None:
+                    turn.checkpoint_ref = cp_id
+                    await self._store.save_turn(turn)
 
             await self._emit(
                 thread,
@@ -2243,9 +2493,10 @@ class CodexEngine:
             effective_max_goal_rounds = max(1, max_goal_rounds)
             goal_mode_active = turn.mode == WorkMode.GOAL and normalized_verify_cmd is not None
             goal_round = 0
+            round_tool_calls = 0
 
             tool_schemas = self._tools.list_schemas()
-            if turn.mode == WorkMode.PLAN:
+            if turn.mode in _READ_ONLY_WORK_MODES:
                 tool_schemas = [
                     schema
                     for schema in tool_schemas
@@ -2356,10 +2607,20 @@ class CodexEngine:
                 # Use LLM handoff compaction for real providers; keep FakeModelProvider
                 # deterministic so scripted unit-test responses are never consumed unexpectedly.
                 llm_provider = None if isinstance(provider, FakeModelProvider) else provider
+                moim_for_compact = self._load_moim_context(thread.id)
+                compact_kwargs: dict[str, Any] = {
+                    "provider": llm_provider,
+                    "model": active_model if llm_provider is not None else None,
+                }
+                if (
+                    moim_for_compact
+                    and "workflow_context"
+                    in inspect.signature(self._compactor.compact).parameters
+                ):
+                    compact_kwargs["workflow_context"] = moim_for_compact
                 compacted_messages, compaction_item = await self._compactor.compact(
                     messages,
-                    provider=llm_provider,
-                    model=thread.model if llm_provider is not None else None,
+                    **compact_kwargs,
                 )
                 messages[:] = compacted_messages
                 self._thread_last_usage.pop(thread.id, None)
@@ -2396,6 +2657,15 @@ class CodexEngine:
                     break
                 iteration += 1
 
+                if isinstance(provider, FailoverModelProvider):
+                    active_provider_name = provider.active_provider_name
+                    active_model = provider.active_model_name
+                    active_effort = (
+                        provider.active_entry.reasoning_effort
+                        if provider.active_entry.reasoning_effort is not None
+                        else (reasoning_effort or thread.reasoning_effort)
+                    )
+
                 last_usage_entry = self._thread_last_usage.get(thread.id)
                 last_reported_tokens = last_usage_entry[0] if last_usage_entry else None
                 msgs_since_report = (
@@ -2405,16 +2675,16 @@ class CodexEngine:
                 if self._compactor.should_compact(
                     messages,
                     cfg,
-                    provider_id=thread.provider,
-                    model_id=thread.model,
+                    provider_id=active_provider_name,
+                    model_id=active_model,
                     last_reported_input_tokens=last_reported_tokens,
                     messages_since_report=msgs_since_report,
                 ):
                     await _run_compaction_step()
                     compacted_this_step = True
 
-                stream_idle_timeout = cfg.effective_stream_idle_timeout(thread.provider)
-                stream_max_retries = cfg.effective_stream_max_retries(thread.provider)
+                stream_idle_timeout = cfg.effective_stream_idle_timeout(active_provider_name)
+                stream_max_retries = cfg.effective_stream_max_retries(active_provider_name)
                 stream_retries = 0
 
                 while True:
@@ -2434,9 +2704,18 @@ class CodexEngine:
                         request_messages = _inject_system_instruction(
                             request_messages, multi_agent_instruction
                         )
+                    moim_context = self._load_moim_context(thread.id)
+                    if moim_context:
+                        request_messages = _inject_system_instruction(
+                            request_messages, moim_context
+                        )
                     if turn.mode == WorkMode.PLAN:
                         request_messages = _inject_system_instruction(
                             request_messages, _PLAN_MODE_INSTRUCTION
+                        )
+                    elif turn.mode == WorkMode.REVIEW:
+                        request_messages = _inject_system_instruction(
+                            request_messages, _REVIEW_MODE_INSTRUCTION
                         )
                     if output_schema is not None:
                         request_messages = _inject_output_schema_instruction(
@@ -2446,12 +2725,12 @@ class CodexEngine:
                     stream_started_mono = time.monotonic()
                     try:
                         effective_effort = cfg.effective_reasoning_effort(
-                            thread.provider,
-                            thread.model,
-                            override=reasoning_effort or thread.reasoning_effort,
+                            active_provider_name,
+                            active_model,
+                            override=active_effort,
                         )
                         raw_stream = provider.stream(
-                            model=thread.model,
+                            model=active_model,
                             messages=request_messages,
                             tools=tool_schemas,
                             reasoning_effort=effective_effort,
@@ -2459,7 +2738,7 @@ class CodexEngine:
                         guarded_stream = _iter_with_idle_timeout(
                             raw_stream,
                             idle_timeout_seconds=stream_idle_timeout,
-                            provider_name=getattr(provider, "name", thread.provider),
+                            provider_name=getattr(provider, "name", active_provider_name),
                         )
 
                         async for chunk in guarded_stream:
@@ -2558,6 +2837,14 @@ class CodexEngine:
                                         len(messages),
                                     )
                         model_stream_seconds += max(0.0, time.monotonic() - stream_started_mono)
+                        if isinstance(provider, FailoverModelProvider):
+                            active_provider_name = provider.active_provider_name
+                            active_model = provider.active_model_name
+                            active_effort = (
+                                provider.active_entry.reasoning_effort
+                                if provider.active_entry.reasoning_effort is not None
+                                else (reasoning_effort or thread.reasoning_effort)
+                            )
                         break
                     except Exception as exc:
                         # Cleanly close any dangling IN_PROGRESS items before retry or failure
@@ -2705,7 +2992,58 @@ class CodexEngine:
                         )
                         if passed:
                             break
+                        if goal_round > 1 and round_tool_calls == 0:
+                            if goal_round < effective_max_goal_rounds:
+                                anti_spin_note = (
+                                    f"Goal verification still failed on retry round "
+                                    f"{goal_round}/{effective_max_goal_rounds} after 0 tool calls; "
+                                    "stopping retries (anti-spin guard)."
+                                )
+                                await self._emit(
+                                    thread,
+                                    ErrorEvent(
+                                        code="goal_anti_spin",
+                                        message=anti_spin_note,
+                                        thread_id=thread.id,
+                                        turn_id=turn.id,
+                                        recoverable=True,
+                                    ),
+                                    on_event=on_event,
+                                )
+                                notice_item = AgentMessageItem(
+                                    text=anti_spin_note,
+                                    status=ItemStatus.IN_PROGRESS,
+                                    phase="final_answer",
+                                )
+                                await self._emit(
+                                    thread,
+                                    ItemStartedEvent(
+                                        thread_id=thread.id,
+                                        turn_id=turn.id,
+                                        item=notice_item.model_copy(deep=True),
+                                    ),
+                                    on_event=on_event,
+                                )
+                                notice_item.status = ItemStatus.COMPLETED
+                                turn.items.append(notice_item)
+                                await self._emit(
+                                    thread,
+                                    ItemCompletedEvent(
+                                        thread_id=thread.id,
+                                        turn_id=turn.id,
+                                        item=notice_item.model_copy(deep=True),
+                                    ),
+                                    on_event=on_event,
+                                )
+                                messages.append({"role": "assistant", "content": anti_spin_note})
+                                final_response = (
+                                    f"{final_response}\n\n{anti_spin_note}".strip()
+                                    if final_response
+                                    else anti_spin_note
+                                )
+                            break
                         if goal_round < effective_max_goal_rounds:
+                            round_tool_calls = 0
                             messages.append(
                                 {
                                     "role": "user",
@@ -2720,6 +3058,7 @@ class CodexEngine:
                             continue
                     break
 
+                round_tool_calls += len(tool_calls)
                 all_read_only = all(
                     not self._tools.is_mutating(_extract_tool_call_fields(tc)[1])
                     for tc in tool_calls
@@ -2903,6 +3242,10 @@ class CodexEngine:
             return turn
 
         finally:
+            if turn.checkpoint_ref is not None:
+                with contextlib.suppress(OSError, ValueError, FileNotFoundError):
+                    cp_manager = self._resolve_checkpoint_manager(thread.cwd)
+                    await asyncio.to_thread(cp_manager.record_agent_state, turn.checkpoint_ref)
             _CURRENT_THREAD_ID.reset(current_thread_token)
             self._active_turns.pop(key, None)
             self._active_turn_meta.pop(key, None)
