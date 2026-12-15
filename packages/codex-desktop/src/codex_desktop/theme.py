@@ -902,29 +902,7 @@ QLabel#worktreeBannerLabel {{
     font-weight: 600;
 }}
 
-/* === Diff Viewer Mode Bar & Git Commit Block === */
-QPushButton#diffModeButton {{
-    background-color: transparent;
-    color: {p.fg_secondary};
-    border: 1px solid {p.border_subtle};
-    border-radius: 5px;
-    padding: 3px 10px;
-    font-size: 11px;
-    font-weight: 500;
-}}
-
-QPushButton#diffModeButton:hover {{
-    background-color: {p.bg_hover};
-    color: {p.fg_primary};
-}}
-
-QPushButton#diffModeButton:checked {{
-    background-color: {p.accent_primary};
-    color: {p.accent_on_primary};
-    border-color: {p.accent_primary};
-    font-weight: 600;
-}}
-
+/* === Diff Viewer Stats & Git Commit Block === */
 QLabel#diffTotalStats {{
     font-family: "Cascadia Code", "JetBrains Mono", "Consolas", "SF Mono", "Menlo", monospace;
     font-size: 11px;

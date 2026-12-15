@@ -25,7 +25,6 @@ from PySide6.QtGui import (
     QTextFormat,
 )
 from PySide6.QtWidgets import (
-    QButtonGroup,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -714,45 +713,12 @@ class NativeDiffPanelWidget(QWidget):
         self._file_list.currentItemChanged.connect(self._on_current_item_changed)
         self._file_list.itemClicked.connect(self._on_item_clicked)
 
-        # Diff container: Changes only / Full document toggle + _DiffCodeEditor
-        diff_container = QWidget(splitter)
-        diff_layout = QVBoxLayout(diff_container)
-        diff_layout.setContentsMargins(0, 0, 0, 0)
-        diff_layout.setSpacing(4)
-
-        mode_row = QHBoxLayout()
-        mode_row.setContentsMargins(0, 2, 0, 0)
-        mode_row.setSpacing(6)
-        mode_row.addStretch(1)
-
-        self._changes_only_btn = QPushButton("Changes only", diff_container)
-        self._changes_only_btn.setObjectName("diffModeButton")
-        self._changes_only_btn.setCheckable(True)
-        self._changes_only_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-
-        self._full_doc_btn = QPushButton("Full document", diff_container)
-        self._full_doc_btn.setObjectName("diffModeButton")
-        self._full_doc_btn.setCheckable(True)
-        self._full_doc_btn.setChecked(True)
-        self._full_doc_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-
-        self._mode_group = QButtonGroup(self)
-        self._mode_group.setExclusive(True)
-        self._mode_group.addButton(self._changes_only_btn, int(DiffViewMode.CHANGES_ONLY))
-        self._mode_group.addButton(self._full_doc_btn, int(DiffViewMode.FULL_DOCUMENT))
-        self._mode_group.idClicked.connect(self._on_mode_button_clicked)
-
-        mode_row.addWidget(self._changes_only_btn)
-        mode_row.addWidget(self._full_doc_btn)
-        mode_row.addStretch(1)
-        diff_layout.addLayout(mode_row)
-
-        self._diff_view = _DiffCodeEditor(diff_container, theme=theme)
+        # Full-document human-friendly diff view directly in splitter
+        self._diff_view = _DiffCodeEditor(splitter, theme=theme)
         self._diff_view.setPlaceholderText("Select a modified file to inspect its diff.")
-        diff_layout.addWidget(self._diff_view, stretch=1)
 
         splitter.addWidget(self._file_list)
-        splitter.addWidget(diff_container)
+        splitter.addWidget(self._diff_view)
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 3)
         splitter.setSizes([145, 360])
@@ -869,14 +835,6 @@ class NativeDiffPanelWidget(QWidget):
         return self._total_stats_label
 
     @property
-    def changes_only_button(self) -> QPushButton:
-        return self._changes_only_btn
-
-    @property
-    def full_document_button(self) -> QPushButton:
-        return self._full_doc_btn
-
-    @property
     def commit_summary_edit(self) -> QLineEdit:
         return self._commit_summary_edit
 
@@ -924,8 +882,6 @@ class NativeDiffPanelWidget(QWidget):
         if mode == self._view_mode:
             return
         self._view_mode = mode
-        self._changes_only_btn.setChecked(mode == DiffViewMode.CHANGES_ONLY)
-        self._full_doc_btn.setChecked(mode == DiffViewMode.FULL_DOCUMENT)
         if self._current_file is not None:
             self._render_current_diff(auto_scroll=True)
 
@@ -1152,13 +1108,6 @@ class NativeDiffPanelWidget(QWidget):
         self._diff_view.set_parsed_diff(kept)
         if auto_scroll:
             self._diff_view.scroll_to_first_change()
-
-    def _on_mode_button_clicked(self, button_id: int) -> None:
-        try:
-            mode = DiffViewMode(button_id)
-        except ValueError:
-            return
-        self.set_view_mode(mode)
 
     def _on_current_item_changed(
         self,

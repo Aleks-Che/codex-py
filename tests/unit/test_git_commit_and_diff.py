@@ -347,12 +347,7 @@ async def test_native_diff_panel_minimap_stats_autoscroll_and_commit_signals() -
         assert len(widget.diff_view.minimap_scrollbar.addition_blocks) == 1
         # Cursor auto-scrolled directly to the first changed line ("-old_line = 35")
         assert widget.diff_view.textCursor().block().text() == "-old_line = 35"
-
-        # Toggle to Changes only mode
-        widget.set_view_mode(DiffViewMode.CHANGES_ONLY)
-        app.processEvents()
-        assert "ctx_1 = 1" not in widget.diff_view.toPlainText()
-        assert "-old_line = 35" in widget.diff_view.toPlainText()
+        assert widget.view_mode == DiffViewMode.FULL_DOCUMENT
 
         # Verify AI generate & commit signals
         gen_hits: list[bool] = []
