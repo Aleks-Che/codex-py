@@ -26,7 +26,6 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPlainTextEdit,
-    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -166,47 +165,30 @@ class _PromptTextEdit(QPlainTextEdit):
         super().keyPressEvent(event)
 
 
-class ActivityIndicatorWidget(QFrame):
-    """Animated status banner showing live agent phase, elapsed time, and errors."""
+class ActivityIndicatorWidget(QWidget):
+    """Compact inline spinner + elapsed timer placed to the left of the Stop button."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setObjectName("activityBanner")
-        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.setObjectName("activityInline")
         self.setVisible(False)
 
         self._state: ThreadRunState = "idle"
+        self._status_text: str = ""
         self._frame_idx = 0
         self._started_at: float | None = None
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 6, 10, 6)
-        layout.setSpacing(4)
-
-        top_row = QHBoxLayout()
-        top_row.setContentsMargins(0, 0, 0, 0)
-        top_row.setSpacing(8)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(4, 0, 6, 0)
+        row.setSpacing(5)
 
         self._spinner_label = QLabel(_SPINNER_FRAMES[0], self)
         self._spinner_label.setObjectName("activitySpinner")
-        top_row.addWidget(self._spinner_label)
-
-        self._text_label = QLabel("", self)
-        self._text_label.setObjectName("activityText")
-        self._text_label.setWordWrap(True)
-        top_row.addWidget(self._text_label, stretch=1)
+        row.addWidget(self._spinner_label)
 
         self._timer_label = QLabel("", self)
         self._timer_label.setObjectName("activityTimer")
-        top_row.addWidget(self._timer_label)
-
-        layout.addLayout(top_row)
-
-        self._progress = QProgressBar(self)
-        self._progress.setObjectName("activityProgress")
-        self._progress.setRange(0, 0)
-        self._progress.setTextVisible(False)
-        layout.addWidget(self._progress)
+        row.addWidget(self._timer_label)
 
         self._timer = QTimer(self)
         self._timer.setInterval(120)
@@ -218,10 +200,14 @@ class ActivityIndicatorWidget(QFrame):
 
     @property
     def status_text(self) -> str:
-        return self._text_label.text()
+        return self._status_text
+
+    @property
+    def timer_text(self) -> str:
+        return self._timer_label.text()
 
     def set_activity(self, state: ThreadRunState, message: str = "") -> None:
-        """Update activity state and toggle animation cleanly."""
+        """Update inline spinner/timer state cleanly without a separate banner box."""
         prev_state = self._state
         self._state = state
         self.setProperty("state", state)
@@ -231,18 +217,19 @@ class ActivityIndicatorWidget(QFrame):
         if state == "idle":
             self._timer.stop()
             self._started_at = None
-            self._text_label.clear()
+            self._status_text = ""
             self._timer_label.clear()
+            self.setToolTip("")
             self.setVisible(False)
             return
 
         if state == "error":
             self._timer.stop()
             self._started_at = None
+            self._status_text = message or "Agent turn failed"
             self._spinner_label.setText("✖")
-            self._text_label.setText(message or "Agent turn failed")
-            self._timer_label.clear()
-            self._progress.setVisible(False)
+            self._timer_label.setText("Error")
+            self.setToolTip(self._status_text)
             self.setVisible(True)
             return
 
@@ -252,13 +239,12 @@ class ActivityIndicatorWidget(QFrame):
 
         if state == "needs_approval":
             self._spinner_label.setText("⚠")
-            self._text_label.setText(message or "Waiting for your approval...")
-            self._progress.setVisible(False)
+            self._status_text = message or "Waiting for your approval..."
         else:
             self._spinner_label.setText(_SPINNER_FRAMES[self._frame_idx])
-            self._text_label.setText(message or "Agent is working...")
-            self._progress.setVisible(True)
+            self._status_text = message or "Agent is working..."
 
+        self.setToolTip(self._status_text)
         self._update_elapsed_label()
         if not self._timer.isActive():
             self._timer.start()
@@ -1142,10 +1128,6 @@ class ChatPanelWidget(QWidget):
         scrollbar.rangeChanged.connect(self._on_scroll_range_changed)
         root.addWidget(self._scroll_area, stretch=1)
 
-        # Live activity indicator banner
-        self._activity_banner = ActivityIndicatorWidget(self)
-        root.addWidget(self._activity_banner)
-
         # Dedicated approval card
         self._approval_card = ApprovalCardWidget(self)
         self._approval_card.decision_made.connect(self._on_approval_decision)
@@ -1203,6 +1185,10 @@ class ChatPanelWidget(QWidget):
         controls_row.addWidget(self._clear_attachments_btn)
 
         controls_row.addStretch(1)
+
+        # Compact inline spinner + elapsed timer directly to the left of Stop
+        self._activity_banner = ActivityIndicatorWidget(composer_frame)
+        controls_row.addWidget(self._activity_banner)
 
         self._stop_btn = QPushButton("", composer_frame)
         self._stop_btn.setObjectName("interruptButton")

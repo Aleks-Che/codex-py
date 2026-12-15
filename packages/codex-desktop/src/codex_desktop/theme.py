@@ -711,51 +711,32 @@ QFrame#errorCard {{
     padding: 8px 10px;
 }}
 
-QFrame#activityBanner {{
-    background-color: {p.status_running_bg};
-    border: 1px solid {p.status_running_fg};
-    border-radius: 8px;
-    padding: 6px 10px;
-}}
-
-QFrame#activityBanner[state="needs_approval"] {{
-    background-color: {p.status_approval_bg};
-    border: 1px solid {p.status_approval_fg};
-}}
-
-QFrame#activityBanner[state="error"] {{
-    background-color: {p.status_error_bg};
-    border: 1px solid {p.status_error_fg};
+QWidget#activityInline {{
+    background-color: transparent;
+    border: none;
 }}
 
 QLabel#activitySpinner {{
-    color: {p.status_running_fg};
-    font-size: 14px;
+    color: {p.fg_secondary};
+    font-size: 13px;
     font-weight: 700;
 }}
 
-QLabel#activityText {{
-    color: {p.fg_primary};
-    font-size: 12px;
-    font-weight: 600;
+QWidget#activityInline[state="needs_approval"] QLabel#activitySpinner,
+QWidget#activityInline[state="needs_approval"] QLabel#activityTimer {{
+    color: {p.status_approval_fg};
+}}
+
+QWidget#activityInline[state="error"] QLabel#activitySpinner,
+QWidget#activityInline[state="error"] QLabel#activityTimer {{
+    color: {p.status_error_fg};
 }}
 
 QLabel#activityTimer {{
-    color: {p.fg_secondary};
+    color: {p.fg_muted};
+    font-family: "Cascadia Code", "JetBrains Mono", "Consolas", monospace;
     font-size: 11px;
-}}
-
-QProgressBar#activityProgress {{
-    background-color: {p.bg_elevated};
-    border: none;
-    border-radius: 2px;
-    max-height: 4px;
-    min-height: 4px;
-}}
-
-QProgressBar#activityProgress::chunk {{
-    background-color: {p.accent_primary};
-    border-radius: 2px;
+    font-weight: 600;
 }}
 
 QPushButton#cardHeader, QToolButton#collapseButton {{

@@ -116,12 +116,15 @@ def test_activity_banner_and_error_visibility() -> None:
     panel.render_thread(model)
     assert panel.activity_banner.isHidden() is True
 
-    # Running -> visible with live status text
+    # Running -> compact inline timer directly to the left of Stop (no separate banner box)
     model.run_state = "running"
     model.activity_text = "Thinking (ollama / qwen3-coder:30b)..."
     panel.render_thread(model)
+    assert panel.activity_banner.objectName() == "activityInline"
+    assert panel.activity_banner.parent() is panel.stop_button.parent()
     assert panel.activity_banner.isHidden() is False
     assert panel.activity_banner.state == "running"
+    assert panel.activity_banner.timer_text == "00:00"
     assert "qwen3-coder:30b" in panel.activity_banner.status_text
     assert panel.stop_button.isEnabled() is True
     assert panel.send_button.isEnabled() is False
