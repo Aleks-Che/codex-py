@@ -600,11 +600,40 @@ QLabel#stepItemTitle {{
     padding: 2px 0px;
 }}
 
+QPushButton#stepItemToggle {{
+    background-color: transparent;
+    border: none;
+    border-radius: 5px;
+    color: {p.fg_secondary};
+    text-align: left;
+    padding: 3px 6px;
+    font-size: 12px;
+    font-weight: 500;
+}}
+
+QPushButton#stepItemToggle:hover {{
+    background-color: {p.bg_hover};
+    color: {p.fg_primary};
+}}
+
+QPushButton#stepItemToggle:checked {{
+    color: {p.fg_primary};
+    font-weight: 600;
+}}
+
+QPushButton#stepItemToggle:disabled {{
+    background-color: transparent;
+    border: none;
+    color: {p.fg_muted};
+}}
+
 QPlainTextEdit#stepItemDetail {{
     background-color: transparent;
     color: {p.fg_muted};
     border: none;
-    padding: 0px 0px 4px 10px;
+    border-left: 1px solid {p.border_subtle};
+    margin-left: 10px;
+    padding: 2px 4px 4px 10px;
     font-size: 11px;
 }}
 

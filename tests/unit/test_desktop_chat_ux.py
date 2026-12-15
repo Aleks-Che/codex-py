@@ -231,11 +231,40 @@ def test_grouped_work_steps_dropdown_and_flat_messages() -> None:
     assert "3 steps" in group.header_text
     assert "pytest -q" in group.header_text
 
-    # Expanding persists across re-render
+    # Expanding outer group keeps every inner step collapsed by default
     group.header_button.click()
     assert group.is_expanded is True
+    for step_id in (r_item.id, t_item.id, c_item.id):
+        assert group.is_step_expanded(step_id) is False
+        assert group.detail_widgets[step_id].isHidden() is True
+        assert group.step_buttons[step_id].text().startswith("▸ ")
+
+    # Clicking one inner step expands ONLY that step and flips its chevron
+    group.step_buttons[t_item.id].click()
+    assert group.is_step_expanded(t_item.id) is True
+    assert group.detail_widgets[t_item.id].isHidden() is False
+    assert group.step_buttons[t_item.id].text().startswith("▾ ")
+    assert group.is_step_expanded(r_item.id) is False
+    assert group.detail_widgets[r_item.id].isHidden() is True
+    assert group.is_step_expanded(c_item.id) is False
+    assert group.detail_widgets[c_item.id].isHidden() is True
+
+    # Streaming delta into a collapsed step does NOT force it open
+    group.append_item_delta(c_item.id, "stdout", "1 passed\n")
+    assert group.is_step_expanded(c_item.id) is False
+    assert group.detail_widgets[c_item.id].isHidden() is True
+    assert "1 passed" in group.detail_widgets[c_item.id].toPlainText()
+
+    # Re-rendering preserves BOTH outer group expansion and per-step expansion
     panel.render_thread(model)
-    assert panel.step_groups[0].is_expanded is True
+    re_group = panel.step_groups[0]
+    assert re_group.is_expanded is True
+    assert re_group.is_step_expanded(t_item.id) is True
+    assert re_group.detail_widgets[t_item.id].isHidden() is False
+    assert re_group.is_step_expanded(r_item.id) is False
+    assert re_group.detail_widgets[r_item.id].isHidden() is True
+    assert re_group.is_step_expanded(c_item.id) is False
+    assert re_group.detail_widgets[c_item.id].isHidden() is True
 
 
 async def test_yolo_auto_approve_and_regenerate_replaces_without_duplicate(tmp_path: Path) -> None:

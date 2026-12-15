@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from functools import partial
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, Signal
@@ -406,9 +407,10 @@ def _summarize_step(item: ThreadItem) -> tuple[str, str, bool]:
 
 
 class WorkStepGroupWidget(QWidget):
-    """Codex-style collapsible phase dropdown grouping tool calls & reasoning cleanly."""
+    """Codex-style collapsible phase dropdown with nested per-step dropdowns."""
 
     expanded_changed = Signal(str, bool)
+    step_expanded_changed = Signal(str, bool)
 
     def __init__(
         self,
@@ -417,6 +419,7 @@ class WorkStepGroupWidget(QWidget):
         *,
         active: bool = False,
         expanded: bool = False,
+        expanded_steps: set[str] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -424,6 +427,7 @@ class WorkStepGroupWidget(QWidget):
         self._group_id = group_id
         self._active = active
         self._expanded = expanded
+        self._expanded_steps: set[str] = set(expanded_steps) if expanded_steps else set()
         self._frame_idx = 0
         self._item_count = len(items)
         self._latest_summary = ""
@@ -431,7 +435,9 @@ class WorkStepGroupWidget(QWidget):
             it.status in {ItemStatus.FAILED, ItemStatus.DECLINED} for it in items
         )
         self._detail_widgets: dict[str, QPlainTextEdit] = {}
-        self._title_labels: dict[str, QLabel] = {}
+        self._step_buttons: dict[str, QPushButton] = {}
+        self._step_titles: dict[str, str] = {}
+        self._step_has_detail: dict[str, bool] = {}
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 2, 0, 2)
@@ -449,8 +455,8 @@ class WorkStepGroupWidget(QWidget):
         self._body_frame.setObjectName("stepGroupBody")
         self._body_frame.setFrameShape(QFrame.Shape.NoFrame)
         self._body_layout = QVBoxLayout(self._body_frame)
-        self._body_layout.setContentsMargins(6, 4, 4, 4)
-        self._body_layout.setSpacing(6)
+        self._body_layout.setContentsMargins(4, 2, 4, 4)
+        self._body_layout.setSpacing(2)
         self._body_frame.setVisible(expanded)
         layout.addWidget(self._body_frame)
 
@@ -485,18 +491,50 @@ class WorkStepGroupWidget(QWidget):
     def header_button(self) -> QPushButton:
         return self._header_btn
 
+    @property
+    def step_buttons(self) -> dict[str, QPushButton]:
+        return self._step_buttons
+
+    @property
+    def detail_widgets(self) -> dict[str, QPlainTextEdit]:
+        return self._detail_widgets
+
+    def is_step_expanded(self, item_id: str) -> bool:
+        btn = self._step_buttons.get(item_id)
+        return bool(
+            btn is not None
+            and btn.isChecked()
+            and self._step_has_detail.get(item_id, False)
+        )
+
+    def set_step_expanded(self, item_id: str, expanded: bool) -> None:
+        btn = self._step_buttons.get(item_id)
+        if btn is not None and btn.isCheckable():
+            btn.setChecked(expanded)
+
     def set_expanded(self, expanded: bool) -> None:
         self._header_btn.setChecked(expanded)
 
     def _add_step_entry(self, item: ThreadItem) -> None:
         title, body, monospace = _summarize_step(item)
         self._latest_summary = title
+        has_detail = bool(body)
+        step_expanded = has_detail and (item.id in self._expanded_steps)
 
-        title_lbl = QLabel(f"• {title}", self._body_frame)
-        title_lbl.setObjectName("stepItemTitle")
-        title_lbl.setWordWrap(True)
-        self._body_layout.addWidget(title_lbl)
-        self._title_labels[item.id] = title_lbl
+        self._step_titles[item.id] = title
+        self._step_has_detail[item.id] = has_detail
+
+        toggle_btn = QPushButton(self._body_frame)
+        toggle_btn.setObjectName("stepItemToggle")
+        toggle_btn.setCheckable(has_detail)
+        toggle_btn.setChecked(step_expanded)
+        toggle_btn.setEnabled(has_detail)
+        toggle_btn.setCursor(
+            Qt.CursorShape.PointingHandCursor if has_detail else Qt.CursorShape.ArrowCursor
+        )
+        toggle_btn.toggled.connect(partial(self._on_step_toggled, item.id))
+        self._body_layout.addWidget(toggle_btn)
+        self._step_buttons[item.id] = toggle_btn
 
         detail_edit = QPlainTextEdit(self._body_frame)
         detail_edit.setObjectName("stepItemDetail")
@@ -507,12 +545,37 @@ class WorkStepGroupWidget(QWidget):
             mono.setPointSize(9)
             detail_edit.setFont(mono)
         detail_edit.setPlainText(body)
-        detail_edit.setVisible(bool(body))
+        detail_edit.setVisible(step_expanded)
         self._body_layout.addWidget(detail_edit)
         self._detail_widgets[item.id] = detail_edit
 
+        self._refresh_step_button(item.id)
+
+    def _refresh_step_button(self, item_id: str) -> None:
+        btn = self._step_buttons.get(item_id)
+        if btn is None:
+            return
+        title = self._step_titles.get(item_id, "Step")
+        has_detail = self._step_has_detail.get(item_id, False)
+        if not has_detail:
+            btn.setText(f"• {title}")
+            return
+        chevron = "▾" if btn.isChecked() else "▸"
+        btn.setText(f"{chevron} {title}")
+
+    def _on_step_toggled(self, item_id: str, checked: bool) -> None:
+        if checked:
+            self._expanded_steps.add(item_id)
+        else:
+            self._expanded_steps.discard(item_id)
+        detail_edit = self._detail_widgets.get(item_id)
+        if detail_edit is not None:
+            detail_edit.setVisible(checked and self._step_has_detail.get(item_id, False))
+        self._refresh_step_button(item_id)
+        self.step_expanded_changed.emit(item_id, checked)
+
     def append_item_delta(self, item_id: str, field: str, chunk: str) -> None:
-        """Append streaming text delta into a step's detail view and update header."""
+        """Append streaming text delta into a step's detail view without auto-expanding."""
         if not chunk:
             return
         detail_edit = self._detail_widgets.get(item_id)
@@ -523,14 +586,31 @@ class WorkStepGroupWidget(QWidget):
         cursor.movePosition(cursor.MoveOperation.End)
         cursor.insertText(text_chunk)
         detail_edit.setTextCursor(cursor)
-        detail_edit.setVisible(True)
+
+        if not self._step_has_detail.get(item_id, False):
+            self._step_has_detail[item_id] = True
+            btn = self._step_buttons.get(item_id)
+            if btn is not None:
+                btn.setEnabled(True)
+                btn.setCheckable(True)
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                if item_id in self._expanded_steps:
+                    btn.blockSignals(True)
+                    try:
+                        btn.setChecked(True)
+                    finally:
+                        btn.blockSignals(False)
+                    detail_edit.setVisible(True)
+            self._refresh_step_button(item_id)
+
         if field == "summary":
-            first_line = detail_edit.toPlainText().strip().splitlines()[0][:64]
-            self._latest_summary = f"Reasoning · {first_line}"
-            title_lbl = self._title_labels.get(item_id)
-            if title_lbl is not None:
-                title_lbl.setText(f"• {self._latest_summary}")
-            self._refresh_header()
+            lines = detail_edit.toPlainText().strip().splitlines()
+            if lines:
+                first_line = lines[0][:64]
+                self._latest_summary = f"Reasoning · {first_line}"
+                self._step_titles[item_id] = self._latest_summary
+                self._refresh_step_button(item_id)
+                self._refresh_header()
 
     def _on_toggled(self, checked: bool) -> None:
         self._expanded = checked
@@ -941,6 +1021,7 @@ class ChatPanelWidget(QWidget):
         self._item_widgets: dict[str, QWidget] = {}
         self._step_groups: list[WorkStepGroupWidget] = []
         self._expanded_groups: set[str] = set()
+        self._expanded_steps: set[str] = set()
         self._is_running = False
         self._theme_mode: ThemeName = "dark"
 
@@ -1185,9 +1266,11 @@ class ChatPanelWidget(QWidget):
                 list(pending_steps),
                 active=group_is_active,
                 expanded=group_id in self._expanded_groups,
+                expanded_steps=self._expanded_steps,
                 parent=self._messages_container,
             )
             group_widget.expanded_changed.connect(self._on_group_expanded_changed)
+            group_widget.step_expanded_changed.connect(self._on_step_expanded_changed)
             insert_index = max(0, self._messages_layout.count() - 1)
             self._messages_layout.insertWidget(insert_index, group_widget)
             self._step_groups.append(group_widget)
@@ -1354,6 +1437,12 @@ class ChatPanelWidget(QWidget):
             self._expanded_groups.add(group_id)
         else:
             self._expanded_groups.discard(group_id)
+
+    def _on_step_expanded_changed(self, item_id: str, expanded: bool) -> None:
+        if expanded:
+            self._expanded_steps.add(item_id)
+        else:
+            self._expanded_steps.discard(item_id)
 
     def _on_yolo_toggled(self, checked: bool) -> None:
         self._yolo_btn.setText("⚡ YOLO: ON" if checked else "⚡ YOLO: OFF")
