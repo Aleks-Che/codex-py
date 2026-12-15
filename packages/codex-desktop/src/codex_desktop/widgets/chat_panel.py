@@ -243,7 +243,14 @@ class ActivityIndicatorWidget(QWidget):
         if self._state == "running":
             self._last_activity_at = time.monotonic()
 
-    def set_activity(self, state: ThreadRunState, message: str = "") -> None:
+    def set_activity(
+        self,
+        state: ThreadRunState,
+        message: str = "",
+        *,
+        started_at: float | None = None,
+        last_activity_at: float | None = None,
+    ) -> None:
         """Update inline spinner/timer state cleanly without a separate banner box."""
         prev_state = self._state
         self._state = state
@@ -273,12 +280,22 @@ class ActivityIndicatorWidget(QWidget):
             return
 
         now = time.monotonic()
-        if prev_state not in {"running", "needs_approval"} or self._started_at is None:
+        if started_at is not None:
+            self._started_at = started_at
+        elif prev_state not in {"running", "needs_approval"} or self._started_at is None:
             self._started_at = now
+
+        if last_activity_at is not None:
+            self._last_activity_at = last_activity_at
+        elif (
+            prev_state not in {"running", "needs_approval"}
+            or self._last_activity_at is None
+            or (message and message != self._status_text)
+        ):
             self._last_activity_at = now
+
+        if prev_state not in {"running", "needs_approval"}:
             self._frame_idx = 0
-        elif message and message != self._status_text:
-            self._last_activity_at = now
 
         if state == "needs_approval":
             self._spinner_label.setText("⚠")
@@ -1507,7 +1524,12 @@ class ChatPanelWidget(QWidget):
                 f"Error: {model.last_error}" if model.last_error else "Agent turn failed",
             )
         else:
-            self._activity_banner.set_activity(model.run_state, model.activity_text)
+            self._activity_banner.set_activity(
+                model.run_state,
+                model.activity_text,
+                started_at=model.turn_started_at,
+                last_activity_at=model.last_activity_at,
+            )
 
         pending_event = _extract_pending_approval_event(model)
         if pending_event is not None:

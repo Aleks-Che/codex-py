@@ -25,10 +25,11 @@ from codex_core import (
     save_user_config,
 )
 from codex_desktop.controller import DesktopBackendController
-from codex_desktop.widgets.chat_panel import ActivityIndicatorWidget
+from codex_desktop.widgets.chat_panel import ActivityIndicatorWidget, ChatPanelWidget
 from codex_desktop.widgets.settings_dialog import SettingsDialog
 from codex_protocol import (
     AgentMessageItem,
+    ApprovalDecision,
     CodexConfig,
     ErrorEvent,
     ItemCompletedEvent,
@@ -36,9 +37,11 @@ from codex_protocol import (
     ModelProviderConfig,
     ProtocolEvent,
     ProviderCapabilities,
+    ServerRequestResolvedEvent,
     TextInput,
     TurnCompletedEvent,
     TurnFailedEvent,
+    TurnStartedEvent,
     TurnStatus,
     WireApi,
 )
@@ -407,3 +410,72 @@ def test_stream_idle_timeout_error_attributes() -> None:
     assert err.timeout_seconds == 45.0
     assert "45.0s" in str(err)
     assert "MiniMax" in str(err)
+
+
+@pytest.mark.asyncio
+async def test_turn_timer_does_not_reset_on_approval_resolved_or_thread_switch(
+    tmp_path: Path,
+) -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    engine = CodexEngine(
+        provider=FakeModelProvider(),
+        store=JsonlRolloutStore(tmp_path / "sessions"),
+        config=CodexConfig(model_provider="fake", model="fake"),
+        enable_subagents=False,
+    )
+    controller = DesktopBackendController(
+        engine=engine,
+        config=CodexConfig(model_provider="fake", model="fake"),
+        state_file=tmp_path / "desktop_state.json",
+    )
+    await controller.start()
+    try:
+        running_model = await controller.create_thread(
+            cwd=str(tmp_path), provider="fake", model="fake", title="Running chat"
+        )
+        idle_model = await controller.create_thread(
+            cwd=str(tmp_path), provider="fake", model="fake", title="Idle chat"
+        )
+
+        # Simulate TurnStartedEvent arriving 75 seconds ago (before _active_turns has handle!)
+        await controller._handle_event(
+            TurnStartedEvent(
+                thread_id=running_model.thread.id,
+                turn_id="turn_active_1",
+                seq=2,
+            )
+        )
+        started_75s_ago = time.monotonic() - 75.0
+        running_model.turn_started_at = started_75s_ago
+
+        # Simulate ServerRequestResolvedEvent (e.g. YOLO auto-approve) while _active_turns is empty
+        await controller._handle_event(
+            ServerRequestResolvedEvent(
+                request_id="req_1",
+                thread_id=running_model.thread.id,
+                decision=ApprovalDecision.ACCEPT_FOR_SESSION,
+                seq=3,
+            )
+        )
+        assert running_model.run_state == "running"
+        assert running_model.turn_started_at == started_75s_ago
+
+        # Render running chat, switch to idle chat, then switch back: timer must NOT reset!
+        panel = ChatPanelWidget()
+        panel.render_thread(running_model)
+        assert panel.activity_banner.timer_text.startswith("01:1")
+
+        panel.render_thread(idle_model)
+        assert panel.activity_banner.state == "idle"
+
+        panel.render_thread(running_model)
+        assert panel.activity_banner.state == "running"
+        assert panel.activity_banner.timer_text.startswith("01:1")
+        panel.close()
+    finally:
+        await controller.close()

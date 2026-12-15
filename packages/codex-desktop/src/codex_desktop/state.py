@@ -66,6 +66,8 @@ class ThreadUiModel:
     context_tokens: int = 0
     context_window: int = 128_000
     activity_text: str = ""
+    active_turn_id: str | None = None
+    turn_started_at: float | None = None
     last_activity_at: float | None = None
     last_error: str | None = None
 

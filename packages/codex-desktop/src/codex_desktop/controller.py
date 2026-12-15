@@ -921,6 +921,10 @@ class DesktopBackendController:
                 ui_model.thread.title = _summarize_prompt_title(text)
             ui_model.run_state = "running"
             ui_model.last_error = None
+            now = time.monotonic()
+            if ui_model.turn_started_at is None:
+                ui_model.turn_started_at = now
+            ui_model.last_activity_at = now
             ui_model.activity_text = (
                 f"Thinking ({ui_model.thread.provider} / {ui_model.thread.model})..."
             )
@@ -939,11 +943,16 @@ class DesktopBackendController:
                 ui_model.run_state = "error"
                 ui_model.last_error = str(exc)
                 ui_model.activity_text = ""
+                ui_model.active_turn_id = None
+                ui_model.turn_started_at = None
+                ui_model.last_activity_at = None
                 self._notify_state_changed(thread_id)
             raise
 
         if handle.turn_id not in self._completed_turn_ids:
             self._active_turns[thread_id] = handle
+            if ui_model is not None:
+                ui_model.active_turn_id = handle.turn_id
         return handle
 
     async def regenerate_from_item(
@@ -1015,6 +1024,9 @@ class DesktopBackendController:
             if model is not None and model.run_state in {"running", "needs_approval"}:
                 model.run_state = "idle"
                 model.activity_text = ""
+                model.active_turn_id = None
+                model.turn_started_at = None
+                model.last_activity_at = None
                 self._notify_state_changed(thread_id)
         return interrupted
 
@@ -1084,7 +1096,11 @@ class DesktopBackendController:
     def _recompute_run_state(self, model: ThreadUiModel) -> None:
         if model.pending_approvals:
             model.run_state = "needs_approval"
-        elif model.thread.id in self._active_turns:
+        elif (
+            model.thread.id in self._active_turns
+            or model.active_turn_id is not None
+            or model.turn_started_at is not None
+        ):
             model.run_state = "running"
         elif model.run_state != "error":
             model.run_state = "idle"
@@ -1167,9 +1183,13 @@ class DesktopBackendController:
             model = self._threads.get(event.thread_id)
             if model is not None:
                 model.thread.last_seq = max(model.thread.last_seq, event.seq)
+                model.active_turn_id = event.turn_id
                 model.run_state = "running"
                 model.last_error = None
-                model.last_activity_at = time.monotonic()
+                now = time.monotonic()
+                if model.turn_started_at is None:
+                    model.turn_started_at = now
+                model.last_activity_at = now
                 model.activity_text = (
                     f"Thinking ({model.thread.provider} / {model.thread.model})..."
                 )
@@ -1240,7 +1260,10 @@ class DesktopBackendController:
                     model.usage.context_tokens = event.usage.context_tokens
                     model.context_tokens = event.usage.context_tokens
 
-                model.last_activity_at = None
+                if model.active_turn_id in {None, event.turn_id}:
+                    model.active_turn_id = None
+                    model.turn_started_at = None
+                    model.last_activity_at = None
                 if event.status == TurnStatus.FAILED:
                     model.run_state = "error"
                     model.activity_text = ""
@@ -1266,7 +1289,10 @@ class DesktopBackendController:
                 model.run_state = "error"
                 model.last_error = event.error
                 model.activity_text = ""
-                model.last_activity_at = None
+                if model.active_turn_id in {None, event.turn_id}:
+                    model.active_turn_id = None
+                    model.turn_started_at = None
+                    model.last_activity_at = None
                 self._notify_state_changed(event.thread_id)
             return
 
@@ -1307,6 +1333,8 @@ class DesktopBackendController:
                     model.run_state = "error"
                     model.last_error = event.message
                     model.activity_text = ""
+                    model.active_turn_id = None
+                    model.turn_started_at = None
                     model.last_activity_at = None
                 self._notify_state_changed(event.thread_id)
 
