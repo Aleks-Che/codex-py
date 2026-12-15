@@ -17,6 +17,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 
 from codex_core.paths import get_codex_home
+from codex_core.process import subprocess_no_window_kwargs
 from codex_core.sandbox import SandboxUnavailableError, select_sandbox_backend
 from codex_core.worktrees import WorktreeManager
 from codex_protocol import (
@@ -235,6 +236,7 @@ async def _is_inside_git_repo(path: Path) -> bool:
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **subprocess_no_window_kwargs(),
         )
         stdout, _ = await proc.communicate()
     except OSError:

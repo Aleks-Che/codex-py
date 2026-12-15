@@ -100,7 +100,11 @@ from codex_core.permissions import (
     validate_permission_config,
 )
 from codex_core.plugins import InstalledPlugin, PluginManager, PluginManifest
-from codex_core.process import CommandResult, run_command_bounded
+from codex_core.process import (
+    CommandResult,
+    run_command_bounded,
+    subprocess_no_window_kwargs,
+)
 from codex_core.providers import (
     OpenAICompatibleProvider,
     OpenAIResponsesProvider,
@@ -327,6 +331,7 @@ __all__ = [
     "select_sandbox_backend",
     "split_shell_chain",
     "strip_inline_thinking",
+    "subprocess_no_window_kwargs",
     "test_provider_connection",
     "validate_child_security_inheritance",
     "validate_permission_config",

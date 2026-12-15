@@ -16,6 +16,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from codex_core.process import subprocess_no_window_kwargs
 from codex_core.security import build_sanitized_env
 from codex_protocol import ShellEnvironmentPolicy
 
@@ -426,6 +427,7 @@ class PtySession:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                **subprocess_no_window_kwargs(),
             )
             job.assign_pid(proc.pid)
             self._win_job = job

@@ -17,6 +17,7 @@ from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from codex_core.interfaces import ModelProvider
+from codex_core.process import subprocess_no_window_kwargs
 from codex_protocol import DEFAULT_COMMIT_PROMPT, CommitConfig
 
 _BASE_PROMPT = (
@@ -202,6 +203,7 @@ async def _run_git(
         stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        **subprocess_no_window_kwargs(),
     )
     stdout, stderr = await proc.communicate(stdin_bytes)
     rc = proc.returncode if proc.returncode is not None else 1

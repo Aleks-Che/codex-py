@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from codex_core.paths import get_worktrees_dir
+from codex_core.process import subprocess_no_window_kwargs
 
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _META_DIR_NAME = ".codex-worktrees-meta"
@@ -133,6 +134,7 @@ class WorktreeManager:
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **subprocess_no_window_kwargs(),
         )
         stdout, stderr = await proc.communicate()
         return proc.returncode or 0, stdout, stderr

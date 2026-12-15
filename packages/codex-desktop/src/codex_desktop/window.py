@@ -38,6 +38,7 @@ from codex_core import (
     read_file_diff_pair,
     read_workspace_git_files,
     save_api_key,
+    subprocess_no_window_kwargs,
 )
 from codex_desktop.controller import DesktopBackendController
 from codex_desktop.state import ProjectWorkspace, ThreadRunState, ThreadUiModel
@@ -148,6 +149,7 @@ class CodexMainWindow(QMainWindow):
         self._active_thread_id: str | None = None
         self._thread_order: list[str] = []
         self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._git_refresh_task: asyncio.Task[Any] | None = None
         self._shutting_down: bool = False
         self._available_models: list[str] = []
 
@@ -1154,7 +1156,11 @@ class CodexMainWindow(QMainWindow):
         target_cwd = cwd or self._active_workspace_cwd()
         if not target_cwd:
             return
-        self._schedule_task(self._refresh_workspace_git_changes_async(target_cwd))
+        if self._git_refresh_task is not None and not self._git_refresh_task.done():
+            self._git_refresh_task.cancel()
+        self._git_refresh_task = self._schedule_task(
+            self._refresh_workspace_git_changes_async(target_cwd)
+        )
 
     def _on_refresh_git_changes(self) -> None:
         self._schedule_git_diff_refresh()
@@ -1193,8 +1199,10 @@ class CodexMainWindow(QMainWindow):
                 "--short",
                 "HEAD",
                 cwd=cwd,
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
+                **subprocess_no_window_kwargs(),
             )
             out, _ = await proc.communicate()
             if proc.returncode == 0:

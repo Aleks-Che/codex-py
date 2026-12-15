@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
+from typing import Any
 
 _DEFAULT_WS_PORT = 8765
 
@@ -53,6 +55,9 @@ def parse_ws_address(address: str, *, default_port: int = _DEFAULT_WS_PORT) -> t
 
 
 def _run_git(cwd: Path, args: list[str], *, timeout: float = 15.0) -> tuple[int, str, str]:
+    extra_kwargs: dict[str, Any] = {}
+    if sys.platform == "win32":
+        extra_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     try:
         completed = subprocess.run(
             ["git", *args],
@@ -63,6 +68,7 @@ def _run_git(cwd: Path, args: list[str], *, timeout: float = 15.0) -> tuple[int,
             errors="replace",
             check=False,
             timeout=timeout,
+            **extra_kwargs,
         )
     except FileNotFoundError:
         return (127, "", "git executable not found on PATH.")

@@ -8,13 +8,22 @@ import contextlib
 import ctypes
 import os
 import signal
+import subprocess
 import sys
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 _READ_CHUNK_SIZE = 8192
 _TRUNCATED_SUFFIX = "\n...[output truncated]"
+
+
+def subprocess_no_window_kwargs() -> dict[str, Any]:
+    """Return Windows ``CREATE_NO_WINDOW`` kwargs so subprocesses never flash console windows."""
+    if sys.platform == "win32":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
 
 
 @dataclass(slots=True)
@@ -293,6 +302,7 @@ async def run_command_bounded(
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **subprocess_no_window_kwargs(),
         )
         job.assign_pid(proc.pid)
     else:

@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import os
+import subprocess
 import sys
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -150,6 +151,10 @@ class StdioTransport:
         if self._env is not None:
             proc_env.update(self._env)
 
+        extra_kwargs: dict[str, Any] = {}
+        if sys.platform == "win32":
+            extra_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
         self._proc = await asyncio.create_subprocess_exec(
             *self._command,
             stdin=asyncio.subprocess.PIPE,
@@ -158,6 +163,7 @@ class StdioTransport:
             env=proc_env,
             cwd=self._cwd,
             limit=_STDIO_STREAM_LIMIT,
+            **extra_kwargs,
         )
         self._reader_task = asyncio.create_task(self._read_loop())
         self._stderr_task = asyncio.create_task(self._drain_stderr())

@@ -13,6 +13,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 from codex_core.interfaces import ToolResult
+from codex_core.process import subprocess_no_window_kwargs
 from codex_core.security import build_sanitized_env
 from codex_protocol import ShellEnvironmentPolicy
 
@@ -216,6 +217,7 @@ class _StdioMcpConnection:
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
                 limit=_STDIO_STREAM_LIMIT_BYTES,
+                **subprocess_no_window_kwargs(),
             )
         except OSError as exc:
             raise McpError(
