@@ -1771,7 +1771,7 @@ class CodexEngine:
                     hit_iteration_limit = True
                     break
                 iteration += 1
-                if self._compactor.should_compact(messages, cfg):
+                if self._compactor.should_compact(messages, cfg, provider_id=thread.provider):
                     compacted_messages, compaction_item = await self._compactor.compact(messages)
                     messages[:] = compacted_messages
                     await self._emit(

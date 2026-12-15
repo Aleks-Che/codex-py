@@ -144,6 +144,7 @@ class SettingsDialog(QDialog):
         config: CodexConfig,
         *,
         probe_fn: ProbeFn | None = None,
+        initial_tab: int = 0,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -181,6 +182,9 @@ class SettingsDialog(QDialog):
             self.select_provider(next(iter(self._providers)))
         else:
             self._set_editor_enabled(False)
+
+        if 0 <= initial_tab < self.tabs.count():
+            self.tabs.setCurrentIndex(initial_tab)
 
     # ------------------------------------------------------------------
     # UI Construction
@@ -337,6 +341,17 @@ class SettingsDialog(QDialog):
         self.timeout_spin.setSuffix(" s")
         form.addRow("Timeout:", self.timeout_spin)
 
+        self.provider_context_window_spin = QSpinBox(self._editor_container)
+        self.provider_context_window_spin.setObjectName("providerContextWindowSpin")
+        self.provider_context_window_spin.setRange(0, 2_000_000)
+        self.provider_context_window_spin.setSingleStep(8_192)
+        self.provider_context_window_spin.setSuffix(" tokens")
+        self.provider_context_window_spin.setSpecialValueText("Default (General Defaults)")
+        self.provider_context_window_spin.setToolTip(
+            "Override the context window for this provider (0 = use General Defaults)"
+        )
+        form.addRow("Context Window:", self.provider_context_window_spin)
+
         editor_layout.addLayout(form)
 
         # Capabilities group
@@ -435,12 +450,41 @@ class SettingsDialog(QDialog):
             self.reasoning_effort_combo.addItem(label, effort.value)
         form.addRow("Default Reasoning Effort:", self.reasoning_effort_combo)
 
+        ctx_row = QHBoxLayout()
+        ctx_row.setSpacing(6)
         self.context_window_spin = QSpinBox(tab)
         self.context_window_spin.setObjectName("contextWindowSpin")
         self.context_window_spin.setRange(1_024, 2_000_000)
-        self.context_window_spin.setSingleStep(4_096)
+        self.context_window_spin.setSingleStep(8_192)
         self.context_window_spin.setSuffix(" tokens")
-        form.addRow("Context Window:", self.context_window_spin)
+        ctx_row.addWidget(self.context_window_spin, stretch=1)
+
+        for preset_label, preset_tokens in (
+            ("32k", 32_768),
+            ("64k", 65_536),
+            ("128k", 128_000),
+            ("200k", 200_000),
+            ("1M", 1_000_000),
+        ):
+            preset_btn = QPushButton(preset_label, tab)
+            preset_btn.setObjectName("projectActionButton")
+            preset_btn.clicked.connect(
+                lambda _checked=False, tokens=preset_tokens: self.context_window_spin.setValue(
+                    tokens
+                )
+            )
+            ctx_row.addWidget(preset_btn)
+        form.addRow("Context Window:", ctx_row)
+
+        self.compact_threshold_spin = QSpinBox(tab)
+        self.compact_threshold_spin.setObjectName("compactThresholdSpin")
+        self.compact_threshold_spin.setRange(30, 95)
+        self.compact_threshold_spin.setSingleStep(5)
+        self.compact_threshold_spin.setSuffix(" %")
+        self.compact_threshold_spin.setToolTip(
+            "Automatically compact conversation history when token usage reaches this percentage"
+        )
+        form.addRow("Auto-compact at:", self.compact_threshold_spin)
 
         limit_row = QHBoxLayout()
         limit_row.setSpacing(10)
@@ -488,6 +532,7 @@ class SettingsDialog(QDialog):
         self.api_key_env_edit.textChanged.connect(self._on_api_key_env_changed)
         self.require_api_key_checkbox.toggled.connect(self._on_provider_field_changed)
         self.timeout_spin.valueChanged.connect(self._on_provider_field_changed)
+        self.provider_context_window_spin.valueChanged.connect(self._on_provider_field_changed)
 
         for cb in (
             self.cap_streaming_tools,
@@ -654,6 +699,7 @@ class SettingsDialog(QDialog):
             updated.model_reasoning_effort = ReasoningEffort(raw_effort)
 
         updated.model_context_window = int(self.context_window_spin.value())
+        updated.compact_threshold_ratio = round(self.compact_threshold_spin.value() / 100.0, 2)
         updated.max_turn_iterations = int(self.max_turn_iterations_spin.value())
         updated.unlimited_turn_iterations = self.unlimited_iterations_checkbox.isChecked()
         updated.debug_logging = self.debug_logging_checkbox.isChecked()
@@ -774,6 +820,9 @@ class SettingsDialog(QDialog):
             self.reasoning_effort_combo.setCurrentIndex(effort_idx)
 
         self.context_window_spin.setValue(self._original_config.model_context_window)
+        self.compact_threshold_spin.setValue(
+            max(30, min(95, round(self._original_config.compact_threshold_ratio * 100)))
+        )
         self.max_turn_iterations_spin.setValue(self._original_config.max_turn_iterations)
         unlimited = bool(self._original_config.unlimited_turn_iterations)
         self.unlimited_iterations_checkbox.setChecked(unlimited)
@@ -833,6 +882,7 @@ class SettingsDialog(QDialog):
             self.api_key_env_edit.setText(cfg.api_key_env)
             self.require_api_key_checkbox.setChecked(cfg.require_api_key)
             self.timeout_spin.setValue(cfg.timeout_seconds)
+            self.provider_context_window_spin.setValue(cfg.context_window or 0)
 
             caps = cfg.capabilities
             self.cap_streaming_tools.setChecked(caps.streaming_tools)
@@ -897,6 +947,7 @@ class SettingsDialog(QDialog):
         raw_wire = self.wire_api_combo.currentData()
         wire_api = WireApi(raw_wire) if isinstance(raw_wire, str) else existing.wire_api
 
+        prov_ctx = int(self.provider_context_window_spin.value())
         updated_cfg = ModelProviderConfig(
             name=self.name_edit.text().strip() or pid,
             base_url=self.base_url_edit.text().strip(),
@@ -904,6 +955,7 @@ class SettingsDialog(QDialog):
             api_key_env=self.api_key_env_edit.text().strip(),
             require_api_key=self.require_api_key_checkbox.isChecked(),
             timeout_seconds=float(self.timeout_spin.value()),
+            context_window=prov_ctx if prov_ctx >= 1_024 else None,
             default_headers=dict(existing.default_headers),
             capabilities=ProviderCapabilities(
                 streaming_tools=self.cap_streaming_tools.isChecked(),

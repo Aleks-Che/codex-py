@@ -124,6 +124,7 @@ async def test_settings_dialog_add_preset_probe_and_accept(
         assert responses_idx >= 0
         dialog.wire_api_combo.setCurrentIndex(responses_idx)
         dialog.timeout_spin.setValue(90.0)
+        dialog.provider_context_window_spin.setValue(1_000_000)
         dialog.cap_images.setChecked(True)
         dialog.cap_reasoning.setChecked(True)
         dialog.cap_cache_usage.setChecked(True)
@@ -170,6 +171,7 @@ async def test_settings_dialog_add_preset_probe_and_accept(
         assert high_idx >= 0
         dialog.reasoning_effort_combo.setCurrentIndex(high_idx)
         dialog.context_window_spin.setValue(200_000)
+        dialog.compact_threshold_spin.setValue(80)
         assert dialog.max_turn_iterations_spin.value() == 64
         assert dialog.unlimited_iterations_checkbox.isChecked() is False
         assert dialog.max_turn_iterations_spin.isEnabled() is True
@@ -192,6 +194,10 @@ async def test_settings_dialog_add_preset_probe_and_accept(
         assert or_cfg.base_url == "https://openrouter.example.test/api/v1"
         assert or_cfg.wire_api is WireApi.RESPONSES
         assert or_cfg.timeout_seconds == 90.0
+        assert or_cfg.context_window == 1_000_000
+        assert result_cfg.effective_context_window("openrouter") == 1_000_000
+        assert result_cfg.effective_context_window("ollama") == 200_000
+        assert result_cfg.compact_threshold_ratio == 0.80
         assert or_cfg.capabilities.images is True
         assert or_cfg.capabilities.reasoning is True
         assert or_cfg.capabilities.cache_usage is True

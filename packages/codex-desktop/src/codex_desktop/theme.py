@@ -871,6 +871,21 @@ QStatusBar {{
     border-top: 1px solid {p.border_subtle};
 }}
 
+QPushButton#statusTokenButton {{
+    background-color: transparent;
+    border: none;
+    border-radius: 4px;
+    color: {p.fg_secondary};
+    padding: 2px 6px;
+    font-size: 11px;
+    font-weight: 500;
+}}
+
+QPushButton#statusTokenButton:hover {{
+    background-color: {p.bg_hover};
+    color: {p.fg_primary};
+}}
+
 /* === Scrollbars === */
 QScrollBar:vertical {{
     background: transparent;

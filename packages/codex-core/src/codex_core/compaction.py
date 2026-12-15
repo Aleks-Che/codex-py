@@ -100,11 +100,14 @@ class ContextCompactor:
         self,
         messages: list[dict[str, Any]],
         config: CodexConfig,
+        *,
+        provider_id: str | None = None,
     ) -> bool:
         """Return ``True`` when message tokens meet/exceed the configured compaction threshold."""
         if len(messages) <= 4:
             return False
-        threshold = int(config.model_context_window * config.compact_threshold_ratio)
+        window = config.effective_context_window(provider_id)
+        threshold = int(window * config.compact_threshold_ratio)
         return estimate_messages_tokens(messages) >= threshold
 
     async def compact(

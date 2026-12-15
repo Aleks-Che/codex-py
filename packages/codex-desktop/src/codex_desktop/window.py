@@ -215,7 +215,7 @@ class CodexMainWindow(QMainWindow):
         return self._context_progress
 
     @property
-    def token_label(self) -> QLabel:
+    def token_label(self) -> QPushButton:
         return self._token_label
 
     @property
@@ -330,15 +330,20 @@ class CodexMainWindow(QMainWindow):
         self._context_progress.setFormat("Context: %p%")
         status_bar.addPermanentWidget(self._context_progress)
 
-        ctx_window = self._controller.config.model_context_window
-        self._token_label = QLabel(f"0 / {ctx_window:,} tokens", status_bar)
-        self._token_label.setObjectName("tokenCountLabel")
+        ctx_window = self._controller.config.effective_context_window(provider)
+        self._token_label = QPushButton(f"0 / {ctx_window:,} tokens", status_bar)
+        self._token_label.setObjectName("statusTokenButton")
+        self._token_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._token_label.setToolTip("Click to configure Context Window & Auto-compact settings")
+        self._token_label.clicked.connect(
+            lambda _checked=False: self.open_settings_dialog(initial_tab=1)
+        )
         status_bar.addPermanentWidget(self._token_label)
 
     def _wire_signals(self) -> None:
         self._provider_combo.currentTextChanged.connect(self._on_provider_changed)
-        self._settings_button.clicked.connect(self.open_settings_dialog)
-        self._settings_shortcut.activated.connect(self.open_settings_dialog)
+        self._settings_button.clicked.connect(lambda _checked=False: self.open_settings_dialog())
+        self._settings_shortcut.activated.connect(lambda: self.open_settings_dialog())
         self._theme_button.clicked.connect(self.toggle_theme)
 
         self._sidebar.project_added.connect(self._on_project_added)
@@ -470,10 +475,13 @@ class CodexMainWindow(QMainWindow):
         if self._active_thread_id is not None:
             active_model = self._controller.get_thread_model(self._active_thread_id)
             if active_model is not None:
-                active_model.context_window = config.model_context_window
+                active_model.context_window = config.effective_context_window(
+                    active_model.thread.provider
+                )
                 self._update_context_status(active_model)
         else:
-            self._token_label.setText(f"0 / {config.model_context_window:,} tokens")
+            eff_window = config.effective_context_window(self.selected_provider())
+            self._token_label.setText(f"0 / {eff_window:,} tokens")
 
         from codex_desktop.main import configure_desktop_logging
 
@@ -502,9 +510,13 @@ class CodexMainWindow(QMainWindow):
         self._apply_config_to_ui(updated, discovered_models=discovered_models)
         return updated
 
-    def open_settings_dialog(self) -> None:
+    def open_settings_dialog(self, *, initial_tab: int = 0) -> None:
         """Open the native API Provider & Settings dialog and apply accepted changes live."""
-        dialog = SettingsDialog(self._controller.config, parent=self)
+        dialog = SettingsDialog(
+            self._controller.config,
+            initial_tab=initial_tab,
+            parent=self,
+        )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
 
@@ -620,6 +632,14 @@ class CodexMainWindow(QMainWindow):
             _DEFAULT_MODELS.values()
         ):
             self._model_input.setText(_DEFAULT_MODELS[provider])
+        eff_window = self._controller.config.effective_context_window(provider)
+        if self._active_thread_id is not None:
+            active_model = self._controller.get_thread_model(self._active_thread_id)
+            if active_model is not None:
+                active_model.context_window = eff_window
+                self._update_context_status(active_model)
+                return
+        self._token_label.setText(f"0 / {eff_window:,} tokens")
 
     def _on_project_added(self, folder: str) -> None:
         workspace = self._controller.add_project(folder)

@@ -392,7 +392,7 @@ class DesktopBackendController:
             self._config_dirty = True
 
         for model in self._threads.values():
-            model.context_window = self._config.model_context_window
+            model.context_window = self._config.effective_context_window(model.thread.provider)
         return self._config
 
     async def close(self) -> None:
@@ -843,23 +843,24 @@ class DesktopBackendController:
             raise RuntimeError("DesktopBackendController is not started. Call await start() first.")
         return self._client
 
-    def _default_context_window(self) -> int:
+    def _default_context_window(self, provider_id: str | None = None) -> int:
         if self._config.model_context_window > 0:
-            return self._config.model_context_window
+            return self._config.effective_context_window(provider_id)
         if self._engine is not None:
-            return self._engine.config.model_context_window
+            return self._engine.config.effective_context_window(provider_id)
         if self._server is not None and self._server._engine is not None:
-            return self._server._engine.config.model_context_window
+            return self._server._engine.config.effective_context_window(provider_id)
         return _DEFAULT_CONTEXT_WINDOW
 
     def _ensure_thread_model(self, thread: Thread) -> ThreadUiModel:
         existing = self._threads.get(thread.id)
         if existing is not None:
             existing.thread = thread
+            existing.context_window = self._default_context_window(thread.provider)
             return existing
         model = ThreadUiModel(
             thread=thread,
-            context_window=self._default_context_window(),
+            context_window=self._default_context_window(thread.provider),
         )
         # Attach any approvals that arrived before the thread model was registered.
         for key in list(self._orphan_approvals):

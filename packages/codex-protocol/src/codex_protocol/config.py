@@ -60,6 +60,7 @@ class ModelProviderConfig(BaseModel):
     capabilities: ProviderCapabilities = Field(default_factory=ProviderCapabilities)
     default_headers: dict[str, str] = Field(default_factory=dict)
     timeout_seconds: float = 120.0
+    context_window: int | None = Field(default=None, ge=1_024)
 
 
 class ProjectConfigEntry(BaseModel):
@@ -150,3 +151,15 @@ class CodexConfig(BaseModel):
     )
 
     projects: dict[str, ProjectConfigEntry] = Field(default_factory=dict)
+
+    def effective_context_window(self, provider_id: str | None = None) -> int:
+        """Return active context window for ``provider_id``, or the global default."""
+        pid = provider_id or self.model_provider
+        provider = self.model_providers.get(pid)
+        if (
+            provider is not None
+            and provider.context_window is not None
+            and provider.context_window > 0
+        ):
+            return provider.context_window
+        return self.model_context_window
