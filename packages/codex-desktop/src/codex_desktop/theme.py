@@ -231,6 +231,87 @@ QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus {{
     border: 1px solid {p.accent_primary};
 }}
 
+QLineEdit:read-only {{
+    background-color: {p.bg_elevated};
+    color: {p.fg_secondary};
+}}
+
+QSpinBox, QDoubleSpinBox {{
+    background-color: {p.bg_input};
+    color: {p.fg_primary};
+    border: 1px solid {p.border_subtle};
+    border-radius: 6px;
+    padding: 5px 8px;
+    min-height: 22px;
+    selection-background-color: {p.accent_primary};
+    selection-color: {p.accent_on_primary};
+}}
+
+QSpinBox:focus, QDoubleSpinBox:focus {{
+    border: 1px solid {p.accent_primary};
+}}
+
+QSpinBox::up-button, QSpinBox::down-button,
+QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{
+    background-color: {p.bg_elevated};
+    border-left: 1px solid {p.border_subtle};
+    width: 18px;
+}}
+
+QSpinBox::up-button:hover, QSpinBox::down-button:hover,
+QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {{
+    background-color: {p.bg_hover};
+}}
+
+QCheckBox {{
+    color: {p.fg_primary};
+    spacing: 8px;
+    padding: 2px 0px;
+}}
+
+QCheckBox:disabled {{
+    color: {p.fg_muted};
+}}
+
+QCheckBox::indicator {{
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 1px solid {p.border_strong};
+    background-color: {p.bg_input};
+}}
+
+QCheckBox::indicator:hover {{
+    border-color: {p.accent_primary};
+}}
+
+QCheckBox::indicator:checked {{
+    background-color: {p.accent_primary};
+    border-color: {p.accent_primary};
+}}
+
+QCheckBox::indicator:disabled {{
+    background-color: {p.bg_elevated};
+    border-color: {p.border_subtle};
+}}
+
+QGroupBox {{
+    color: {p.fg_secondary};
+    border: 1px solid {p.border_subtle};
+    border-radius: 6px;
+    margin-top: 10px;
+    padding: 10px 10px 8px 10px;
+    font-weight: 600;
+}}
+
+QGroupBox::title {{
+    subcontrol-origin: margin;
+    subcontrol-position: top left;
+    left: 10px;
+    padding: 0 4px;
+    color: {p.fg_secondary};
+}}
+
 QPlainTextEdit#promptInput {{
     background-color: {p.bg_input};
     border: 1px solid {p.border_strong};
@@ -288,6 +369,25 @@ QPushButton:pressed, QToolButton:pressed {{
 QPushButton:disabled, QToolButton:disabled {{
     color: {p.fg_muted};
     border-color: {p.border_subtle};
+}}
+
+QPushButton#settingsButton {{
+    background-color: {p.bg_elevated};
+    color: {p.fg_primary};
+    border: 1px solid {p.border_subtle};
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-weight: 600;
+}}
+
+QPushButton#settingsButton:hover {{
+    background-color: {p.bg_hover};
+    border-color: {p.accent_primary};
+    color: {p.fg_primary};
+}}
+
+QPushButton#settingsButton:pressed {{
+    background-color: {p.bg_selected};
 }}
 
 QPushButton#sendButton, QPushButton[role="primary"] {{
@@ -466,6 +566,7 @@ QTabWidget::pane {{
     border: 1px solid {p.border_subtle};
     border-radius: 6px;
     background-color: {p.bg_surface};
+    top: -1px;
 }}
 
 QTabBar::tab {{
@@ -475,13 +576,19 @@ QTabBar::tab {{
     border-bottom: none;
     border-top-left-radius: 6px;
     border-top-right-radius: 6px;
-    padding: 6px 12px;
-    margin-right: 2px;
+    padding: 7px 14px;
+    margin-right: 3px;
+}}
+
+QTabBar::tab:hover:!selected {{
+    background-color: {p.bg_hover};
+    color: {p.fg_primary};
 }}
 
 QTabBar::tab:selected {{
     background-color: {p.bg_surface};
     color: {p.fg_primary};
+    border-bottom: 2px solid {p.accent_primary};
     font-weight: 600;
 }}
 

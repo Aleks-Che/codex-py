@@ -452,7 +452,18 @@ class CodexEngine:
 
     @property
     def config(self) -> CodexConfig:
-        return self._config
+        if self._explicit_config is not None:
+            return self._explicit_config
+        return load_config().config
+
+    def update_config(self, config: CodexConfig) -> None:
+        """Update active configuration and invalidate cached thread providers."""
+        copied = config.model_copy(deep=True)
+        self._explicit_config = copied
+        self._config = copied
+        for thread_id in list(self._thread_configs):
+            self._thread_configs[thread_id] = copied.model_copy(deep=True)
+        self._thread_providers.clear()
 
     @property
     def approval_gate(self) -> ApprovalGate | None:

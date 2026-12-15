@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
+import re
 import tempfile
 import tomllib
 from collections.abc import Sequence
@@ -145,9 +147,36 @@ def _read_toml_file(path: Path) -> dict[str, Any]:
         raise ValueError(f"Failed to parse TOML file {path}: {exc}") from exc
 
 
+_TOML_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
 def _toml_quote(value: str) -> str:
     """Format a Python string as a valid TOML basic string literal."""
     return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def _toml_key(key: str) -> str:
+    """Format a TOML key as a bare key when valid, otherwise quote it."""
+    if _TOML_BARE_KEY_RE.match(key):
+        return key
+    return _toml_quote(key)
+
+
+def _toml_value(value: Any) -> str:
+    """Format a scalar or list-of-strings Python value as a TOML literal."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Non-finite float cannot be serialized to TOML: {value!r}")
+        return repr(value)
+    if isinstance(value, str):
+        return _toml_quote(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(_toml_value(item) for item in value) + "]"
+    raise TypeError(f"Unsupported TOML value type: {type(value).__name__}")
 
 
 def _merge_projects_mapping(
@@ -237,6 +266,82 @@ def save_project_trust(
         raise
 
     return trust_path
+
+
+def save_user_config(config: CodexConfig, *, home: Path | None = None) -> Path:
+    """Persist user-level settings and provider definitions atomically to ``<home>/config.toml``.
+
+    Never writes raw API keys (only ``api_key_env`` and ``require_api_key``) and never touches
+    ``<home>/trust.toml``.
+    """
+    resolved_home = (home or get_codex_home()).resolve()
+    resolved_home.mkdir(parents=True, exist_ok=True)
+    config_path = resolved_home / CONFIG_FILENAME
+
+    lines: list[str] = [
+        "# User configuration managed by codex-py.",
+        "# API keys are stored in the OS keyring or environment variables, never in this file.",
+        "",
+        f"model = {_toml_value(config.model)}",
+        f"model_provider = {_toml_value(config.model_provider)}",
+        f"model_reasoning_effort = {_toml_value(config.model_reasoning_effort.value)}",
+        f"model_context_window = {_toml_value(config.model_context_window)}",
+        f"compact_threshold_ratio = {_toml_value(config.compact_threshold_ratio)}",
+        f"approval_policy = {_toml_value(config.approval_policy.value)}",
+        f"approvals_reviewer = {_toml_value(config.approvals_reviewer.value)}",
+        f"sandbox_mode = {_toml_value(config.sandbox_mode.value)}",
+        f"max_command_output_bytes = {_toml_value(config.max_command_output_bytes)}",
+        f"project_doc_max_bytes = {_toml_value(config.project_doc_max_bytes)}",
+        "",
+    ]
+
+    for provider_id in sorted(config.model_providers):
+        provider = config.model_providers[provider_id]
+        provider_key = _toml_key(provider_id)
+        lines.append(f"[model_providers.{provider_key}]")
+        lines.append(f"name = {_toml_value(provider.name)}")
+        lines.append(f"base_url = {_toml_value(provider.base_url)}")
+        lines.append(f"wire_api = {_toml_value(provider.wire_api.value)}")
+        lines.append(f"api_key_env = {_toml_value(provider.api_key_env)}")
+        lines.append(f"require_api_key = {_toml_value(provider.require_api_key)}")
+        lines.append(f"timeout_seconds = {_toml_value(provider.timeout_seconds)}")
+        lines.append("")
+
+        caps = provider.capabilities
+        lines.append(f"[model_providers.{provider_key}.capabilities]")
+        lines.append(f"streaming_tools = {_toml_value(caps.streaming_tools)}")
+        lines.append(f"images = {_toml_value(caps.images)}")
+        lines.append(f"structured_outputs = {_toml_value(caps.structured_outputs)}")
+        lines.append(f"reasoning = {_toml_value(caps.reasoning)}")
+        lines.append(f"usage = {_toml_value(caps.usage)}")
+        lines.append(f"cache_usage = {_toml_value(caps.cache_usage)}")
+        lines.append(f"cancellation = {_toml_value(caps.cancellation)}")
+        lines.append("")
+
+        if provider.default_headers:
+            lines.append(f"[model_providers.{provider_key}.default_headers]")
+            for header_name in sorted(provider.default_headers):
+                header_val = provider.default_headers[header_name]
+                lines.append(f"{_toml_key(header_name)} = {_toml_value(header_val)}")
+            lines.append("")
+
+    payload = "\n".join(lines)
+    tomllib.loads(payload)
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".config.", suffix=".toml.tmp", dir=resolved_home)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, config_path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+
+    return config_path
 
 
 def load_config(

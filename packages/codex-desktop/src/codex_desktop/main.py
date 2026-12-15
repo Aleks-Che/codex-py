@@ -25,8 +25,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--provider",
-        default="ollama",
-        help="Default LLM provider (ollama, lmstudio, openai, fake).",
+        default=None,
+        help="Optional default LLM provider override (defaults to user config.toml).",
     )
     parser.add_argument(
         "--model",
@@ -86,7 +86,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     controller = DesktopBackendController(use_websocket=bool(args.websocket))
     window = CodexMainWindow(
         controller=controller,
-        provider=str(args.provider),
+        provider=args.provider,
         model=args.model,
         cwd=cwd,
         theme=theme,

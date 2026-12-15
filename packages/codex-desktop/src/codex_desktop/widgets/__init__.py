@@ -9,9 +9,16 @@ from codex_desktop.widgets.chat_panel import (
     MessageCardWidget,
 )
 from codex_desktop.widgets.diff_viewer import DiffSyntaxHighlighter, NativeDiffPanelWidget
+from codex_desktop.widgets.settings_dialog import (
+    BUILTIN_PROVIDER_IDS,
+    PROVIDER_PRESETS,
+    SettingsDialog,
+)
 from codex_desktop.widgets.sidebar import ProjectSidebarWidget
 
 __all__ = [
+    "BUILTIN_PROVIDER_IDS",
+    "PROVIDER_PRESETS",
     "ApprovalCardWidget",
     "ChatPanelWidget",
     "CollapsibleItemWidget",
@@ -19,4 +26,5 @@ __all__ = [
     "MessageCardWidget",
     "NativeDiffPanelWidget",
     "ProjectSidebarWidget",
+    "SettingsDialog",
 ]

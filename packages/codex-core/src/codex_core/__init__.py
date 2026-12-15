@@ -21,6 +21,7 @@ from codex_core.config_loader import (
     load_config,
     parse_toml_override,
     save_project_trust,
+    save_user_config,
 )
 from codex_core.engine import CodexEngine, EventCallback
 from codex_core.execpolicy import (
@@ -78,8 +79,13 @@ from codex_core.providers import (
     OpenAICompatibleProvider,
     OpenAIResponsesProvider,
     ProviderError,
+    ProviderProbeResult,
     create_provider,
+    delete_api_key,
+    has_api_key,
     resolve_api_key,
+    save_api_key,
+    test_provider_connection,
 )
 from codex_core.rollout import JsonlRolloutStore
 from codex_core.sandbox import (
@@ -191,6 +197,7 @@ __all__ = [
     "PluginManifest",
     "PolicyApprovalGate",
     "ProviderError",
+    "ProviderProbeResult",
     "ReadFileTool",
     "RestoreResult",
     "RunCommandTool",
@@ -219,6 +226,7 @@ __all__ = [
     "compute_hook_hash",
     "create_provider",
     "deep_merge",
+    "delete_api_key",
     "discover_skills",
     "estimate_messages_tokens",
     "estimate_tokens",
@@ -227,6 +235,7 @@ __all__ = [
     "get_sessions_dir",
     "get_state_db_path",
     "get_worktrees_dir",
+    "has_api_key",
     "is_project_trusted",
     "load_agents_instructions",
     "load_config",
@@ -241,9 +250,12 @@ __all__ = [
     "resolve_api_key",
     "resolve_permission_profile",
     "run_command_bounded",
+    "save_api_key",
     "save_project_trust",
+    "save_user_config",
     "select_sandbox_backend",
     "split_shell_chain",
+    "test_provider_connection",
     "validate_child_security_inheritance",
     "validate_permission_config",
 ]

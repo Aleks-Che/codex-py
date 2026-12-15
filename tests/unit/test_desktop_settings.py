@@ -1,0 +1,366 @@
+"""Headless offscreen Qt unit tests for SettingsDialog and live desktop config reload."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+# Force offscreen QPA plugin BEFORE importing PySide6 so tests run reliably headless
+# across Windows, macOS, and Linux CI without requiring Xvfb or a desktop display.
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pytest
+from PySide6.QtWidgets import QApplication, QDialog, QLineEdit
+
+from codex_core import (
+    CodexEngine,
+    FakeModelProvider,
+    JsonlRolloutStore,
+    ProviderProbeResult,
+    SqliteThreadIndex,
+    load_config,
+)
+from codex_desktop.controller import DesktopBackendController
+from codex_desktop.widgets.settings_dialog import PROVIDER_PRESETS, SettingsDialog
+from codex_desktop.window import CodexMainWindow
+from codex_protocol import (
+    ApprovalPolicy,
+    CodexConfig,
+    ModelProviderConfig,
+    ReasoningEffort,
+    WireApi,
+)
+
+
+def _ensure_qapp() -> QApplication:
+    """Return the singleton QApplication instance in offscreen mode."""
+    existing = QApplication.instance()
+    if isinstance(existing, QApplication):
+        return existing
+    return QApplication(["codex-desktop-settings-test"])
+
+
+def _install_fake_keyring(monkeypatch: pytest.MonkeyPatch) -> dict[tuple[str, str], str]:
+    """Replace OS keyring calls with an in-memory dictionary for isolated unit tests."""
+    import keyring
+
+    store: dict[tuple[str, str], str] = {}
+
+    def _get_password(service: str, username: str) -> str | None:
+        return store.get((service, username))
+
+    def _set_password(service: str, username: str, password: str) -> None:
+        store[(service, username)] = password
+
+    def _delete_password(service: str, username: str) -> None:
+        if (service, username) not in store:
+            from keyring.errors import PasswordDeleteError
+
+            raise PasswordDeleteError("not found")
+        del store[(service, username)]
+
+    monkeypatch.setattr(keyring, "get_password", _get_password)
+    monkeypatch.setattr(keyring, "set_password", _set_password)
+    monkeypatch.setattr(keyring, "delete_password", _delete_password)
+    return store
+
+
+async def test_settings_dialog_add_preset_probe_and_accept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SettingsDialog adds a preset, edits fields, toggles key masking, probes models, and saves."""
+    app = _ensure_qapp()
+    _install_fake_keyring(monkeypatch)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("LLAMACPP_API_KEY", raising=False)
+
+    probe_calls: list[tuple[ModelProviderConfig, str | None]] = []
+
+    async def fake_probe(
+        provider_cfg: ModelProviderConfig,
+        api_key: str | None,
+    ) -> ProviderProbeResult:
+        probe_calls.append((provider_cfg.model_copy(deep=True), api_key))
+        return ProviderProbeResult(
+            ok=True,
+            models=["qwen3-coder:30b", "deepseek-r1"],
+            latency_ms=42.5,
+            endpoint=f"{provider_cfg.base_url.rstrip('/')}/models",
+        )
+
+    base_config = CodexConfig()
+    dialog = SettingsDialog(base_config, probe_fn=fake_probe)
+    try:
+        # Built-in provider ('ollama') cannot be deleted.
+        assert dialog.select_provider("ollama")
+        assert not dialog.delete_provider_button.isEnabled()
+        assert dialog.provider_id_edit.isReadOnly()
+
+        # Add llama-cpp preset first and verify deletion is enabled for custom providers.
+        llama_idx = dialog.preset_combo.findData("llama-cpp")
+        assert llama_idx >= 0
+        dialog.preset_combo.setCurrentIndex(llama_idx)
+        dialog.add_preset_button.click()
+        app.processEvents()
+        assert dialog.provider_id_edit.text() == "llama-cpp"
+        assert dialog.delete_provider_button.isEnabled()
+        assert not dialog.provider_id_edit.isReadOnly()
+
+        # Add openrouter preset via preset combo + button.
+        or_idx = dialog.preset_combo.findData("openrouter")
+        assert or_idx >= 0
+        dialog.preset_combo.setCurrentIndex(or_idx)
+        dialog.add_preset_button.click()
+        app.processEvents()
+        assert dialog.provider_id_edit.text() == "openrouter"
+        assert dialog.base_url_edit.text() == PROVIDER_PRESETS["openrouter"].base_url
+
+        # Edit Base URL, Wire API, timeout, and capabilities.
+        dialog.base_url_edit.setText("https://openrouter.example.test/api/v1")
+        responses_idx = dialog.wire_api_combo.findData(WireApi.RESPONSES.value)
+        assert responses_idx >= 0
+        dialog.wire_api_combo.setCurrentIndex(responses_idx)
+        dialog.timeout_spin.setValue(90.0)
+        dialog.cap_images.setChecked(True)
+        dialog.cap_reasoning.setChecked(True)
+        dialog.cap_cache_usage.setChecked(True)
+
+        # Verify password masking and Show toggle on API key input.
+        assert dialog.api_key_edit.echoMode() == QLineEdit.EchoMode.Password
+        dialog.api_key_edit.setText("sk-or-test-secret-123")
+        assert dialog.api_key_edit.echoMode() == QLineEdit.EchoMode.Password
+
+        dialog.show_key_checkbox.setChecked(True)
+        app.processEvents()
+        assert dialog.api_key_edit.echoMode() == QLineEdit.EchoMode.Normal
+
+        dialog.show_key_checkbox.setChecked(False)
+        app.processEvents()
+        assert dialog.api_key_edit.echoMode() == QLineEdit.EchoMode.Password
+
+        # Run async "Test Connection & Fetch Models" via button click on active event loop.
+        dialog.test_connection_button.click()
+        assert dialog.active_probe_task is not None
+        probe_result = await dialog.active_probe_task
+        app.processEvents()
+
+        assert probe_result.ok is True
+        assert len(probe_calls) == 1
+        probed_cfg, probed_key = probe_calls[0]
+        assert probed_cfg.base_url == "https://openrouter.example.test/api/v1"
+        assert probed_key == "sk-or-test-secret-123"
+        assert dialog.discovered_models_combo.count() == 2
+        assert dialog.discovered_models_combo.itemText(0) == "qwen3-coder:30b"
+        assert dialog.discovered_models_combo.itemText(1) == "deepseek-r1"
+        assert dialog.use_default_model_button.isEnabled()
+
+        # Select "qwen3-coder:30b" and click "Use as Default Model".
+        dialog.discovered_models_combo.setCurrentText("qwen3-coder:30b")
+        dialog.use_default_model_button.click()
+        app.processEvents()
+
+        # Adjust Tab 2 general defaults too.
+        never_idx = dialog.approval_policy_combo.findData(ApprovalPolicy.NEVER.value)
+        assert never_idx >= 0
+        dialog.approval_policy_combo.setCurrentIndex(never_idx)
+        high_idx = dialog.reasoning_effort_combo.findData(ReasoningEffort.HIGH.value)
+        assert high_idx >= 0
+        dialog.reasoning_effort_combo.setCurrentIndex(high_idx)
+        dialog.context_window_spin.setValue(200_000)
+
+        # Accept dialog (Save button).
+        dialog.button_box.accepted.emit()
+        app.processEvents()
+
+        result_cfg = dialog.result_config()
+        assert "openrouter" in result_cfg.model_providers
+        assert "llama-cpp" in result_cfg.model_providers
+        or_cfg = result_cfg.model_providers["openrouter"]
+        assert or_cfg.base_url == "https://openrouter.example.test/api/v1"
+        assert or_cfg.wire_api is WireApi.RESPONSES
+        assert or_cfg.timeout_seconds == 90.0
+        assert or_cfg.capabilities.images is True
+        assert or_cfg.capabilities.reasoning is True
+        assert or_cfg.capabilities.cache_usage is True
+
+        assert result_cfg.model_provider == "openrouter"
+        assert result_cfg.model == "qwen3-coder:30b"
+        assert result_cfg.approval_policy is ApprovalPolicy.NEVER
+        assert result_cfg.model_reasoning_effort is ReasoningEffort.HIGH
+        assert result_cfg.model_context_window == 200_000
+
+        assert dialog.pending_api_keys() == {"openrouter": "sk-or-test-secret-123"}
+        assert dialog.cleared_api_keys() == set()
+    finally:
+        dialog.close()
+        app.processEvents()
+
+
+def test_settings_dialog_clear_key_and_delete_custom_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Clearing a key marks it for deletion and deleting a custom provider removes it cleanly."""
+    app = _ensure_qapp()
+    store = _install_fake_keyring(monkeypatch)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    store[("codex-py", "OpenAI")] = "sk-existing-openai"
+
+    dialog = SettingsDialog(CodexConfig())
+    try:
+        assert dialog.select_provider("openai")
+        assert "saved in keyring" in dialog.key_status_label.text()
+
+        dialog.clear_key_button.click()
+        app.processEvents()
+        assert dialog.cleared_api_keys() == {"openai"}
+        assert dialog.pending_api_keys() == {}
+
+        # Built-in cannot be deleted.
+        assert dialog.delete_selected_provider() is False
+        assert "openai" in dialog.result_config().model_providers
+
+        # Custom provider can be added and deleted.
+        custom_id = dialog.add_custom_provider()
+        assert custom_id in dialog.result_config().model_providers
+        assert dialog.delete_provider_button.isEnabled()
+        assert dialog.delete_selected_provider() is True
+        assert custom_id not in dialog.result_config().model_providers
+    finally:
+        dialog.close()
+        app.processEvents()
+
+
+async def test_main_window_settings_save_persists_and_live_reloads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Saving settings on CodexMainWindow persists config.toml, saves keyring, and live-reloads."""
+    app = _ensure_qapp()
+    codex_home = tmp_path / "codex_home"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("CODEX_PY_HOME", str(codex_home))
+    keyring_store = _install_fake_keyring(monkeypatch)
+
+    engine = CodexEngine(
+        provider=FakeModelProvider(),
+        store=JsonlRolloutStore(sessions_dir=tmp_path / "sessions"),
+        index=SqliteThreadIndex(db_path=tmp_path / "state.sqlite"),
+        config=CodexConfig(),
+    )
+    controller = DesktopBackendController(engine=engine)
+    window = CodexMainWindow(controller=controller, cwd=str(workspace))
+
+    try:
+        await window.start_backend()
+
+        # Build updated config adding OpenRouter and setting it as default.
+        updated_cfg = controller.config.model_copy(deep=True)
+        updated_cfg.model_providers["openrouter"] = PROVIDER_PRESETS["openrouter"].model_copy(
+            deep=True
+        )
+        updated_cfg.model_provider = "openrouter"
+        updated_cfg.model = "qwen3-coder:30b"
+        updated_cfg.model_context_window = 256_000
+
+        await window.apply_settings(
+            updated_cfg,
+            pending_api_keys={"openrouter": "sk-or-live-secret"},
+            discovered_models=["qwen3-coder:30b", "deepseek-r1"],
+            persist=True,
+        )
+        app.processEvents()
+
+        # 1. Persisted to CODEX_PY_HOME/config.toml (without writing raw API key!)
+        config_toml = codex_home / "config.toml"
+        assert config_toml.is_file()
+        raw_toml = config_toml.read_text(encoding="utf-8")
+        assert "openrouter" in raw_toml
+        assert "qwen3-coder:30b" in raw_toml
+        assert "sk-or-live-secret" not in raw_toml
+
+        # Reloading from disk reflects the persisted defaults and provider.
+        reloaded = load_config(cwd=workspace, home=codex_home).config
+        assert reloaded.model_provider == "openrouter"
+        assert reloaded.model == "qwen3-coder:30b"
+        assert "openrouter" in reloaded.model_providers
+
+        # 2. API key stored in OS keyring under provider display name.
+        assert keyring_store[("codex-py", "OpenRouter")] == "sk-or-live-secret"
+
+        # 3. Main window toolbar and controller updated live without restart.
+        combo_items = [
+            window.provider_combo.itemText(i) for i in range(window.provider_combo.count())
+        ]
+        assert "openrouter" in combo_items
+        assert "fake" in combo_items
+        assert window.provider_combo.currentText() == "openrouter"
+        assert window.model_input.text() == "qwen3-coder:30b"
+        assert "deepseek-r1" in window.available_models
+
+        assert controller.config.model_provider == "openrouter"
+        assert controller.config.model == "qwen3-coder:30b"
+        assert "openrouter" in controller.config.model_providers
+        assert engine.config.model_provider == "openrouter"
+        assert "openrouter" in engine.config.model_providers
+
+        # 4. A fresh CodexMainWindow without explicit provider/model picks up saved config.toml!
+        fresh_window = CodexMainWindow(cwd=str(workspace))
+        try:
+            assert fresh_window.provider_combo.currentText() == "openrouter"
+            assert fresh_window.model_input.text() == "qwen3-coder:30b"
+        finally:
+            fresh_window.close()
+            app.processEvents()
+    finally:
+        await window.shutdown_backend()
+        window.close()
+        app.processEvents()
+
+
+def test_open_settings_dialog_button_triggers_save_flow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Clicking the Settings button runs open_settings_dialog and saves accepted edits."""
+    app = _ensure_qapp()
+    codex_home = tmp_path / "codex_home_sync"
+    workspace = tmp_path / "workspace_sync"
+    workspace.mkdir()
+    monkeypatch.setenv("CODEX_PY_HOME", str(codex_home))
+    keyring_store = _install_fake_keyring(monkeypatch)
+
+    window = CodexMainWindow(cwd=str(workspace))
+    try:
+        assert window.settings_button.objectName() == "settingsButton"
+
+        def _fake_exec(self: SettingsDialog) -> int:
+            self.add_preset("openrouter")
+            self.api_key_edit.setText("sk-or-dialog-flow")
+            self.apply_probe_result(
+                ProviderProbeResult(
+                    ok=True,
+                    models=["qwen3-coder:30b", "deepseek-r1"],
+                    latency_ms=15.0,
+                )
+            )
+            self.discovered_models_combo.setCurrentText("deepseek-r1")
+            self.use_default_model_button.click()
+            self._on_save_clicked()
+            return int(QDialog.DialogCode.Accepted)
+
+        monkeypatch.setattr(SettingsDialog, "exec", _fake_exec)
+
+        window.settings_button.click()
+        app.processEvents()
+
+        assert (codex_home / "config.toml").is_file()
+        assert keyring_store[("codex-py", "OpenRouter")] == "sk-or-dialog-flow"
+        assert window.provider_combo.currentText() == "openrouter"
+        assert window.model_input.text() == "deepseek-r1"
+        assert window.controller.config.model_provider == "openrouter"
+        assert window.controller.config.model == "deepseek-r1"
+        assert "openrouter" in window.controller.config.model_providers
+    finally:
+        window.close()
+        app.processEvents()

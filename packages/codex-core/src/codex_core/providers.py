@@ -6,9 +6,12 @@ import asyncio
 import json
 import os
 import sys
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, cast
+from urllib.parse import urlparse
 
 import httpx
 import keyring
@@ -43,6 +46,17 @@ class ProviderError(RuntimeError):
         self.retryable = retryable
 
 
+@dataclass(slots=True)
+class ProviderProbeResult:
+    """Result of probing a provider endpoint and discovering available models."""
+
+    ok: bool
+    models: list[str] = field(default_factory=list)
+    error: str | None = None
+    latency_ms: float = 0.0
+    endpoint: str = ""
+
+
 def resolve_api_key(provider_cfg: ModelProviderConfig) -> str | None:
     """Resolve an API key from environment or OS keyring according to provider configuration."""
     env_key = os.environ.get(provider_cfg.api_key_env) if provider_cfg.api_key_env else None
@@ -63,6 +77,264 @@ def resolve_api_key(provider_cfg: ModelProviderConfig) -> str | None:
     raise ProviderError(
         f"Missing API key for provider '{provider_cfg.name}' (env: {provider_cfg.api_key_env})"
     )
+
+
+def save_api_key(provider_cfg: ModelProviderConfig, api_key: str) -> None:
+    """Store a provider's API key in the OS keyring under the ``codex-py`` service."""
+    keyring.set_password(_KEYRING_SERVICE, provider_cfg.name, api_key)
+
+
+def delete_api_key(provider_cfg: ModelProviderConfig) -> bool:
+    """Delete a provider's API key from the OS keyring.
+
+    Returns ``True`` when a key was deleted, or ``False`` if not found or keyring is unavailable.
+    """
+    try:
+        keyring.delete_password(_KEYRING_SERVICE, provider_cfg.name)
+    except KeyringError:
+        return False
+    return True
+
+
+def has_api_key(provider_cfg: ModelProviderConfig) -> tuple[bool, str]:
+    """Check whether an API key is available for ``provider_cfg``.
+
+    Returns ``(True, "env")`` when set in the environment, ``(True, "keyring")`` when found
+    in the OS keyring, or ``(False, "missing")`` otherwise.
+    """
+    env_key = os.environ.get(provider_cfg.api_key_env) if provider_cfg.api_key_env else None
+    if env_key:
+        return True, "env"
+
+    try:
+        stored_key = keyring.get_password(_KEYRING_SERVICE, provider_cfg.name)
+    except KeyringError:
+        stored_key = None
+
+    if stored_key:
+        return True, "keyring"
+
+    return False, "missing"
+
+
+def _resolve_probe_api_key(
+    provider_cfg: ModelProviderConfig,
+    api_key: str | None,
+) -> str | None:
+    if api_key is not None:
+        return api_key if api_key else None
+
+    env_key = os.environ.get(provider_cfg.api_key_env) if provider_cfg.api_key_env else None
+    if env_key:
+        return env_key
+
+    try:
+        stored_key = keyring.get_password(_KEYRING_SERVICE, provider_cfg.name)
+    except KeyringError:
+        stored_key = None
+
+    return stored_key or None
+
+
+def _extract_openai_models(payload: Any) -> list[str] | None:
+    if not isinstance(payload, dict):
+        return None
+    data = payload.get("data")
+    if not isinstance(data, list):
+        return None
+    models = {
+        item["id"].strip()
+        for item in data
+        if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip()
+    }
+    return sorted(models)
+
+
+def _extract_ollama_tags(payload: Any) -> list[str] | None:
+    if not isinstance(payload, dict):
+        return None
+    raw_models = payload.get("models")
+    if not isinstance(raw_models, list):
+        return None
+    models = {
+        item["name"].strip()
+        for item in raw_models
+        if isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"].strip()
+    }
+    return sorted(models)
+
+
+def _format_probe_http_error(response: httpx.Response) -> str:
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if isinstance(body, dict) and "error" in body:
+        detail = _extract_error_message(body["error"], "")
+        if detail:
+            return f"HTTP {response.status_code}: {detail}"
+    text = response.text.strip()
+    if text:
+        return f"HTTP {response.status_code}: {text[:300]}"
+    return f"HTTP {response.status_code}"
+
+
+async def test_provider_connection(
+    provider_cfg: ModelProviderConfig,
+    *,
+    api_key: str | None = None,
+    http_client: httpx.AsyncClient | None = None,
+    timeout_seconds: float = 10.0,
+) -> ProviderProbeResult:
+    """Probe a provider's models endpoint and discover available model IDs.
+
+    First queries ``GET {base_url}/models`` (OpenAI-compatible). If that returns HTTP 404 or an
+    empty list, attempts ``GET {scheme}://{netloc}/api/tags`` (Ollama format). Never raises
+    uncaught exceptions.
+    """
+    start = time.perf_counter()
+
+    def _elapsed_ms() -> float:
+        return round((time.perf_counter() - start) * 1000.0, 2)
+
+    base_url = provider_cfg.base_url.strip()
+    if not base_url:
+        return ProviderProbeResult(
+            ok=False,
+            models=[],
+            error="Provider base_url is empty",
+            latency_ms=_elapsed_ms(),
+            endpoint="",
+        )
+
+    models_url = f"{base_url.rstrip('/')}/models"
+    resolved_key = _resolve_probe_api_key(provider_cfg, api_key)
+    headers = dict(provider_cfg.default_headers)
+    headers.setdefault("Accept", "application/json")
+    if resolved_key:
+        headers["Authorization"] = f"Bearer {resolved_key}"
+
+    parsed_url = urlparse(base_url)
+    tags_url = (
+        f"{parsed_url.scheme}://{parsed_url.netloc}/api/tags"
+        if parsed_url.scheme and parsed_url.netloc
+        else ""
+    )
+
+    owned_client: httpx.AsyncClient | None = None
+    client = http_client
+    if client is None:
+        owned_client = httpx.AsyncClient(timeout=timeout_seconds)
+        client = owned_client
+
+    try:
+        try:
+            response = await client.get(models_url, headers=headers, timeout=timeout_seconds)
+        except Exception as exc:
+            return ProviderProbeResult(
+                ok=False,
+                models=[],
+                error=f"Connection error: {exc}",
+                latency_ms=_elapsed_ms(),
+                endpoint=models_url,
+            )
+
+        models_ok_empty = False
+        primary_error: str | None = None
+
+        if 200 <= response.status_code < 300:
+            try:
+                body = response.json()
+            except ValueError as exc:
+                return ProviderProbeResult(
+                    ok=False,
+                    models=[],
+                    error=f"Invalid JSON response from '{models_url}': {exc}",
+                    latency_ms=_elapsed_ms(),
+                    endpoint=models_url,
+                )
+
+            discovered = _extract_openai_models(body)
+            if discovered:
+                return ProviderProbeResult(
+                    ok=True,
+                    models=discovered,
+                    error=None,
+                    latency_ms=_elapsed_ms(),
+                    endpoint=models_url,
+                )
+            if discovered is not None:
+                models_ok_empty = True
+            else:
+                ollama_inline = _extract_ollama_tags(body)
+                if ollama_inline is not None:
+                    return ProviderProbeResult(
+                        ok=True,
+                        models=ollama_inline,
+                        error=None,
+                        latency_ms=_elapsed_ms(),
+                        endpoint=models_url,
+                    )
+                primary_error = f"Unexpected model list format from '{models_url}'"
+        elif response.status_code == 404:
+            primary_error = _format_probe_http_error(response)
+        else:
+            return ProviderProbeResult(
+                ok=False,
+                models=[],
+                error=_format_probe_http_error(response),
+                latency_ms=_elapsed_ms(),
+                endpoint=models_url,
+            )
+
+        if tags_url and tags_url != models_url:
+            try:
+                tags_resp = await client.get(tags_url, headers=headers, timeout=timeout_seconds)
+                if 200 <= tags_resp.status_code < 300:
+                    tags_body = tags_resp.json()
+                    tag_models = _extract_ollama_tags(tags_body)
+                    if tag_models is not None:
+                        return ProviderProbeResult(
+                            ok=True,
+                            models=tag_models,
+                            error=None,
+                            latency_ms=_elapsed_ms(),
+                            endpoint=tags_url,
+                        )
+            except Exception:
+                pass
+
+        if models_ok_empty:
+            return ProviderProbeResult(
+                ok=True,
+                models=[],
+                error=None,
+                latency_ms=_elapsed_ms(),
+                endpoint=models_url,
+            )
+
+        return ProviderProbeResult(
+            ok=False,
+            models=[],
+            error=primary_error or f"Failed to probe '{models_url}'",
+            latency_ms=_elapsed_ms(),
+            endpoint=models_url,
+        )
+    except Exception as exc:
+        return ProviderProbeResult(
+            ok=False,
+            models=[],
+            error=str(exc),
+            latency_ms=_elapsed_ms(),
+            endpoint=models_url,
+        )
+    finally:
+        if owned_client is not None:
+            await owned_client.aclose()
+
+
+# Prevent pytest from misidentifying this public helper as a test function when imported.
+cast(Any, test_provider_connection).__test__ = False
 
 
 async def _iter_sse_events(response: httpx.Response) -> AsyncIterator[tuple[str | None, str]]:

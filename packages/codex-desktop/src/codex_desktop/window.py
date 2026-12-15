@@ -7,11 +7,13 @@ from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any, TypeVar
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtCore import QStringListModel, Qt
+from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QCompleter,
+    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -25,6 +27,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from codex_core import delete_api_key, save_api_key
 from codex_desktop.controller import DesktopBackendController
 from codex_desktop.state import ThreadRunState, ThreadUiModel
 from codex_desktop.theme import ThemeName, get_stylesheet
@@ -32,10 +35,12 @@ from codex_desktop.widgets import (
     ChatPanelWidget,
     NativeDiffPanelWidget,
     ProjectSidebarWidget,
+    SettingsDialog,
 )
 from codex_protocol import (
     ApprovalDecision,
     ApprovalRequestedEvent,
+    CodexConfig,
     InputItem,
     LocalImageInput,
     MentionInput,
@@ -44,7 +49,6 @@ from codex_protocol import (
 
 _T = TypeVar("_T")
 
-_PROVIDERS: tuple[str, ...] = ("ollama", "lmstudio", "openai", "fake")
 _DEFAULT_MODELS: dict[str, str] = {
     "ollama": "qwen2.5-coder:14b",
     "lmstudio": "qwen2.5-coder-14b",
@@ -110,7 +114,7 @@ class CodexMainWindow(QMainWindow):
         self,
         controller: DesktopBackendController | None = None,
         *,
-        provider: str = "ollama",
+        provider: str | None = None,
         model: str | None = None,
         cwd: str | None = None,
         theme: ThemeName = "dark",
@@ -125,6 +129,7 @@ class CodexMainWindow(QMainWindow):
         self._active_thread_id: str | None = None
         self._thread_order: list[str] = []
         self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._available_models: list[str] = []
 
         if controller is None:
             self._controller = DesktopBackendController(
@@ -152,7 +157,16 @@ class CodexMainWindow(QMainWindow):
                 self._on_backend_approval_resolved,
             )
 
-        self._build_ui(provider=provider, model=model)
+        cfg = self._controller.config
+        resolved_provider = provider if provider is not None else cfg.model_provider
+        if model is not None:
+            resolved_model = model
+        elif provider is None or provider == cfg.model_provider:
+            resolved_model = cfg.model
+        else:
+            resolved_model = _DEFAULT_MODELS.get(resolved_provider, cfg.model)
+
+        self._build_ui(provider=resolved_provider, model=resolved_model)
         self._wire_signals()
 
         # Register initial workspace folder so sidebar is populated immediately
@@ -203,6 +217,18 @@ class CodexMainWindow(QMainWindow):
         return self._theme_button
 
     @property
+    def settings_button(self) -> QPushButton:
+        return self._settings_button
+
+    @property
+    def settings_shortcut(self) -> QShortcut:
+        return self._settings_shortcut
+
+    @property
+    def available_models(self) -> list[str]:
+        return list(self._available_models)
+
+    @property
     def active_thread_id(self) -> str | None:
         return self._active_thread_id
 
@@ -226,13 +252,7 @@ class CodexMainWindow(QMainWindow):
         top_layout.addWidget(QLabel("Provider:", top_bar))
         self._provider_combo = QComboBox(top_bar)
         self._provider_combo.setObjectName("providerCombo")
-        for prov in _PROVIDERS:
-            self._provider_combo.addItem(prov, prov)
-        if provider in _PROVIDERS:
-            self._provider_combo.setCurrentText(provider)
-        else:
-            self._provider_combo.addItem(provider, provider)
-            self._provider_combo.setCurrentText(provider)
+        self._populate_provider_combo(select_provider=provider)
         top_layout.addWidget(self._provider_combo)
 
         top_layout.addWidget(QLabel("Model:", top_bar))
@@ -240,8 +260,14 @@ class CodexMainWindow(QMainWindow):
         self._model_input.setObjectName("modelInput")
         self._model_input.setMinimumWidth(200)
         self._model_input.setMaximumWidth(280)
-        resolved_model = model or _DEFAULT_MODELS.get(provider, "qwen2.5-coder:14b")
+        self._model_completer_model = QStringListModel(self)
+        self._model_completer = QCompleter(self._model_completer_model, self)
+        self._model_completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self._model_completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        self._model_input.setCompleter(self._model_completer)
+        resolved_model = model or _DEFAULT_MODELS.get(provider, self._controller.config.model)
         self._model_input.setText(resolved_model)
+        self.set_available_models([resolved_model])
         top_layout.addWidget(self._model_input)
 
         top_layout.addWidget(QLabel("Mode:", top_bar))
@@ -252,6 +278,13 @@ class CodexMainWindow(QMainWindow):
         top_layout.addWidget(self._mode_combo)
 
         top_layout.addStretch(1)
+
+        self._settings_button = QPushButton("⚙ Settings", top_bar)
+        self._settings_button.setObjectName("settingsButton")
+        self._settings_button.setToolTip("Configure API providers, keys, and defaults (Ctrl+,)")
+        top_layout.addWidget(self._settings_button)
+
+        self._settings_shortcut = QShortcut(QKeySequence("Ctrl+,"), self)
 
         self._theme_button = QPushButton("Theme: Dark", top_bar)
         self._theme_button.setObjectName("themeToggleButton")
@@ -291,12 +324,15 @@ class CodexMainWindow(QMainWindow):
         self._context_progress.setFormat("Context: %p%")
         status_bar.addPermanentWidget(self._context_progress)
 
-        self._token_label = QLabel("0 / 128,000 tokens", status_bar)
+        ctx_window = self._controller.config.model_context_window
+        self._token_label = QLabel(f"0 / {ctx_window:,} tokens", status_bar)
         self._token_label.setObjectName("tokenCountLabel")
         status_bar.addPermanentWidget(self._token_label)
 
     def _wire_signals(self) -> None:
         self._provider_combo.currentTextChanged.connect(self._on_provider_changed)
+        self._settings_button.clicked.connect(self.open_settings_dialog)
+        self._settings_shortcut.activated.connect(self.open_settings_dialog)
         self._theme_button.clicked.connect(self.toggle_theme)
 
         self._sidebar.project_added.connect(self._on_project_added)
@@ -343,10 +379,151 @@ class CodexMainWindow(QMainWindow):
         next_theme: ThemeName = "light" if self._current_theme == "dark" else "dark"
         self.set_theme(next_theme)
 
+    def set_available_models(self, models: list[str]) -> None:
+        """Update autocomplete suggestions for ``model_input`` from discovered models."""
+        cleaned: list[str] = []
+        for entry in models:
+            name = entry.strip()
+            if name and name not in cleaned:
+                cleaned.append(name)
+        self._available_models = cleaned
+        self._model_completer_model.setStringList(cleaned)
+
+    def _populate_provider_combo(self, *, select_provider: str | None = None) -> None:
+        current = (
+            select_provider
+            if select_provider is not None
+            else self._provider_combo.currentText().strip()
+        )
+        providers: list[str] = list(self._controller.config.model_providers.keys())
+        if "fake" not in providers:
+            providers.append("fake")
+        if current and current not in providers:
+            providers.append(current)
+
+        self._provider_combo.blockSignals(True)
+        try:
+            self._provider_combo.clear()
+            for prov in providers:
+                self._provider_combo.addItem(prov, prov)
+            if current:
+                self._provider_combo.setCurrentText(current)
+            elif providers:
+                self._provider_combo.setCurrentIndex(0)
+        finally:
+            self._provider_combo.blockSignals(False)
+
+    def _apply_keyring_changes(
+        self,
+        new_config: CodexConfig,
+        *,
+        pending_api_keys: dict[str, str] | None = None,
+        cleared_api_keys: set[str] | None = None,
+    ) -> None:
+        previous_providers = self._controller.config.model_providers
+        if cleared_api_keys:
+            for pid in cleared_api_keys:
+                provider_cfg = new_config.model_providers.get(pid) or previous_providers.get(pid)
+                if provider_cfg is not None:
+                    delete_api_key(provider_cfg)
+        if pending_api_keys:
+            for pid, api_key in pending_api_keys.items():
+                provider_cfg = new_config.model_providers.get(pid)
+                if provider_cfg is not None and api_key.strip():
+                    save_api_key(provider_cfg, api_key.strip())
+
+    def _apply_config_to_ui(
+        self,
+        config: CodexConfig,
+        *,
+        discovered_models: list[str] | None = None,
+    ) -> None:
+        self._populate_provider_combo(select_provider=config.model_provider)
+        if config.model:
+            self._model_input.setText(config.model)
+
+        merged_models: list[str] = []
+        for candidate in [
+            config.model,
+            *(discovered_models or []),
+            *self._available_models,
+        ]:
+            if candidate and candidate not in merged_models:
+                merged_models.append(candidate)
+        self.set_available_models(merged_models)
+
+        if self._active_thread_id is not None:
+            active_model = self._controller.get_thread_model(self._active_thread_id)
+            if active_model is not None:
+                active_model.context_window = config.model_context_window
+                self._update_context_status(active_model)
+        else:
+            self._token_label.setText(f"0 / {config.model_context_window:,} tokens")
+
+        self._status_message.setText(
+            f"Settings updated ({config.model_provider} / {config.model})"
+        )
+
+    async def apply_settings(
+        self,
+        new_config: CodexConfig,
+        *,
+        pending_api_keys: dict[str, str] | None = None,
+        cleared_api_keys: set[str] | None = None,
+        discovered_models: list[str] | None = None,
+        persist: bool = True,
+    ) -> CodexConfig:
+        """Persist keyring changes + config, live-reload controller, and refresh window UI."""
+        self._apply_keyring_changes(
+            new_config,
+            pending_api_keys=pending_api_keys,
+            cleared_api_keys=cleared_api_keys,
+        )
+        updated = await self._controller.update_config(new_config, persist=persist)
+        self._apply_config_to_ui(updated, discovered_models=discovered_models)
+        return updated
+
+    def open_settings_dialog(self) -> None:
+        """Open the native API Provider & Settings dialog and apply accepted changes live."""
+        dialog = SettingsDialog(self._controller.config, parent=self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        new_cfg = dialog.result_config()
+        pending_keys = dialog.pending_api_keys()
+        cleared_keys = dialog.cleared_api_keys()
+        discovered = dialog.discovered_models()
+
+        self._apply_keyring_changes(
+            new_cfg,
+            pending_api_keys=pending_keys,
+            cleared_api_keys=cleared_keys,
+        )
+
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            updated = asyncio.run(self._controller.update_config(new_cfg, persist=True))
+            self._apply_config_to_ui(updated, discovered_models=discovered)
+            return
+
+        self._apply_config_to_ui(new_cfg, discovered_models=discovered)
+        self._schedule_task(self._apply_config_async(new_cfg, discovered_models=discovered))
+
+    async def _apply_config_async(
+        self,
+        new_config: CodexConfig,
+        *,
+        discovered_models: list[str] | None = None,
+    ) -> None:
+        updated = await self._controller.update_config(new_config, persist=True)
+        self._apply_config_to_ui(updated, discovered_models=discovered_models)
+
     async def start_backend(self) -> None:
         """Start the local backend controller and load existing threads."""
         self._status_message.setText("Starting backend...")
         await self._controller.start()
+        self._populate_provider_combo(select_provider=self.selected_provider())
         threads = await self._controller.refresh_threads()
         self._thread_order = [t.id for t in threads]
         self._refresh_sidebar_threads()
@@ -419,6 +596,7 @@ class CodexMainWindow(QMainWindow):
             cwd=cwd,
             provider=self.selected_provider(),
             model=self.selected_model(),
+            approval_policy=self._controller.config.approval_policy,
         )
         if model.thread.id not in self._thread_order:
             self._thread_order.insert(0, model.thread.id)

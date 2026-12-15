@@ -14,6 +14,7 @@ from codex_protocol import (
     ApprovalDecision,
     ApprovalPolicy,
     ApprovalRequestedEvent,
+    CodexConfig,
     ContextCompactionItem,
     InitializeResult,
     InputItem,
@@ -240,6 +241,17 @@ class Codex:
 
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=5.0)
+
+    def config_read(self) -> CodexConfig:
+        return self._run(self._async_client.config_read())
+
+    def config_update(
+        self,
+        config: CodexConfig,
+        *,
+        persist: bool = False,
+    ) -> CodexConfig:
+        return self._run(self._async_client.config_update(config, persist=persist))
 
     def thread_start(
         self,

@@ -16,6 +16,7 @@ from codex_protocol import (
     ApprovalRequestedEvent,
     ClientCapabilities,
     ClientInfo,
+    CodexConfig,
     ContextCompactionItem,
     InitializeParams,
     InitializeResult,
@@ -257,6 +258,27 @@ class AsyncCodex:
         if resp.error is not None:
             raise RpcCallError(resp.error.code, resp.error.message, resp.error.data)
         return resp.result
+
+    async def config_read(self) -> CodexConfig:
+        raw = await self.request("config/read")
+        payload = raw.get("config", raw) if isinstance(raw, dict) else raw
+        return CodexConfig.model_validate(payload)
+
+    async def config_update(
+        self,
+        config: CodexConfig,
+        *,
+        persist: bool = False,
+    ) -> CodexConfig:
+        raw = await self.request(
+            "config/update",
+            {
+                "config": config.model_dump(mode="json"),
+                "persist": persist,
+            },
+        )
+        payload = raw.get("config", raw) if isinstance(raw, dict) else raw
+        return CodexConfig.model_validate(payload)
 
     async def thread_start(
         self,

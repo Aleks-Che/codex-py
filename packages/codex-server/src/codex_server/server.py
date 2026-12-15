@@ -448,6 +448,8 @@ class CodexAppServer:
         self._thread_delivery_locks: dict[str, asyncio.Lock] = {}
         self._handlers: dict[str, RpcHandler] = {
             "initialize": self._handle_initialize,
+            "config/read": self._handle_config_read,
+            "config/update": self._handle_config_update,
             "thread/start": self._handle_thread_start,
             "thread/resume": self._handle_thread_resume,
             "thread/fork": self._handle_thread_fork,
@@ -629,6 +631,19 @@ class CodexAppServer:
         InitializeParams.model_validate(params)
         result = InitializeResult(capabilities=ServerCapabilities(supports_pty=True))
         return result.model_dump(mode="json")
+
+    async def _handle_config_read(self, _params: dict[str, Any]) -> dict[str, Any]:
+        return {"config": self.engine.config.model_dump(mode="json")}
+
+    async def _handle_config_update(self, params: dict[str, Any]) -> dict[str, Any]:
+        new_cfg = CodexConfig.model_validate(params.get("config", params))
+        self.engine.update_config(new_cfg)
+        self._config = new_cfg
+        if params.get("persist", False) is True:
+            from codex_core import save_user_config
+
+            save_user_config(new_cfg)
+        return {"config": new_cfg.model_dump(mode="json")}
 
     async def _handle_thread_start(self, params: dict[str, Any]) -> dict[str, Any]:
         parsed = ThreadStartParams.model_validate(params)

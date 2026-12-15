@@ -11,6 +11,7 @@ from types import TracebackType
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from codex_core import load_config, save_user_config
 from codex_desktop.state import (
     DeltaKey,
     PendingApprovalState,
@@ -22,6 +23,7 @@ from codex_protocol import (
     ApprovalDecision,
     ApprovalPolicy,
     ApprovalRequestedEvent,
+    CodexConfig,
     ErrorEvent,
     InputItem,
     ItemCompletedEvent,
@@ -80,6 +82,8 @@ class DesktopBackendController:
         on_delta_flush: Callable[[dict[tuple[str, str, str], str]], None] | None = None,
         on_approval_requested: Callable[[ApprovalRequestedEvent], None] | None = None,
         on_approval_resolved: Callable[[str, str], None] | None = None,
+        *,
+        config: CodexConfig | None = None,
     ) -> None:
         self._engine: CodexEngine | None = engine
         self._use_websocket: bool = use_websocket
@@ -87,6 +91,16 @@ class DesktopBackendController:
         self._on_delta_flush: DeltaFlushCallback | None = on_delta_flush
         self._on_approval_requested: ApprovalRequestedCallback | None = on_approval_requested
         self._on_approval_resolved: ApprovalResolvedCallback | None = on_approval_resolved
+
+        if config is not None:
+            self._config: CodexConfig = config.model_copy(deep=True)
+            self._config_dirty: bool = True
+        elif engine is not None:
+            self._config = engine.config.model_copy(deep=True)
+            self._config_dirty = False
+        else:
+            self._config = load_config().config
+            self._config_dirty = False
 
         self._throttler = RenderThrottler(on_flush=self._handle_throttler_flush, interval_ms=33)
 
@@ -102,6 +116,11 @@ class DesktopBackendController:
         self._completed_turn_ids: set[str] = set()
         self._orphan_approvals: dict[tuple[str, str], PendingApprovalState] = {}
         self._resolved_approval_ids: set[str] = set()
+
+    @property
+    def config(self) -> CodexConfig:
+        """Return the active runtime ``CodexConfig`` for this desktop controller."""
+        return self._config
 
     @property
     def throttler(self) -> RenderThrottler:
@@ -168,10 +187,41 @@ class DesktopBackendController:
                 approval_handler=self._handle_approval_request,
             )
             await self._client.connect()
+            if self._config_dirty:
+                updated = await self._client.config_update(self._config, persist=False)
+                self._config = updated.model_copy(deep=True)
+                self._config_dirty = False
+            else:
+                server_cfg = await self._client.config_read()
+                self._config = server_cfg.model_copy(deep=True)
             self._started = True
         except BaseException:
             await self.close()
             raise
+
+    async def update_config(
+        self,
+        config: CodexConfig,
+        *,
+        persist: bool = True,
+    ) -> CodexConfig:
+        """Apply a new ``CodexConfig`` live (and optionally persist to ``config.toml``)."""
+        if self._started and self._client is not None:
+            updated = await self._client.config_update(config, persist=persist)
+            self._config = updated.model_copy(deep=True)
+            self._config_dirty = False
+        else:
+            updated = config.model_copy(deep=True)
+            if persist:
+                save_user_config(updated)
+            self._config = updated
+            if self._engine is not None:
+                self._engine.update_config(updated)
+            self._config_dirty = True
+
+        for model in self._threads.values():
+            model.context_window = self._config.model_context_window
+        return self._config
 
     async def close(self) -> None:
         """Cancel pending approvals/timers, disconnect AsyncCodex, and shut down the server."""
@@ -247,19 +297,24 @@ class DesktopBackendController:
         self,
         *,
         cwd: str,
-        provider: str = "ollama",
+        provider: str | None = None,
         model: str | None = None,
         title: str = "New thread",
-        approval_policy: ApprovalPolicy = ApprovalPolicy.ON_REQUEST,
+        approval_policy: ApprovalPolicy | None = None,
     ) -> ThreadUiModel:
         """Create a new persistent thread via AsyncCodex and register its UI model."""
         client = self._require_client()
+        resolved_provider = provider if provider is not None else self._config.model_provider
+        resolved_model = model if model is not None else self._config.model
+        resolved_policy = (
+            approval_policy if approval_policy is not None else self._config.approval_policy
+        )
         thread = await client.thread_start(
             cwd=cwd,
-            provider=provider,
-            model=model,
+            provider=resolved_provider,
+            model=resolved_model,
             title=title,
-            approval_policy=approval_policy,
+            approval_policy=resolved_policy,
         )
         model_obj = self._ensure_thread_model(thread)
         self._notify_state_changed(thread.id)
@@ -354,6 +409,8 @@ class DesktopBackendController:
         return self._client
 
     def _default_context_window(self) -> int:
+        if self._config.model_context_window > 0:
+            return self._config.model_context_window
         if self._engine is not None:
             return self._engine.config.model_context_window
         if self._server is not None and self._server._engine is not None:
