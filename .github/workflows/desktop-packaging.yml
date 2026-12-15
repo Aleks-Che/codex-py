@@ -1,0 +1,75 @@
+name: Desktop Packaging
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "packages/codex-desktop/**"
+      - "packaging/**"
+      - ".github/workflows/desktop-packaging.yml"
+
+jobs:
+  package-desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install minimal Linux Qt offscreen libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libdbus-1-3 \
+            libegl1 \
+            libfontconfig1 \
+            libgl1 \
+            libglib2.0-0 \
+            libxcb-cursor0 \
+            libxkbcommon0
+
+      - name: Build codex-cli wheel
+        run: uv build --package codex-cli --out-dir dist/wheels
+
+      - name: Sync workspace with desktop extra
+        run: uv sync --python 3.12 --extra desktop
+
+      - name: Install PyInstaller
+        run: uv pip install pyinstaller
+
+      - name: Run headless offscreen desktop tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: uv run pytest tests/unit/test_desktop_mvp.py -v
+
+      - name: Build desktop bundle and run smoke test
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          uv run python packaging/build_desktop.py \
+            --smoke-test \
+            --size-report dist/bundle-size-summary.md
+
+      - name: Publish artifact size summary
+        run: |
+          uv run python -c "import os, pathlib; summary = pathlib.Path('dist/bundle-size-summary.md').read_text(encoding='utf-8'); wheels = sorted(pathlib.Path('dist/wheels').glob('*')); extra = '\n### CLI Wheel Artifacts\n\n' + '\n'.join(f'- `{w.name}`: {w.stat().st_size / 1024:.1f} KiB' for w in wheels) + '\n'; full = summary + extra; pathlib.Path('dist/bundle-size-summary.md').write_text(full, encoding='utf-8'); target = os.environ.get('GITHUB_STEP_SUMMARY'); target and pathlib.Path(target).open('a', encoding='utf-8').write(full)"
+
+      - name: Upload bundle size summary
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-size-summary-${{ matrix.os }}
+          path: |
+            dist/bundle-size-summary.md
+            dist/wheels/*.whl
+          retention-days: 14

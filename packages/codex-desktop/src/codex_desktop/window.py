@@ -1,0 +1,544 @@
+"""Main native PySide6 window assembling Sidebar, ChatPanel, DiffViewer, and BackendController."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable, Coroutine
+from pathlib import Path
+from typing import Any, TypeVar
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QCloseEvent
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QProgressBar,
+    QPushButton,
+    QSplitter,
+    QStatusBar,
+    QVBoxLayout,
+    QWidget,
+)
+
+from codex_desktop.controller import DesktopBackendController
+from codex_desktop.state import ThreadRunState, ThreadUiModel
+from codex_desktop.theme import ThemeName, get_stylesheet
+from codex_desktop.widgets import (
+    ChatPanelWidget,
+    NativeDiffPanelWidget,
+    ProjectSidebarWidget,
+)
+from codex_protocol import (
+    ApprovalDecision,
+    ApprovalRequestedEvent,
+    InputItem,
+    LocalImageInput,
+    MentionInput,
+    WorkMode,
+)
+
+_T = TypeVar("_T")
+
+_PROVIDERS: tuple[str, ...] = ("ollama", "lmstudio", "openai", "fake")
+_DEFAULT_MODELS: dict[str, str] = {
+    "ollama": "qwen2.5-coder:14b",
+    "lmstudio": "qwen2.5-coder-14b",
+    "openai": "gpt-4.1",
+    "fake": "fake-model",
+}
+_MODES: tuple[tuple[str, WorkMode], ...] = (
+    ("Default", WorkMode.DEFAULT),
+    ("Plan", WorkMode.PLAN),
+    ("Goal", WorkMode.GOAL),
+)
+_IMAGE_EXTENSIONS: frozenset[str] = frozenset(
+    {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+)
+
+
+def _chain_callback_1(
+    existing: Callable[[_T], None] | None,
+    new_cb: Callable[[_T], None],
+) -> Callable[[_T], None]:
+    if existing is None:
+        return new_cb
+
+    def _chained(arg: _T) -> None:
+        existing(arg)
+        new_cb(arg)
+
+    return _chained
+
+
+def _chain_callback_2(
+    existing: Callable[[str, str], None] | None,
+    new_cb: Callable[[str, str], None],
+) -> Callable[[str, str], None]:
+    if existing is None:
+        return new_cb
+
+    def _chained(arg1: str, arg2: str) -> None:
+        existing(arg1, arg2)
+        new_cb(arg1, arg2)
+
+    return _chained
+
+
+def _convert_attachments(raw_attachments: list[object]) -> list[InputItem]:
+    items: list[InputItem] = []
+    for entry in raw_attachments:
+        if isinstance(entry, (LocalImageInput, MentionInput)):
+            items.append(entry)
+        elif isinstance(entry, str) and entry.strip():
+            path = Path(entry)
+            if path.suffix.lower() in _IMAGE_EXTENSIONS:
+                items.append(LocalImageInput(path=str(path)))
+            else:
+                items.append(MentionInput(kind="file", target=str(path)))
+    return items
+
+
+class CodexMainWindow(QMainWindow):
+    """3-pane native PySide6 desktop window for codex-py."""
+
+    def __init__(
+        self,
+        controller: DesktopBackendController | None = None,
+        *,
+        provider: str = "ollama",
+        model: str | None = None,
+        cwd: str | None = None,
+        theme: ThemeName = "dark",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Codex Desktop")
+        self.resize(1360, 860)
+
+        self._default_cwd = str(Path(cwd).expanduser().resolve()) if cwd else str(Path.cwd())
+        self._current_theme: ThemeName = theme
+        self._active_thread_id: str | None = None
+        self._thread_order: list[str] = []
+        self._background_tasks: set[asyncio.Task[Any]] = set()
+
+        if controller is None:
+            self._controller = DesktopBackendController(
+                on_state_changed=self._on_backend_state_changed,
+                on_delta_flush=self._on_backend_delta_flush,
+                on_approval_requested=self._on_backend_approval_requested,
+                on_approval_resolved=self._on_backend_approval_resolved,
+            )
+        else:
+            self._controller = controller
+            self._controller._on_state_changed = _chain_callback_1(
+                self._controller._on_state_changed,
+                self._on_backend_state_changed,
+            )
+            self._controller._on_delta_flush = _chain_callback_1(
+                self._controller._on_delta_flush,
+                self._on_backend_delta_flush,
+            )
+            self._controller._on_approval_requested = _chain_callback_1(
+                self._controller._on_approval_requested,
+                self._on_backend_approval_requested,
+            )
+            self._controller._on_approval_resolved = _chain_callback_2(
+                self._controller._on_approval_resolved,
+                self._on_backend_approval_resolved,
+            )
+
+        self._build_ui(provider=provider, model=model)
+        self._wire_signals()
+
+        # Register initial workspace folder so sidebar is populated immediately
+        self._controller.add_project(self._default_cwd)
+        self._sidebar.set_projects(self._controller.list_projects())
+        self._chat_panel.set_workspace_cwd(self._default_cwd)
+
+        self.set_theme(theme)
+
+    @property
+    def controller(self) -> DesktopBackendController:
+        return self._controller
+
+    @property
+    def sidebar(self) -> ProjectSidebarWidget:
+        return self._sidebar
+
+    @property
+    def chat_panel(self) -> ChatPanelWidget:
+        return self._chat_panel
+
+    @property
+    def diff_viewer(self) -> NativeDiffPanelWidget:
+        return self._diff_viewer
+
+    @property
+    def provider_combo(self) -> QComboBox:
+        return self._provider_combo
+
+    @property
+    def model_input(self) -> QLineEdit:
+        return self._model_input
+
+    @property
+    def mode_combo(self) -> QComboBox:
+        return self._mode_combo
+
+    @property
+    def context_progress(self) -> QProgressBar:
+        return self._context_progress
+
+    @property
+    def token_label(self) -> QLabel:
+        return self._token_label
+
+    @property
+    def theme_button(self) -> QPushButton:
+        return self._theme_button
+
+    @property
+    def active_thread_id(self) -> str | None:
+        return self._active_thread_id
+
+    @property
+    def current_theme(self) -> ThemeName:
+        return self._current_theme
+
+    def _build_ui(self, *, provider: str, model: str | None) -> None:
+        central = QWidget(self)
+        root_layout = QVBoxLayout(central)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+
+        # Top toolbar
+        top_bar = QFrame(central)
+        top_bar.setObjectName("topBar")
+        top_layout = QHBoxLayout(top_bar)
+        top_layout.setContentsMargins(10, 6, 10, 6)
+        top_layout.setSpacing(10)
+
+        top_layout.addWidget(QLabel("Provider:", top_bar))
+        self._provider_combo = QComboBox(top_bar)
+        self._provider_combo.setObjectName("providerCombo")
+        for prov in _PROVIDERS:
+            self._provider_combo.addItem(prov, prov)
+        if provider in _PROVIDERS:
+            self._provider_combo.setCurrentText(provider)
+        else:
+            self._provider_combo.addItem(provider, provider)
+            self._provider_combo.setCurrentText(provider)
+        top_layout.addWidget(self._provider_combo)
+
+        top_layout.addWidget(QLabel("Model:", top_bar))
+        self._model_input = QLineEdit(top_bar)
+        self._model_input.setObjectName("modelInput")
+        self._model_input.setMinimumWidth(200)
+        self._model_input.setMaximumWidth(280)
+        resolved_model = model or _DEFAULT_MODELS.get(provider, "qwen2.5-coder:14b")
+        self._model_input.setText(resolved_model)
+        top_layout.addWidget(self._model_input)
+
+        top_layout.addWidget(QLabel("Mode:", top_bar))
+        self._mode_combo = QComboBox(top_bar)
+        self._mode_combo.setObjectName("modeCombo")
+        for label, mode_val in _MODES:
+            self._mode_combo.addItem(label, mode_val.value)
+        top_layout.addWidget(self._mode_combo)
+
+        top_layout.addStretch(1)
+
+        self._theme_button = QPushButton("Theme: Dark", top_bar)
+        self._theme_button.setObjectName("themeToggleButton")
+        top_layout.addWidget(self._theme_button)
+
+        root_layout.addWidget(top_bar)
+
+        # 3-pane main splitter
+        self._splitter = QSplitter(Qt.Orientation.Horizontal, central)
+        self._sidebar = ProjectSidebarWidget(self._splitter)
+        self._chat_panel = ChatPanelWidget(self._splitter)
+        self._diff_viewer = NativeDiffPanelWidget(self._splitter)
+
+        self._splitter.addWidget(self._sidebar)
+        self._splitter.addWidget(self._chat_panel)
+        self._splitter.addWidget(self._diff_viewer)
+        self._splitter.setStretchFactor(0, 1)
+        self._splitter.setStretchFactor(1, 3)
+        self._splitter.setStretchFactor(2, 2)
+        self._splitter.setSizes([270, 680, 410])
+
+        root_layout.addWidget(self._splitter, stretch=1)
+        self.setCentralWidget(central)
+
+        # Bottom status bar with context meter & token count
+        status_bar = QStatusBar(self)
+        self.setStatusBar(status_bar)
+
+        self._status_message = QLabel("Ready", status_bar)
+        status_bar.addWidget(self._status_message, stretch=1)
+
+        self._context_progress = QProgressBar(status_bar)
+        self._context_progress.setObjectName("contextProgress")
+        self._context_progress.setRange(0, 100)
+        self._context_progress.setValue(0)
+        self._context_progress.setFixedWidth(150)
+        self._context_progress.setFormat("Context: %p%")
+        status_bar.addPermanentWidget(self._context_progress)
+
+        self._token_label = QLabel("0 / 128,000 tokens", status_bar)
+        self._token_label.setObjectName("tokenCountLabel")
+        status_bar.addPermanentWidget(self._token_label)
+
+    def _wire_signals(self) -> None:
+        self._provider_combo.currentTextChanged.connect(self._on_provider_changed)
+        self._theme_button.clicked.connect(self.toggle_theme)
+
+        self._sidebar.project_added.connect(self._on_project_added)
+        self._sidebar.new_thread_requested.connect(self._on_new_thread_requested)
+        self._sidebar.thread_selected.connect(self.select_thread)
+        self._sidebar.search_changed.connect(self._on_search_changed)
+
+        self._chat_panel.prompt_submitted.connect(self._on_prompt_submitted)
+        self._chat_panel.interrupt_requested.connect(self._on_interrupt_requested)
+        self._chat_panel.approval_decided.connect(self._on_approval_decided)
+
+        # Inline diff comments -> chat prompt composer
+        self._diff_viewer.inline_comment_requested.connect(
+            self._chat_panel.insert_inline_comment
+        )
+
+    def selected_provider(self) -> str:
+        return self._provider_combo.currentText().strip() or "ollama"
+
+    def selected_model(self) -> str:
+        text = self._model_input.text().strip()
+        return text or _DEFAULT_MODELS.get(self.selected_provider(), "qwen2.5-coder:14b")
+
+    def selected_mode(self) -> WorkMode:
+        raw = self._mode_combo.currentData()
+        if isinstance(raw, str):
+            try:
+                return WorkMode(raw)
+            except ValueError:
+                pass
+        return WorkMode.DEFAULT
+
+    def set_theme(self, theme: ThemeName) -> None:
+        """Apply dark or light QSS stylesheet to the window and QApplication."""
+        self._current_theme = theme
+        qss = get_stylesheet(theme)
+        self.setStyleSheet(qss)
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            app.setStyleSheet(qss)
+        self._theme_button.setText("Theme: Dark" if theme == "dark" else "Theme: Light")
+
+    def toggle_theme(self) -> None:
+        next_theme: ThemeName = "light" if self._current_theme == "dark" else "dark"
+        self.set_theme(next_theme)
+
+    async def start_backend(self) -> None:
+        """Start the local backend controller and load existing threads."""
+        self._status_message.setText("Starting backend...")
+        await self._controller.start()
+        threads = await self._controller.refresh_threads()
+        self._thread_order = [t.id for t in threads]
+        self._refresh_sidebar_threads()
+        if self._thread_order and self._active_thread_id is None:
+            self.select_thread(self._thread_order[0])
+        self._status_message.setText(
+            f"Connected ({self.selected_provider()} / {self.selected_model()})"
+        )
+
+    async def shutdown_backend(self) -> None:
+        """Cancel pending UI background tasks and close the backend controller."""
+        tasks = list(self._background_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await self._controller.close()
+
+    def select_thread(self, thread_id: str) -> None:
+        """Switch the active thread shown in the center chat and right diff panels."""
+        self._active_thread_id = thread_id
+        self._sidebar.select_thread(thread_id)
+        model = self._controller.get_thread_model(thread_id)
+        if model is None:
+            return
+        self._chat_panel.render_thread(model)
+        self._diff_viewer.set_changes(model.changed_files)
+        self._update_context_status(model)
+
+    def _schedule_task(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any] | None:
+        """Schedule an async task safely inside qasync or close cleanly if no loop is active."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            coro.close()
+            return None
+
+        task = loop.create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._on_task_done)
+        return task
+
+    def _on_task_done(self, task: asyncio.Task[Any]) -> None:
+        self._background_tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            self._status_message.setText(f"Error: {exc}")
+
+    def _on_provider_changed(self, provider: str) -> None:
+        if provider in _DEFAULT_MODELS and self._model_input.text().strip() in set(
+            _DEFAULT_MODELS.values()
+        ):
+            self._model_input.setText(_DEFAULT_MODELS[provider])
+
+    def _on_project_added(self, folder: str) -> None:
+        workspace = self._controller.add_project(folder)
+        self._sidebar.set_projects(self._controller.list_projects())
+        self._chat_panel.set_workspace_cwd(workspace.primary_folder)
+        self._status_message.setText(f"Opened project: {workspace.name}")
+
+    def _on_new_thread_requested(self, cwd: str) -> None:
+        self._schedule_task(self._create_and_select_thread(cwd))
+
+    async def _create_and_select_thread(self, cwd: str) -> ThreadUiModel:
+        if not self._controller.is_started:
+            await self._controller.start()
+        model = await self._controller.create_thread(
+            cwd=cwd,
+            provider=self.selected_provider(),
+            model=self.selected_model(),
+        )
+        if model.thread.id not in self._thread_order:
+            self._thread_order.insert(0, model.thread.id)
+        self._refresh_sidebar_threads()
+        self.select_thread(model.thread.id)
+        self._status_message.setText(f"Created thread {model.thread.id}")
+        return model
+
+    def _on_search_changed(self, query: str) -> None:
+        self._schedule_task(self._refresh_threads_query(query))
+
+    async def _refresh_threads_query(self, query: str) -> None:
+        if not self._controller.is_started:
+            return
+        cleaned = query.strip() or None
+        threads = await self._controller.refresh_threads(query=cleaned)
+        self._thread_order = [t.id for t in threads]
+        self._refresh_sidebar_threads()
+
+    def _on_prompt_submitted(self, text: str, raw_attachments: list[object]) -> None:
+        attachments = _convert_attachments(raw_attachments)
+        self._schedule_task(self._send_prompt_async(text, attachments))
+
+    async def _send_prompt_async(self, text: str, attachments: list[InputItem]) -> None:
+        if not self._controller.is_started:
+            await self._controller.start()
+
+        thread_id = self._active_thread_id
+        if thread_id is None:
+            cwd = self._sidebar.selected_project_cwd() or self._default_cwd
+            created = await self._create_and_select_thread(cwd)
+            thread_id = created.thread.id
+
+        await self._controller.send_prompt(
+            thread_id,
+            text,
+            mode=self.selected_mode(),
+            attachments=attachments or None,
+        )
+        self._status_message.setText(f"Running turn on {thread_id}...")
+
+    def _on_interrupt_requested(self) -> None:
+        if self._active_thread_id is None:
+            return
+        self._schedule_task(self._interrupt_async(self._active_thread_id))
+
+    async def _interrupt_async(self, thread_id: str) -> None:
+        if not self._controller.is_started:
+            return
+        interrupted = await self._controller.interrupt_thread(thread_id)
+        self._status_message.setText(
+            f"Interrupted {thread_id}" if interrupted else f"No active turn on {thread_id}"
+        )
+
+    def _on_approval_decided(self, request_id: str, decision_value: str) -> None:
+        if self._active_thread_id is None:
+            return
+        try:
+            decision = ApprovalDecision(decision_value)
+        except ValueError:
+            decision = ApprovalDecision.CANCEL
+        resolved = self._controller.resolve_approval(
+            self._active_thread_id,
+            request_id,
+            decision,
+        )
+        if resolved:
+            self._status_message.setText(f"Approval {request_id}: {decision.value}")
+
+    def _on_backend_state_changed(self, thread_id: str) -> None:
+        if thread_id not in self._thread_order:
+            self._thread_order.insert(0, thread_id)
+        self._refresh_sidebar_threads()
+        if thread_id == self._active_thread_id:
+            model = self._controller.get_thread_model(thread_id)
+            if model is not None:
+                self._chat_panel.render_thread(model)
+                self._diff_viewer.set_changes(model.changed_files)
+                self._update_context_status(model)
+
+    def _on_backend_delta_flush(self, deltas: dict[tuple[str, str, str], str]) -> None:
+        self._chat_panel.apply_delta_batch(deltas, self._active_thread_id)
+        if self._active_thread_id is None:
+            return
+        has_diff_delta = any(
+            tid == self._active_thread_id and field == "diff"
+            for (tid, _iid, field) in deltas
+        )
+        if has_diff_delta:
+            model = self._controller.get_thread_model(self._active_thread_id)
+            if model is not None:
+                self._diff_viewer.set_changes(model.changed_files)
+
+    def _on_backend_approval_requested(self, event: ApprovalRequestedEvent) -> None:
+        self._refresh_sidebar_threads()
+        if event.thread_id == self._active_thread_id:
+            self._chat_panel.show_approval(event)
+            self._status_message.setText(f"Approval required: {event.summary}")
+
+    def _on_backend_approval_resolved(self, thread_id: str, request_id: str) -> None:
+        self._refresh_sidebar_threads()
+        if thread_id == self._active_thread_id:
+            self._chat_panel.clear_approval(request_id)
+
+    def _refresh_sidebar_threads(self) -> None:
+        entries: list[tuple[str, str, ThreadRunState]] = []
+        for thread_id in self._thread_order:
+            model = self._controller.get_thread_model(thread_id)
+            if model is not None:
+                entries.append((thread_id, model.thread.title, model.run_state))
+        self._sidebar.set_threads(entries)
+
+    def _update_context_status(self, model: ThreadUiModel) -> None:
+        pct = round(model.context_percent)
+        self._context_progress.setValue(max(0, min(100, pct)))
+        used = model.usage.total_tokens
+        window = model.context_window
+        self._token_label.setText(f"{used:,} / {window:,} tokens")
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self._controller.is_started:
+            self._schedule_task(self.shutdown_backend())
+        super().closeEvent(event)

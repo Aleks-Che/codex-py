@@ -1,14 +1,65 @@
-"""PySide6 + qasync + QWebEngineView desktop application entry point (Phase 3)."""
+"""Native PySide6 + qasync desktop application entry point for codex-py."""
 
 from __future__ import annotations
 
+import argparse
+import asyncio
+import contextlib
 import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import cast
+
+from codex_desktop.theme import ThemeName
 
 
-def main() -> int:
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="codex-py-desktop",
+        description="Cross-platform native PySide6 desktop client for codex-py.",
+    )
+    parser.add_argument(
+        "--smoke-exit",
+        action="store_true",
+        help="Initialize QApplication and CodexMainWindow, verify widgets load, and exit 0.",
+    )
+    parser.add_argument(
+        "--provider",
+        default="ollama",
+        help="Default LLM provider (ollama, lmstudio, openai, fake).",
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="Optional default model identifier.",
+    )
+    parser.add_argument(
+        "--cwd",
+        default=None,
+        help="Initial project working directory (defaults to current working directory).",
+    )
+    parser.add_argument(
+        "--theme",
+        choices=("dark", "light"),
+        default="dark",
+        help="Initial desktop UI theme (dark or light).",
+    )
+    parser.add_argument(
+        "--websocket",
+        action="store_true",
+        help="Run the embedded backend over a local authenticated WebSocket server.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Launch the native PySide6 desktop client."""
+    parser = _build_parser()
+    args, qt_args = parser.parse_known_args(list(argv) if argv is not None else None)
+
     try:
-        import PySide6  # noqa: F401
-        import qasync  # noqa: F401
+        import qasync  # type: ignore[import-untyped]
+        from PySide6.QtWidgets import QApplication
     except ImportError:
         print(
             "Desktop dependencies are not installed. Run: uv sync --extra desktop",
@@ -16,7 +67,58 @@ def main() -> int:
         )
         return 1
 
-    print("codex-desktop shell ready (GUI implementation starts in Phase 3).")
+    from codex_desktop.controller import DesktopBackendController
+    from codex_desktop.window import CodexMainWindow
+
+    theme = cast(ThemeName, args.theme)
+    cwd = str(Path(args.cwd).expanduser().resolve()) if args.cwd else str(Path.cwd())
+
+    existing_app = QApplication.instance()
+    created_app = False
+    if isinstance(existing_app, QApplication):
+        app = existing_app
+    else:
+        app = QApplication([sys.argv[0], *qt_args])
+        app.setApplicationName("Codex Desktop")
+        app.setOrganizationName("codex-py")
+        created_app = True
+
+    controller = DesktopBackendController(use_websocket=bool(args.websocket))
+    window = CodexMainWindow(
+        controller=controller,
+        provider=str(args.provider),
+        model=args.model,
+        cwd=cwd,
+        theme=theme,
+    )
+
+    if args.smoke_exit:
+        # Verify all 3 native panes initialized cleanly without requiring a display loop.
+        assert window.sidebar is not None
+        assert window.chat_panel is not None
+        assert window.diff_viewer is not None
+        window.close()
+        app.processEvents()
+        if created_app:
+            app.quit()
+        return 0
+
+    loop = qasync.QEventLoop(app)
+    asyncio.set_event_loop(loop)
+
+    app_close_event = asyncio.Event()
+    app.aboutToQuit.connect(app_close_event.set)
+
+    async def _run_app() -> None:
+        try:
+            await window.start_backend()
+            window.show()
+            await app_close_event.wait()
+        finally:
+            await window.shutdown_backend()
+
+    with loop, contextlib.suppress(KeyboardInterrupt):
+        loop.run_until_complete(_run_app())
     return 0
 
 

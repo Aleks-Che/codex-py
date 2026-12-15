@@ -76,20 +76,20 @@
 
 ---
 
-## Этап 3. Desktop MVP (нативный `PySide6`) + ранний Packaging Spike
+## Этап 3. Desktop MVP (нативный `PySide6`) + ранний Packaging Spike *(выполнено)*
 **Цель**: быстрое, отзывчивое кроссплатформенное десктопное приложение без перегруза WebEngine.
 1. **Packaging Spike (в начале этапа!)**:
-   - Сборка минимального `PySide6 + qasync` бинарника (`PyInstaller` / `Nuitka`) в CI на Windows, macOS и Linux, проверка запуска и автоподключения к `codex-server`.
+   - [x] Кроссплатформенный PyInstaller spec (`packaging/codex-desktop.spec`, исключающий тяжёлый `QtWebEngine`), скрипт сборки и smoke-проверки (`packaging/build_desktop.py --smoke-test`), CI workflow (`.github/workflows/desktop-packaging.yml` на Windows/macOS/Linux) и отчёт (`docs/packaging-spike.md`).
 2. **Нативный Qt UI (без `QWebEngineView` на MVP)**:
-   - Левый сайдбар: проекты (папки и multi-folder workspaces), параллельные треды со статусами (`idle` / `running` / `needs approval`), поиск.
-   - Центральный чат: Markdown, сворачиваемые `reasoning` и `commandExecution`, интерактивные карточки approval (`Allow once` / `Allow for session` / `Decline` / `Redirect`), вставка скриншотов и `@file` / `@thread`.
-   - Правая панель: список изменённых файлов + **нативный Diff Viewer** (`QPlainTextEdit` + подсветка диффа и выбор строк для комментариев).
-   - Нижний статус-бар: модель, провайдер, режим (`Default` / `Plan` / `Goal`), заполнение контекста (%), токены.
-   - Render throttling (30–60 FPS) поверх bounded queues SDK.
+   - [x] Левый сайдбар (`ProjectSidebarWidget`): проекты (папки и multi-folder workspaces), параллельные треды со статусами (`idle` / `running` / `needs_approval` / `error`), поиск.
+   - [x] Центральный чат (`ChatPanelWidget`): сворачиваемые `reasoning` и `commandExecution`, интерактивные карточки approval (`Allow once` / `Allow for session` / `Decline` / `Cancel` + redirect), вставка файлов/скриншотов и `@file`.
+   - [x] Правая панель (`NativeDiffPanelWidget`): список изменённых файлов + **нативный Diff Viewer** (`QPlainTextEdit` + `DiffSyntaxHighlighter` и отправка выделенных строк как inline-комментарий в чат).
+   - [x] Верхняя панель и нижний статус-бар (`CodexMainWindow`): модель, провайдер, режим (`Default` / `Plan` / `Goal`), заполнение контекста (%), токены, переключение Dark/Light темы.
+   - [x] `RenderThrottler` (30–60 FPS coalescing) поверх bounded queues SDK.
 
 - **Измеримый DoD**:
-  - Приложение собирается и запускается на Windows, macOS и Linux.
-  - Параллельный стрим в 3 тредах с интенсивным выводом команд не роняет FPS ниже плавного отклика UI.
+  - [x] `codex-py-desktop --smoke-exit` стартует под `QT_QPA_PLATFORM=offscreen` с кодом 0 без импортов `QtWebEngine`.
+  - [x] Параллельный стрим в 3 тредах с 300 быстрыми дельтами сохраняет 100% текста без кросс-тредовой порчи при многократном сжатии числа UI-обновлений (`flushes_emitted << deltas_received`).
 
 ---
 

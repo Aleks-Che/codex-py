@@ -1,0 +1,567 @@
+"""Dark and light Qt Style Sheets (QSS) for the codex-desktop application."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+ThemeName = Literal["dark", "light"]
+
+
+@dataclass(frozen=True, slots=True)
+class ThemePalette:
+    """Semantic color tokens used to render a desktop QSS theme."""
+
+    bg_canvas: str
+    bg_surface: str
+    bg_elevated: str
+    bg_input: str
+    bg_hover: str
+    bg_selected: str
+    bg_code: str
+    border_subtle: str
+    border_strong: str
+    fg_primary: str
+    fg_secondary: str
+    fg_muted: str
+    accent_primary: str
+    accent_primary_hover: str
+    accent_on_primary: str
+    status_idle_bg: str
+    status_idle_fg: str
+    status_running_bg: str
+    status_running_fg: str
+    status_approval_bg: str
+    status_approval_fg: str
+    status_error_bg: str
+    status_error_fg: str
+    approve_bg: str
+    approve_hover: str
+    approve_session_bg: str
+    approve_session_hover: str
+    decline_bg: str
+    decline_hover: str
+    diff_add_fg: str
+    diff_del_fg: str
+    scrollbar_handle: str
+    scrollbar_handle_hover: str
+
+
+DARK_PALETTE = ThemePalette(
+    bg_canvas="#0D1117",
+    bg_surface="#161B22",
+    bg_elevated="#1C2128",
+    bg_input="#0F141B",
+    bg_hover="#21262D",
+    bg_selected="#1F3A5F",
+    bg_code="#0B0F14",
+    border_subtle="#30363D",
+    border_strong="#484F58",
+    fg_primary="#E6EDF3",
+    fg_secondary="#B1BAC4",
+    fg_muted="#8B949E",
+    accent_primary="#2F81F7",
+    accent_primary_hover="#4493F8",
+    accent_on_primary="#FFFFFF",
+    status_idle_bg="#21262D",
+    status_idle_fg="#8B949E",
+    status_running_bg="#132D4B",
+    status_running_fg="#58A6FF",
+    status_approval_bg="#3B2B08",
+    status_approval_fg="#E3B341",
+    status_error_bg="#3D1719",
+    status_error_fg="#F85149",
+    approve_bg="#238636",
+    approve_hover="#2EA043",
+    approve_session_bg="#1F6FEB",
+    approve_session_hover="#388BFD",
+    decline_bg="#B62324",
+    decline_hover="#DA3633",
+    diff_add_fg="#3FB950",
+    diff_del_fg="#F85149",
+    scrollbar_handle="#30363D",
+    scrollbar_handle_hover="#484F58",
+)
+
+LIGHT_PALETTE = ThemePalette(
+    bg_canvas="#F6F8FA",
+    bg_surface="#FFFFFF",
+    bg_elevated="#F0F3F6",
+    bg_input="#FFFFFF",
+    bg_hover="#EAEEF2",
+    bg_selected="#DDF4FF",
+    bg_code="#F6F8FA",
+    border_subtle="#D0D7DE",
+    border_strong="#AFB8C1",
+    fg_primary="#1F2328",
+    fg_secondary="#424A53",
+    fg_muted="#656D76",
+    accent_primary="#0969DA",
+    accent_primary_hover="#0550AE",
+    accent_on_primary="#FFFFFF",
+    status_idle_bg="#EAEEF2",
+    status_idle_fg="#57606A",
+    status_running_bg="#DDF4FF",
+    status_running_fg="#0969DA",
+    status_approval_bg="#FFF8C5",
+    status_approval_fg="#9A6700",
+    status_error_bg="#FFEBE9",
+    status_error_fg="#CF222E",
+    approve_bg="#1F883D",
+    approve_hover="#1A7F37",
+    approve_session_bg="#0969DA",
+    approve_session_hover="#0550AE",
+    decline_bg="#CF222E",
+    decline_hover="#A40E26",
+    diff_add_fg="#1A7F37",
+    diff_del_fg="#CF222E",
+    scrollbar_handle="#D0D7DE",
+    scrollbar_handle_hover="#8C959F",
+)
+
+THEME_PALETTES: dict[ThemeName, ThemePalette] = {
+    "dark": DARK_PALETTE,
+    "light": LIGHT_PALETTE,
+}
+
+
+def _render_qss(p: ThemePalette) -> str:
+    return f"""
+/* === Global Base === */
+QMainWindow, QDialog {{
+    background-color: {p.bg_canvas};
+    color: {p.fg_primary};
+}}
+
+QWidget {{
+    background-color: transparent;
+    color: {p.fg_primary};
+    font-family: "Segoe UI", "Inter", "SF Pro Text", "Helvetica Neue", sans-serif;
+    font-size: 13px;
+}}
+
+QLabel {{
+    color: {p.fg_primary};
+    background: transparent;
+}}
+
+QLabel[muted="true"] {{
+    color: {p.fg_muted};
+}}
+
+QLabel[secondary="true"] {{
+    color: {p.fg_secondary};
+}}
+
+/* === Layout Containers & Splitters === */
+QFrame#sidebar, QWidget#sidebar {{
+    background-color: {p.bg_surface};
+    border-right: 1px solid {p.border_subtle};
+}}
+
+QFrame#topBar, QWidget#topBar {{
+    background-color: {p.bg_surface};
+    border-bottom: 1px solid {p.border_subtle};
+}}
+
+QFrame#reviewPane, QWidget#reviewPane {{
+    background-color: {p.bg_surface};
+    border-left: 1px solid {p.border_subtle};
+}}
+
+QFrame#composer, QWidget#composer {{
+    background-color: {p.bg_surface};
+    border-top: 1px solid {p.border_subtle};
+}}
+
+QSplitter::handle {{
+    background-color: {p.border_subtle};
+}}
+
+QSplitter::handle:horizontal {{
+    width: 1px;
+}}
+
+QSplitter::handle:vertical {{
+    height: 1px;
+}}
+
+QScrollArea {{
+    background-color: transparent;
+    border: none;
+}}
+
+/* === Trees & Lists === */
+QTreeWidget, QListWidget, QListView, QTreeView {{
+    background-color: {p.bg_surface};
+    color: {p.fg_primary};
+    border: 1px solid {p.border_subtle};
+    border-radius: 6px;
+    outline: none;
+    padding: 4px;
+}}
+
+QTreeWidget::item, QListWidget::item {{
+    padding: 6px 8px;
+    border-radius: 5px;
+    margin: 1px 0px;
+}}
+
+QTreeWidget::item:hover, QListWidget::item:hover {{
+    background-color: {p.bg_hover};
+}}
+
+QTreeWidget::item:selected, QListWidget::item:selected {{
+    background-color: {p.bg_selected};
+    color: {p.fg_primary};
+}}
+
+/* === Inputs & Combos === */
+QLineEdit, QPlainTextEdit, QTextEdit {{
+    background-color: {p.bg_input};
+    color: {p.fg_primary};
+    border: 1px solid {p.border_subtle};
+    border-radius: 6px;
+    padding: 6px 10px;
+    selection-background-color: {p.accent_primary};
+    selection-color: {p.accent_on_primary};
+}}
+
+QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus {{
+    border: 1px solid {p.accent_primary};
+}}
+
+QPlainTextEdit#promptInput {{
+    background-color: {p.bg_input};
+    border: 1px solid {p.border_strong};
+    border-radius: 8px;
+    padding: 8px 12px;
+    font-size: 13px;
+}}
+
+QComboBox {{
+    background-color: {p.bg_elevated};
+    color: {p.fg_primary};
+    border: 1px solid {p.border_subtle};
+    border-radius: 6px;
+    padding: 4px 10px;
+    min-height: 24px;
+}}
+
+QComboBox:hover {{
+    border-color: {p.border_strong};
+    background-color: {p.bg_hover};
+}}
+
+QComboBox::drop-down {{
+    border: none;
+    width: 20px;
+}}
+
+QComboBox QAbstractItemView {{
+    background-color: {p.bg_surface};
+    color: {p.fg_primary};
+    border: 1px solid {p.border_strong};
+    selection-background-color: {p.bg_selected};
+    selection-color: {p.fg_primary};
+}}
+
+/* === Buttons === */
+QPushButton, QToolButton {{
+    background-color: {p.bg_elevated};
+    color: {p.fg_primary};
+    border: 1px solid {p.border_subtle};
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-weight: 500;
+}}
+
+QPushButton:hover, QToolButton:hover {{
+    background-color: {p.bg_hover};
+    border-color: {p.border_strong};
+}}
+
+QPushButton:pressed, QToolButton:pressed {{
+    background-color: {p.bg_selected};
+}}
+
+QPushButton:disabled, QToolButton:disabled {{
+    color: {p.fg_muted};
+    border-color: {p.border_subtle};
+}}
+
+QPushButton#sendButton, QPushButton[role="primary"] {{
+    background-color: {p.accent_primary};
+    color: {p.accent_on_primary};
+    border: 1px solid {p.accent_primary};
+    font-weight: 600;
+}}
+
+QPushButton#sendButton:hover, QPushButton[role="primary"]:hover {{
+    background-color: {p.accent_primary_hover};
+    border-color: {p.accent_primary_hover};
+}}
+
+QPushButton#approveButton, QPushButton[role="approve"] {{
+    background-color: {p.approve_bg};
+    color: {p.accent_on_primary};
+    border: 1px solid {p.approve_bg};
+    font-weight: 600;
+}}
+
+QPushButton#approveButton:hover, QPushButton[role="approve"]:hover {{
+    background-color: {p.approve_hover};
+    border-color: {p.approve_hover};
+}}
+
+QPushButton#approveSessionButton, QPushButton[role="approve_session"] {{
+    background-color: {p.approve_session_bg};
+    color: {p.accent_on_primary};
+    border: 1px solid {p.approve_session_bg};
+    font-weight: 600;
+}}
+
+QPushButton#approveSessionButton:hover, QPushButton[role="approve_session"]:hover {{
+    background-color: {p.approve_session_hover};
+    border-color: {p.approve_session_hover};
+}}
+
+QPushButton#declineButton,
+QPushButton#interruptButton,
+QPushButton[role="decline"],
+QPushButton[role="danger"] {{
+    background-color: {p.decline_bg};
+    color: {p.accent_on_primary};
+    border: 1px solid {p.decline_bg};
+    font-weight: 600;
+}}
+
+QPushButton#declineButton:hover,
+QPushButton#interruptButton:hover,
+QPushButton[role="decline"]:hover,
+QPushButton[role="danger"]:hover {{
+    background-color: {p.decline_hover};
+    border-color: {p.decline_hover};
+}}
+
+/* === Status Badges === */
+QLabel#statusBadge, QLabel[badge="true"] {{
+    border-radius: 9px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    background-color: {p.status_idle_bg};
+    color: {p.status_idle_fg};
+    border: 1px solid {p.border_subtle};
+}}
+
+QLabel[status="idle"] {{
+    background-color: {p.status_idle_bg};
+    color: {p.status_idle_fg};
+}}
+
+QLabel[status="running"] {{
+    background-color: {p.status_running_bg};
+    color: {p.status_running_fg};
+    border: 1px solid {p.status_running_fg};
+}}
+
+QLabel[status="needs_approval"] {{
+    background-color: {p.status_approval_bg};
+    color: {p.status_approval_fg};
+    border: 1px solid {p.status_approval_fg};
+}}
+
+QLabel[status="error"] {{
+    background-color: {p.status_error_bg};
+    color: {p.status_error_fg};
+    border: 1px solid {p.status_error_fg};
+}}
+
+/* === Timeline & Collapsible Cards === */
+QFrame#timelineCard,
+QFrame#userMessageCard,
+QFrame#agentMessageCard,
+QFrame#toolCard,
+QFrame#reasoningCard,
+QFrame#planCard,
+QFrame#diffCard,
+QFrame[card="true"] {{
+    background-color: {p.bg_surface};
+    border: 1px solid {p.border_subtle};
+    border-radius: 8px;
+    padding: 8px;
+}}
+
+QFrame#userMessageCard {{
+    background-color: {p.bg_elevated};
+}}
+
+QFrame#approvalCard {{
+    background-color: {p.status_approval_bg};
+    border: 1px solid {p.status_approval_fg};
+    border-radius: 8px;
+    padding: 10px;
+}}
+
+QPushButton#cardHeader, QToolButton#collapseButton {{
+    background-color: transparent;
+    border: none;
+    color: {p.fg_secondary};
+    text-align: left;
+    padding: 4px 6px;
+    font-weight: 600;
+}}
+
+QPushButton#cardHeader:hover, QToolButton#collapseButton:hover {{
+    background-color: {p.bg_hover};
+    border-radius: 4px;
+}}
+
+/* === Diff Viewer, Terminal & Monospace Surfaces === */
+QPlainTextEdit#diffViewer,
+QTextEdit#diffViewer,
+QPlainTextEdit#commandOutput,
+QTextEdit#commandOutput,
+QTextBrowser#codeBrowser,
+QPlainTextEdit[monospace="true"],
+QTextEdit[monospace="true"] {{
+    background-color: {p.bg_code};
+    color: {p.fg_primary};
+    border: 1px solid {p.border_subtle};
+    border-radius: 6px;
+    padding: 8px;
+    font-family: "Cascadia Code", "JetBrains Mono", "Consolas", "SF Mono", "Menlo", monospace;
+    font-size: 12px;
+}}
+
+QLabel[diff="add"] {{
+    color: {p.diff_add_fg};
+    font-family: "Cascadia Code", "JetBrains Mono", "Consolas", "SF Mono", "Menlo", monospace;
+}}
+
+QLabel[diff="del"] {{
+    color: {p.diff_del_fg};
+    font-family: "Cascadia Code", "JetBrains Mono", "Consolas", "SF Mono", "Menlo", monospace;
+}}
+
+/* === Context Meter / Progress Bar === */
+QProgressBar {{
+    background-color: {p.bg_elevated};
+    border: 1px solid {p.border_subtle};
+    border-radius: 5px;
+    text-align: center;
+    color: {p.fg_primary};
+    font-size: 11px;
+    min-height: 16px;
+}}
+
+QProgressBar::chunk {{
+    background-color: {p.accent_primary};
+    border-radius: 4px;
+}}
+
+/* === Tabs, Menus & Status Bar === */
+QTabWidget::pane {{
+    border: 1px solid {p.border_subtle};
+    border-radius: 6px;
+    background-color: {p.bg_surface};
+}}
+
+QTabBar::tab {{
+    background-color: {p.bg_elevated};
+    color: {p.fg_secondary};
+    border: 1px solid {p.border_subtle};
+    border-bottom: none;
+    border-top-left-radius: 6px;
+    border-top-right-radius: 6px;
+    padding: 6px 12px;
+    margin-right: 2px;
+}}
+
+QTabBar::tab:selected {{
+    background-color: {p.bg_surface};
+    color: {p.fg_primary};
+    font-weight: 600;
+}}
+
+QMenu {{
+    background-color: {p.bg_surface};
+    color: {p.fg_primary};
+    border: 1px solid {p.border_strong};
+    border-radius: 6px;
+    padding: 4px;
+}}
+
+QMenu::item {{
+    padding: 6px 16px;
+    border-radius: 4px;
+}}
+
+QMenu::item:selected {{
+    background-color: {p.bg_selected};
+}}
+
+QToolTip {{
+    background-color: {p.bg_elevated};
+    color: {p.fg_primary};
+    border: 1px solid {p.border_strong};
+    border-radius: 4px;
+    padding: 4px 8px;
+}}
+
+QStatusBar {{
+    background-color: {p.bg_surface};
+    color: {p.fg_muted};
+    border-top: 1px solid {p.border_subtle};
+}}
+
+/* === Scrollbars === */
+QScrollBar:vertical {{
+    background: transparent;
+    width: 10px;
+    margin: 0px;
+}}
+
+QScrollBar::handle:vertical {{
+    background: {p.scrollbar_handle};
+    border-radius: 5px;
+    min-height: 24px;
+}}
+
+QScrollBar::handle:vertical:hover {{
+    background: {p.scrollbar_handle_hover};
+}}
+
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+    height: 0px;
+}}
+
+QScrollBar:horizontal {{
+    background: transparent;
+    height: 10px;
+    margin: 0px;
+}}
+
+QScrollBar::handle:horizontal {{
+    background: {p.scrollbar_handle};
+    border-radius: 5px;
+    min-width: 24px;
+}}
+
+QScrollBar::handle:horizontal:hover {{
+    background: {p.scrollbar_handle_hover};
+}}
+
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
+    width: 0px;
+}}
+"""
+
+
+def get_stylesheet(theme: ThemeName = "dark") -> str:
+    """Return the complete Qt Style Sheet (QSS) for the requested desktop theme."""
+    palette = THEME_PALETTES.get(theme)
+    if palette is None:
+        raise ValueError(f"Unsupported theme: {theme!r}. Expected 'dark' or 'light'.")
+    return _render_qss(palette)
