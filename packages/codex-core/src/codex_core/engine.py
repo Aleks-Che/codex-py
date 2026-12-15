@@ -1341,10 +1341,18 @@ class CodexEngine:
         return messages, cfg, approval_policy
 
     def _has_active_turn_for_thread(self, thread_id: str) -> bool:
-        for (tid, _turn_id), task in self._active_turns.items():
-            if tid == thread_id and not task.done():
-                return True
-        return False
+        stale_keys: list[tuple[str, str]] = []
+        active = False
+        for key, task in self._active_turns.items():
+            tid, _turn_id = key
+            if task.done():
+                stale_keys.append(key)
+            elif tid == thread_id:
+                active = True
+        for stale_key in stale_keys:
+            self._active_turns.pop(stale_key, None)
+            self._active_turn_meta.pop(stale_key, None)
+        return active
 
     async def start_turn_task(
         self,
@@ -1448,39 +1456,65 @@ class CodexEngine:
         )
         return await task
 
-    async def interrupt_turn(self, thread_id: str, turn_id: str) -> bool:
-        """Cancel an active turn task and wait for its ``INTERRUPTED`` completion event."""
+    async def interrupt_turn(self, thread_id: str, turn_id: str = "") -> bool:
+        """Cancel an active turn task and wait for its ``INTERRUPTED`` completion event.
+
+        If ``turn_id`` is empty or no longer matches, falls back to cancelling any active turn
+        running on ``thread_id`` so a thread can never remain wedged by a stale turn ID.
+        """
         key = (thread_id, turn_id)
         task = self._active_turns.get(key)
         if task is None or task.done():
-            return False
+            fallback_key: tuple[str, str] | None = None
+            for cand_key, cand_task in list(self._active_turns.items()):
+                if cand_key[0] == thread_id and not cand_task.done():
+                    fallback_key = cand_key
+                    task = cand_task
+                    break
+            if fallback_key is None or task is None:
+                return False
+            key = fallback_key
 
         meta = self._active_turn_meta.get(key)
+        if self._subagents is not None:
+            for agent in self._subagents.list_agents(parent_thread_id=thread_id):
+                if agent.get("active"):
+                    child_id = str(agent["child_thread_id"])
+                    await self._subagents.close_agent(child_id)
+
         task.cancel()
+        timed_out = False
         try:
-            await task
+            await asyncio.wait_for(asyncio.shield(task), timeout=5.0)
         except asyncio.CancelledError:
-            # Handle the edge case where the task was cancelled before entering `_execute_turn`.
-            if meta is not None:
-                thread, turn, on_event = meta
-                if not turn.status.is_terminal:
-                    turn.status = TurnStatus.INTERRUPTED
-                    turn.completed_at = _utcnow()
-                    await self._store.save_turn(turn)
-                    await self._emit(
-                        thread,
-                        TurnCompletedEvent(
-                            thread_id=thread.id,
-                            turn_id=turn.id,
-                            status=TurnStatus.INTERRUPTED,
-                            final_response="",
-                            usage=turn.usage.model_copy(deep=True),
-                        ),
-                        fsync=True,
-                        on_event=on_event,
-                    )
+            pass
+        except TimeoutError:
+            timed_out = True
+        finally:
             self._active_turns.pop(key, None)
             self._active_turn_meta.pop(key, None)
+            self._pending_steers.pop(key, None)
+
+        if meta is not None:
+            thread, turn, on_event = meta
+            if not turn.status.is_terminal:
+                turn.status = TurnStatus.INTERRUPTED
+                turn.completed_at = _utcnow()
+                await self._store.save_turn(turn)
+                await self._emit(
+                    thread,
+                    TurnCompletedEvent(
+                        thread_id=thread.id,
+                        turn_id=turn.id,
+                        status=TurnStatus.INTERRUPTED,
+                        final_response="",
+                        usage=turn.usage.model_copy(deep=True),
+                    ),
+                    fsync=True,
+                    on_event=on_event,
+                )
+        if timed_out:
+            task.cancel()
         return True
 
     async def _decline_tool_call(
@@ -2431,6 +2465,9 @@ class CodexEngine:
             turn.status = TurnStatus.COMPLETED
             turn.completed_at = _utcnow()
             await self._store.save_turn(turn)
+            self._active_turns.pop(key, None)
+            self._active_turn_meta.pop(key, None)
+            self._pending_steers.pop(key, None)
             await self._emit(
                 thread,
                 TurnCompletedEvent(
@@ -2451,6 +2488,9 @@ class CodexEngine:
             turn.completed_at = _utcnow()
             interrupted_text = partial_text or final_response
             await self._store.save_turn(turn)
+            self._active_turns.pop(key, None)
+            self._active_turn_meta.pop(key, None)
+            self._pending_steers.pop(key, None)
             await self._emit(
                 thread,
                 TurnCompletedEvent(
@@ -2471,6 +2511,9 @@ class CodexEngine:
             turn.error = str(exc)
             turn.completed_at = _utcnow()
             await self._store.save_turn(turn)
+            self._active_turns.pop(key, None)
+            self._active_turn_meta.pop(key, None)
+            self._pending_steers.pop(key, None)
             await self._emit(
                 thread,
                 TurnFailedEvent(

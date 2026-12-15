@@ -435,15 +435,25 @@ class DesktopBackendController:
         return self._config
 
     async def close(self) -> None:
-        """Cancel pending approvals/timers, disconnect AsyncCodex, and shut down the server."""
+        """Cancel pending approvals/timers, interrupt active turns, and shut down the server."""
         self._started = False
         self._throttler.cancel()
         self._cancel_all_pending_approvals()
-        self._active_turns.clear()
 
         client = self._client
         ws_server = self._ws_server
         server = self._server
+        active_snapshot = list(self._active_turns.items())
+        self._active_turns.clear()
+
+        if client is not None:
+            for tid, handle in active_snapshot:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(
+                        client.turn_interrupt(tid, handle.turn_id),
+                        timeout=2.0,
+                    )
+
         self._client = None
         self._ws_server = None
         self._server = None
@@ -994,12 +1004,17 @@ class DesktopBackendController:
         """Interrupt the currently running turn on ``thread_id``, if any."""
         client = self._require_client()
         handle = self._active_turns.get(thread_id)
-        if handle is None:
-            return False
+        target_turn_id = handle.turn_id if handle is not None else ""
 
-        interrupted = await client.turn_interrupt(thread_id, handle.turn_id)
+        self._cancel_thread_pending_approvals(thread_id)
+        interrupted = await client.turn_interrupt(thread_id, target_turn_id)
+        self._active_turns.pop(thread_id, None)
         if interrupted:
-            self._cancel_thread_pending_approvals(thread_id)
+            model = self._threads.get(thread_id)
+            if model is not None and model.run_state in {"running", "needs_approval"}:
+                model.run_state = "idle"
+                model.activity_text = ""
+                self._notify_state_changed(thread_id)
         return interrupted
 
     def resolve_approval(

@@ -143,6 +143,7 @@ class CodexMainWindow(QMainWindow):
         self._active_thread_id: str | None = None
         self._thread_order: list[str] = []
         self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._shutting_down: bool = False
         self._available_models: list[str] = []
 
         if controller is None:
@@ -610,8 +611,16 @@ class CodexMainWindow(QMainWindow):
         )
 
     async def shutdown_backend(self) -> None:
-        """Cancel pending UI background tasks and close the backend controller."""
-        tasks = list(self._background_tasks)
+        """Cancel pending UI background tasks and close the backend controller safely."""
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+        current = asyncio.current_task()
+        tasks = [
+            task
+            for task in list(self._background_tasks)
+            if task is not current and not task.done()
+        ]
         for task in tasks:
             task.cancel()
         if tasks:
@@ -871,14 +880,17 @@ class CodexMainWindow(QMainWindow):
     def _on_interrupt_requested(self) -> None:
         if self._active_thread_id is None:
             return
+        self._status_message.setText("Stopping agent...")
         self._schedule_task(self._interrupt_async(self._active_thread_id))
 
     async def _interrupt_async(self, thread_id: str) -> None:
         if not self._controller.is_started:
             return
         interrupted = await self._controller.interrupt_thread(thread_id)
+        self._chat_panel.set_running(False)
+        self._chat_panel.set_activity("idle")
         self._status_message.setText(
-            f"Interrupted {thread_id}" if interrupted else f"No active turn on {thread_id}"
+            f"Interrupted {thread_id}" if interrupted else f"Ready ({thread_id})"
         )
 
     def _on_approval_decided(self, request_id: str, decision_value: str) -> None:
@@ -1357,6 +1369,6 @@ class CodexMainWindow(QMainWindow):
         self._context_progress.setToolTip(tooltip)
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        if self._controller.is_started:
+        if self._controller.is_started and not self._shutting_down:
             self._schedule_task(self.shutdown_backend())
         super().closeEvent(event)
