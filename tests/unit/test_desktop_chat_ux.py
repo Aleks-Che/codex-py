@@ -9,9 +9,10 @@ from typing import Any
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import pytest
 from PySide6.QtCore import QEvent, QPointF, Qt
 from PySide6.QtGui import QEnterEvent, QKeyEvent
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from codex_core import CodexEngine, FakeModelProvider, JsonlRolloutStore, ModelChunk
 from codex_desktop.controller import DesktopBackendController
@@ -21,6 +22,7 @@ from codex_desktop.widgets.chat_panel import (
     MessageCardWidget,
     WorkStepGroupWidget,
 )
+from codex_desktop.widgets.sidebar import ProjectDialog, ProjectSidebarWidget
 from codex_protocol import (
     AgentMessageItem,
     CommandExecutionItem,
@@ -400,3 +402,100 @@ async def test_projects_and_chat_history_persist_across_restart(tmp_path: Path) 
 
         assert ctrl2.remove_project(proj_dir) is True
         assert ctrl2.list_projects() == []
+
+
+def test_project_management_rename_multi_folder_and_delete_confirmation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _ensure_qapp()
+    dir_main = tmp_path / "game_client"
+    dir_extra = tmp_path / "game_assets"
+    dir_main.mkdir()
+    dir_extra.mkdir()
+
+    # 1. ProjectDialog manages custom name, additional folders, primary switch, and removal
+    dlg = ProjectDialog(name="My Game", folders=[str(dir_main)])
+    assert dlg.project_name() == "My Game"
+    assert len(dlg.project_folders()) == 1
+    assert dlg.remove_folder_btn.isEnabled() is False
+
+    assert dlg.add_folder(str(dir_extra)) is True
+    assert len(dlg.project_folders()) == 2
+    assert dlg.remove_folder_btn.isEnabled() is True
+
+    # Promote second folder to primary, then restore
+    dlg.folders_list.setCurrentRow(1)
+    assert dlg.set_selected_as_primary() is True
+    assert Path(dlg.project_folders()[0]) == dir_extra.resolve()
+
+    dlg.folders_list.setCurrentRow(1)
+    assert dlg.set_selected_as_primary() is True
+    assert Path(dlg.project_folders()[0]) == dir_main.resolve()
+
+    dlg.name_edit.setText("Space Shooter")
+    assert dlg.project_name() == "Space Shooter"
+    dlg.close()
+
+    # 2. Controller CRUD & persistence across reload
+    state_file = tmp_path / "desktop_state.json"
+    engine = CodexEngine(
+        provider=FakeModelProvider(),
+        store=JsonlRolloutStore(sessions_dir=tmp_path / "sessions"),
+    )
+    ctrl = DesktopBackendController(engine=engine, state_file=state_file, persist_state=True)
+    ws = ctrl.add_project(dir_main, name="Initial Name")
+    assert ws.name == "Initial Name"
+    assert len(ws.folders) == 1
+
+    renamed = ctrl.rename_project(ws.id, "Space Shooter")
+    assert renamed is not None
+    assert renamed.name == "Space Shooter"
+
+    with_extra = ctrl.add_project_folder(ws.id, dir_extra)
+    assert with_extra is not None
+    assert len(with_extra.folders) == 2
+
+    # Reload from disk preserves renamed title & both folders
+    ctrl_reloaded = DesktopBackendController(
+        engine=engine, state_file=state_file, persist_state=True
+    )
+    reloaded_projects = ctrl_reloaded.list_projects()
+    assert len(reloaded_projects) == 1
+    assert reloaded_projects[0].name == "Space Shooter"
+    assert len(reloaded_projects[0].folders) == 2
+
+    # 3. Sidebar displays clear labeled buttons and confirms before deleting
+    sidebar = ProjectSidebarWidget()
+    assert sidebar.open_folder_button.text() == "+ Project"
+    assert sidebar.edit_project_button.text() == "Edit"
+    assert sidebar.add_folder_button.text() == "+ Folder"
+    assert sidebar.remove_project_button.text() == "Delete"
+
+    sidebar.set_projects(reloaded_projects)
+    item0 = sidebar.projects_list.item(0)
+    assert item0 is not None
+    assert "Space Shooter" in item0.text()
+    assert "+1 more" in item0.text()
+
+    removed_cwds: list[str] = []
+    sidebar.project_removed.connect(removed_cwds.append)
+
+    # Cancel confirmation -> does NOT delete!
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        staticmethod(lambda *args, **kwargs: QMessageBox.StandardButton.No),
+    )
+    sidebar.remove_project_button.click()
+    assert removed_cwds == []
+
+    # Confirm Yes -> emits project_removed
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        staticmethod(lambda *args, **kwargs: QMessageBox.StandardButton.Yes),
+    )
+    sidebar.remove_project_button.click()
+    assert len(removed_cwds) == 1
+    assert Path(removed_cwds[0]) == dir_main.resolve()

@@ -7,7 +7,7 @@ import contextlib
 import json
 import os
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any
@@ -423,7 +423,8 @@ class DesktopBackendController:
         self,
         folder: str | Path,
         *,
-        extra_folders: list[str | Path] | None = None,
+        name: str | None = None,
+        extra_folders: Sequence[str | Path] | None = None,
     ) -> ProjectWorkspace:
         """Register a single- or multi-folder project workspace in the desktop state store."""
         primary = _normalize_folder_path(folder)
@@ -442,19 +443,26 @@ class DesktopBackendController:
         existing_id = self._project_by_primary.get(primary_key)
         if existing_id is not None and existing_id in self._projects:
             workspace = self._projects[existing_id]
+            changed = False
+            if name is not None and name.strip() and name.strip() != workspace.name:
+                workspace.name = name.strip()
+                changed = True
             existing_keys = {_folder_key(path) for path in workspace.folders}
             for candidate in ordered_folders:
                 candidate_key = _folder_key(candidate)
                 if candidate_key not in existing_keys:
                     workspace.folders.append(candidate)
                     existing_keys.add(candidate_key)
+                    changed = True
+            if changed:
+                self._save_desktop_state()
             return workspace
 
         workspace_id = f"proj_{uuid4().hex[:10]}"
-        name = Path(primary).name or primary
+        resolved_name = name.strip() if name and name.strip() else (Path(primary).name or primary)
         workspace = ProjectWorkspace(
             id=workspace_id,
-            name=name,
+            name=resolved_name,
             folders=ordered_folders,
         )
         self._projects[workspace_id] = workspace
@@ -463,15 +471,124 @@ class DesktopBackendController:
         self._save_desktop_state()
         return workspace
 
-    def remove_project(self, folder: str | Path) -> bool:
-        """Remove a project workspace by primary folder path and persist state."""
-        primary_key = _folder_key(_normalize_folder_path(folder))
-        ws_id = self._project_by_primary.pop(primary_key, None)
-        if ws_id is None:
-            return False
-        self._projects.pop(ws_id, None)
+    def get_project(self, project_id_or_cwd: str | Path) -> ProjectWorkspace | None:
+        """Look up a project workspace by ID, primary folder, or any attached folder."""
+        raw = str(project_id_or_cwd)
+        if raw in self._projects:
+            return self._projects[raw]
+        key = _folder_key(_normalize_folder_path(raw))
+        ws_id = self._project_by_primary.get(key)
+        if ws_id is not None and ws_id in self._projects:
+            return self._projects[ws_id]
+        for workspace in self._projects.values():
+            if any(_folder_key(f) == key for f in workspace.folders):
+                return workspace
+        return None
+
+    def rename_project(
+        self,
+        project_id_or_cwd: str | Path,
+        new_name: str,
+    ) -> ProjectWorkspace | None:
+        """Rename an existing project workspace and persist state."""
+        cleaned = new_name.strip()
+        if not cleaned:
+            return None
+        workspace = self.get_project(project_id_or_cwd)
+        if workspace is None:
+            return None
+        workspace.name = cleaned
+        self._save_desktop_state()
+        return workspace
+
+    def add_project_folder(
+        self,
+        project_id_or_cwd: str | Path,
+        extra_folder: str | Path,
+    ) -> ProjectWorkspace | None:
+        """Attach an additional folder to an existing project workspace and persist state."""
+        workspace = self.get_project(project_id_or_cwd)
+        if workspace is None:
+            return None
+        normalized = _normalize_folder_path(extra_folder)
+        target_key = _folder_key(normalized)
+        if not any(_folder_key(f) == target_key for f in workspace.folders):
+            workspace.folders.append(normalized)
+            self._save_desktop_state()
+        return workspace
+
+    def remove_project_folder(
+        self,
+        project_id_or_cwd: str | Path,
+        folder: str | Path,
+    ) -> ProjectWorkspace | None:
+        """Remove a folder from a multi-folder project (keeps at least 1 folder)."""
+        workspace = self.get_project(project_id_or_cwd)
+        if workspace is None or len(workspace.folders) <= 1:
+            return None
+        target_key = _folder_key(_normalize_folder_path(folder))
+        remaining = [f for f in workspace.folders if _folder_key(f) != target_key]
+        if len(remaining) == len(workspace.folders) or not remaining:
+            return None
+        return self.update_project(workspace.id, name=workspace.name, folders=remaining)
+
+    def update_project(
+        self,
+        project_id_or_cwd: str | Path,
+        *,
+        name: str,
+        folders: Sequence[str | Path],
+    ) -> ProjectWorkspace | None:
+        """Update a project's display name and folder list atomically and persist state."""
+        workspace = self.get_project(project_id_or_cwd)
+        if workspace is None:
+            return None
+
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for folder in folders:
+            norm = _normalize_folder_path(folder)
+            key = _folder_key(norm)
+            if key not in seen:
+                seen.add(key)
+                deduped.append(norm)
+        if not deduped:
+            return None
+
+        old_primary = workspace.primary_folder
+        old_primary_key = _folder_key(old_primary) if old_primary else None
+        new_primary = deduped[0]
+        new_primary_key = _folder_key(new_primary)
+
+        if old_primary_key and self._project_by_primary.get(old_primary_key) == workspace.id:
+            self._project_by_primary.pop(old_primary_key, None)
+        self._project_by_primary[new_primary_key] = workspace.id
+
+        workspace.name = name.strip() or Path(new_primary).name or new_primary
+        workspace.folders = deduped
+
         if (
             self._selected_project_cwd is not None
+            and old_primary_key is not None
+            and _folder_key(self._selected_project_cwd) == old_primary_key
+        ):
+            self._selected_project_cwd = new_primary
+
+        self._save_desktop_state()
+        return workspace
+
+    def remove_project(self, project_id_or_cwd: str | Path) -> bool:
+        """Remove a project workspace by ID or folder path and persist state."""
+        workspace = self.get_project(project_id_or_cwd)
+        if workspace is None:
+            return False
+        primary_key = _folder_key(workspace.primary_folder) if workspace.primary_folder else None
+        if primary_key is not None and self._project_by_primary.get(primary_key) == workspace.id:
+            self._project_by_primary.pop(primary_key, None)
+        self._projects.pop(workspace.id, None)
+        if (
+            self._selected_project_cwd is not None
+            and primary_key is not None
             and _folder_key(self._selected_project_cwd) == primary_key
         ):
             remaining = list(self._projects.values())

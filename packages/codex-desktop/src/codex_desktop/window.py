@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 
 from codex_core import delete_api_key, save_api_key
 from codex_desktop.controller import DesktopBackendController
-from codex_desktop.state import ThreadRunState, ThreadUiModel
+from codex_desktop.state import ProjectWorkspace, ThreadRunState, ThreadUiModel
 from codex_desktop.theme import ThemeName, get_stylesheet
 from codex_desktop.widgets import (
     ChatPanelWidget,
@@ -342,6 +342,9 @@ class CodexMainWindow(QMainWindow):
         self._theme_button.clicked.connect(self.toggle_theme)
 
         self._sidebar.project_added.connect(self._on_project_added)
+        self._sidebar.project_created.connect(self._on_project_created)
+        self._sidebar.project_updated.connect(self._on_project_updated)
+        self._sidebar.project_folder_added.connect(self._on_project_folder_added)
         self._sidebar.project_selected.connect(self._on_project_selected)
         self._sidebar.project_removed.connect(self._on_project_removed)
         self._sidebar.show_all_changed.connect(self._on_show_all_changed)
@@ -620,8 +623,49 @@ class CodexMainWindow(QMainWindow):
 
     def _on_project_added(self, folder: str) -> None:
         workspace = self._controller.add_project(folder)
+        self._activate_project_workspace(workspace, status_prefix="Opened project")
+
+    def _on_project_created(self, name: str, folders: list[str]) -> None:
+        if not folders:
+            return
+        workspace = self._controller.add_project(
+            folders[0],
+            name=name,
+            extra_folders=list(folders[1:]),
+        )
+        self._activate_project_workspace(workspace, status_prefix="Created project")
+
+    def _on_project_updated(self, project_id: str, name: str, folders: list[str]) -> None:
+        workspace = self._controller.update_project(project_id, name=name, folders=list(folders))
+        if workspace is None:
+            return
         self._sidebar.set_projects(self._controller.list_projects())
-        self._sidebar.select_project(workspace.primary_folder)
+        self._sidebar.select_project(workspace.id)
+        self._chat_panel.set_workspace_cwd(workspace.primary_folder)
+        self._refresh_sidebar_threads()
+        folder_note = f" ({len(workspace.folders)} folders)" if len(workspace.folders) > 1 else ""
+        self._status_message.setText(f"Updated project: {workspace.name}{folder_note}")
+
+    def _on_project_folder_added(self, project_id: str, folder: str) -> None:
+        workspace = self._controller.add_project_folder(project_id, folder)
+        if workspace is None:
+            return
+        self._sidebar.set_projects(self._controller.list_projects())
+        self._sidebar.select_project(workspace.id)
+        self._refresh_sidebar_threads()
+        self._status_message.setText(
+            f"Added folder '{Path(folder).name or folder}' to {workspace.name} "
+            f"({len(workspace.folders)} folders)"
+        )
+
+    def _activate_project_workspace(
+        self,
+        workspace: ProjectWorkspace,
+        *,
+        status_prefix: str,
+    ) -> None:
+        self._sidebar.set_projects(self._controller.list_projects())
+        self._sidebar.select_project(workspace.id)
         self._chat_panel.set_workspace_cwd(workspace.primary_folder)
         self._refresh_sidebar_threads()
         visible_ids = self._visible_thread_ids()
@@ -631,7 +675,7 @@ class CodexMainWindow(QMainWindow):
             self._active_thread_id = None
             self._chat_panel.clear_conversation()
             self._chat_panel.set_activity("idle")
-        self._status_message.setText(f"Opened project: {workspace.name}")
+        self._status_message.setText(f"{status_prefix}: {workspace.name}")
 
     def _on_project_selected(self, folder: str) -> None:
         self._controller.set_selected_project(folder)
@@ -846,10 +890,19 @@ class CodexMainWindow(QMainWindow):
     def _visible_thread_ids(self) -> list[str]:
         if self._sidebar.show_all_chats:
             return [tid for tid in self._thread_order if self._controller.get_thread_model(tid)]
+        selected_project = self._sidebar.selected_project()
         selected_cwd = self._sidebar.selected_project_cwd()
-        if not selected_cwd:
+        if selected_project is None and not selected_cwd:
             return [tid for tid in self._thread_order if self._controller.get_thread_model(tid)]
-        norm_selected = os.path.normcase(str(Path(selected_cwd).expanduser().resolve(strict=False)))
+        project_folders = (
+            list(selected_project.folders)
+            if selected_project is not None and selected_project.folders
+            else ([selected_cwd] if selected_cwd else [])
+        )
+        norm_folders = {
+            os.path.normcase(str(Path(f).expanduser().resolve(strict=False)))
+            for f in project_folders
+        }
         visible: list[str] = []
         for tid in self._thread_order:
             model = self._controller.get_thread_model(tid)
@@ -858,7 +911,7 @@ class CodexMainWindow(QMainWindow):
             model_norm = os.path.normcase(
                 str(Path(model.thread.cwd).expanduser().resolve(strict=False))
             )
-            if model_norm == norm_selected:
+            if model_norm in norm_folders:
                 visible.append(tid)
         return visible
 

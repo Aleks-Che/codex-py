@@ -440,6 +440,43 @@ QPushButton#regenerateButton:hover {{
     border-color: {p.border_strong};
 }}
 
+QPushButton#projectActionButton {{
+    background-color: {p.bg_elevated};
+    color: {p.fg_secondary};
+    border: 1px solid {p.border_subtle};
+    border-radius: 5px;
+    padding: 3px 8px;
+    font-size: 11px;
+    font-weight: 500;
+}}
+
+QPushButton#projectActionButton:hover {{
+    background-color: {p.bg_hover};
+    border-color: {p.border_strong};
+    color: {p.fg_primary};
+}}
+
+QPushButton#projectDeleteButton {{
+    background-color: transparent;
+    color: {p.status_error_fg};
+    border: 1px solid {p.border_subtle};
+    border-radius: 5px;
+    padding: 3px 8px;
+    font-size: 11px;
+    font-weight: 500;
+}}
+
+QPushButton#projectDeleteButton:hover {{
+    background-color: {p.status_error_bg};
+    border-color: {p.status_error_fg};
+}}
+
+QPushButton#projectDeleteButton:disabled {{
+    color: {p.fg_muted};
+    border-color: {p.border_subtle};
+    background-color: transparent;
+}}
+
 QPushButton#yoloToggle {{
     background-color: {p.bg_elevated};
     color: {p.fg_secondary};
