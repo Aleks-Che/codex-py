@@ -76,6 +76,8 @@ class CodexConfig(BaseModel):
     model_reasoning_effort: ReasoningEffort = ReasoningEffort.MEDIUM
     model_context_window: int = 128_000
     compact_threshold_ratio: float = 0.70
+    max_turn_iterations: int = Field(default=64, ge=1)
+    unlimited_turn_iterations: bool = False
 
     execution_trust_mode: ExecutionTrustMode = ExecutionTrustMode.TRUSTED_LOCAL_DEV
     approval_policy: ApprovalPolicy = ApprovalPolicy.ON_REQUEST

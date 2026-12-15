@@ -10,6 +10,7 @@ from pathlib import Path
 # across Windows, macOS, and Linux CI without requiring Xvfb or a desktop display.
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import pytest
 from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import QApplication
 
@@ -188,8 +189,12 @@ def test_native_diff_viewer_highlighting_and_inline_comment() -> None:
         app.processEvents()
 
 
-async def test_desktop_controller_parallel_threads_and_approvals(tmp_path: Path) -> None:
+async def test_desktop_controller_parallel_threads_and_approvals(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """DesktopBackendController runs 3 parallel threads cleanly and resolves ACCEPT/DECLINE."""
+    monkeypatch.setenv("CODEX_PY_HOME", str(tmp_path / "codex_home"))
     # Part 1: 3 parallel threads with concurrent interleaved streaming turns.
     ws_a = tmp_path / "ws_a"
     ws_b = tmp_path / "ws_b"
@@ -374,8 +379,12 @@ async def test_desktop_controller_parallel_threads_and_approvals(tmp_path: Path)
         assert len(declined_items) == 1
 
 
-def test_main_window_offscreen_smoke(tmp_path: Path) -> None:
+def test_main_window_offscreen_smoke(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """CodexMainWindow initializes 3 panes, toggles themes, wires diff comments, and closes."""
+    monkeypatch.setenv("CODEX_PY_HOME", str(tmp_path / "codex_home"))
     app = _ensure_qapp()
 
     project_a = tmp_path / "project_a"

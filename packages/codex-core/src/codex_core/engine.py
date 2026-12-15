@@ -67,7 +67,7 @@ EventCallback = Callable[[ProtocolEvent], Awaitable[None]]
 ProviderFactory = Callable[[str, CodexConfig], ModelProvider]
 ToolThreadItem = CommandExecutionItem | FileChangeItem | FunctionCallOutputItem
 
-_MAX_TURN_ITERATIONS = 8
+_DEFAULT_MAX_TURN_ITERATIONS = 64
 _DECLINED_TOOL_OUTPUT = "Tool execution declined by approval policy."
 _PLAN_MODE_INSTRUCTION = (
     "You are in strict read-only PLAN MODE. Inspect the codebase and output a "
@@ -1756,13 +1756,21 @@ class CodexEngine:
                     if not self._tools.is_mutating(str(schema.get("name", "")))
                 ]
 
-            max_iterations = (
-                _MAX_TURN_ITERATIONS * effective_max_goal_rounds
-                if goal_mode_active
-                else _MAX_TURN_ITERATIONS
-            )
+            if cfg.unlimited_turn_iterations:
+                max_iterations: int | None = None
+            else:
+                base_limit = max(1, cfg.max_turn_iterations or _DEFAULT_MAX_TURN_ITERATIONS)
+                max_iterations = (
+                    base_limit * effective_max_goal_rounds if goal_mode_active else base_limit
+                )
 
-            for _iteration in range(max_iterations):
+            iteration = 0
+            hit_iteration_limit = False
+            while True:
+                if max_iterations is not None and iteration >= max_iterations:
+                    hit_iteration_limit = True
+                    break
+                iteration += 1
                 if self._compactor.should_compact(messages, cfg):
                     compacted_messages, compaction_item = await self._compactor.compact(messages)
                     messages[:] = compacted_messages
@@ -2014,6 +2022,40 @@ class CodexEngine:
                     messages=messages,
                     on_event=on_event,
                 )
+
+            if hit_iteration_limit and max_iterations is not None:
+                limit_notice = (
+                    f"Reached the configured turn step limit ({max_iterations} steps). "
+                    "You can increase this limit or enable 'Unlimited' in Settings -> "
+                    "General Defaults, or send 'continue' to keep going."
+                )
+                notice_item = AgentMessageItem(
+                    text=limit_notice,
+                    status=ItemStatus.IN_PROGRESS,
+                    phase="final_answer",
+                )
+                await self._emit(
+                    thread,
+                    ItemStartedEvent(
+                        thread_id=thread.id,
+                        turn_id=turn.id,
+                        item=notice_item.model_copy(deep=True),
+                    ),
+                    on_event=on_event,
+                )
+                notice_item.status = ItemStatus.COMPLETED
+                turn.items.append(notice_item)
+                await self._emit(
+                    thread,
+                    ItemCompletedEvent(
+                        thread_id=thread.id,
+                        turn_id=turn.id,
+                        item=notice_item.model_copy(deep=True),
+                    ),
+                    on_event=on_event,
+                )
+                messages.append({"role": "assistant", "content": limit_notice})
+                final_response = limit_notice
 
             if output_schema is not None:
                 _validate_output_schema(final_response, output_schema)

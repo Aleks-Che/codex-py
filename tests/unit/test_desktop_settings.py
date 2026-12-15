@@ -16,6 +16,7 @@ from codex_core import (
     CodexEngine,
     FakeModelProvider,
     JsonlRolloutStore,
+    ModelChunk,
     ProviderProbeResult,
     SqliteThreadIndex,
     load_config,
@@ -24,10 +25,12 @@ from codex_desktop.controller import DesktopBackendController
 from codex_desktop.widgets.settings_dialog import PROVIDER_PRESETS, SettingsDialog
 from codex_desktop.window import CodexMainWindow
 from codex_protocol import (
+    AgentMessageItem,
     ApprovalPolicy,
     CodexConfig,
     ModelProviderConfig,
     ReasoningEffort,
+    TextInput,
     WireApi,
 )
 
@@ -167,6 +170,14 @@ async def test_settings_dialog_add_preset_probe_and_accept(
         assert high_idx >= 0
         dialog.reasoning_effort_combo.setCurrentIndex(high_idx)
         dialog.context_window_spin.setValue(200_000)
+        assert dialog.max_turn_iterations_spin.value() == 64
+        assert dialog.unlimited_iterations_checkbox.isChecked() is False
+        assert dialog.max_turn_iterations_spin.isEnabled() is True
+
+        dialog.max_turn_iterations_spin.setValue(120)
+        dialog.unlimited_iterations_checkbox.setChecked(True)
+        app.processEvents()
+        assert dialog.max_turn_iterations_spin.isEnabled() is False
 
         # Accept dialog (Save button).
         dialog.button_box.accepted.emit()
@@ -188,6 +199,8 @@ async def test_settings_dialog_add_preset_probe_and_accept(
         assert result_cfg.approval_policy is ApprovalPolicy.NEVER
         assert result_cfg.model_reasoning_effort is ReasoningEffort.HIGH
         assert result_cfg.model_context_window == 200_000
+        assert result_cfg.max_turn_iterations == 120
+        assert result_cfg.unlimited_turn_iterations is True
 
         assert dialog.pending_api_keys() == {"openrouter": "sk-or-test-secret-123"}
         assert dialog.cleared_api_keys() == set()
@@ -262,6 +275,8 @@ async def test_main_window_settings_save_persists_and_live_reloads(
         updated_cfg.model_provider = "openrouter"
         updated_cfg.model = "qwen3-coder:30b"
         updated_cfg.model_context_window = 256_000
+        updated_cfg.max_turn_iterations = 150
+        updated_cfg.unlimited_turn_iterations = True
 
         await window.apply_settings(
             updated_cfg,
@@ -283,6 +298,8 @@ async def test_main_window_settings_save_persists_and_live_reloads(
         reloaded = load_config(cwd=workspace, home=codex_home).config
         assert reloaded.model_provider == "openrouter"
         assert reloaded.model == "qwen3-coder:30b"
+        assert reloaded.max_turn_iterations == 150
+        assert reloaded.unlimited_turn_iterations is True
         assert "openrouter" in reloaded.model_providers
 
         # 2. API key stored in OS keyring under provider display name.
@@ -364,3 +381,62 @@ def test_open_settings_dialog_button_triggers_save_flow(
     finally:
         window.close()
         app.processEvents()
+
+
+async def test_engine_respects_turn_step_limit_and_unlimited_mode(tmp_path: Path) -> None:
+    """Engine reports when hitting max_turn_iterations and runs freely when unlimited."""
+    # 1. Limited mode (max_turn_iterations=2): stops after 2 rounds with an explicit notice
+    limited_script = [
+        [
+            ModelChunk(
+                tool_calls=[
+                    {"id": f"call_lim_{i}", "name": "list_dir", "arguments": {"path": "."}}
+                ],
+                finish_reason="tool_calls",
+            )
+        ]
+        for i in range(4)
+    ]
+    limited_engine = CodexEngine(
+        provider=FakeModelProvider(scripted_responses=limited_script),
+        store=JsonlRolloutStore(sessions_dir=tmp_path / "sessions_limited"),
+        config=CodexConfig(max_turn_iterations=2, unlimited_turn_iterations=False),
+    )
+    t_lim = await limited_engine.start_thread(cwd=str(tmp_path), provider="fake", model="m1")
+    turn_lim = await limited_engine.run_turn(
+        thread_id=t_lim.id,
+        inputs=[TextInput(text="Do many steps")],
+    )
+    agent_msgs = [it for it in turn_lim.items if isinstance(it, AgentMessageItem)]
+    assert len(agent_msgs) == 1
+    assert "step limit (2 steps)" in agent_msgs[0].text
+
+    # 2. Unlimited mode: runs 12 tool-call rounds (> old hardcoded limit of 8)
+    unlimited_script = [
+        [
+            ModelChunk(
+                tool_calls=[
+                    {"id": f"call_u_{i}", "name": "list_dir", "arguments": {"path": "."}}
+                ],
+                finish_reason="tool_calls",
+            )
+        ]
+        for i in range(12)
+    ] + [[ModelChunk(text_delta="Finished all 12 steps!", finish_reason="stop")]]
+    unlimited_engine = CodexEngine(
+        provider=FakeModelProvider(scripted_responses=unlimited_script),
+        store=JsonlRolloutStore(sessions_dir=tmp_path / "sessions_unlimited"),
+        config=CodexConfig(max_turn_iterations=2, unlimited_turn_iterations=True),
+    )
+    t_unlim = await unlimited_engine.start_thread(cwd=str(tmp_path), provider="fake", model="m1")
+    turn_unlim = await unlimited_engine.run_turn(
+        thread_id=t_unlim.id,
+        inputs=[TextInput(text="Run 12 steps")],
+    )
+    final_msgs = [
+        it
+        for it in turn_unlim.items
+        if isinstance(it, AgentMessageItem) and it.phase == "final_answer"
+    ]
+    assert len(final_msgs) == 1
+    assert final_msgs[0].text == "Finished all 12 steps!"

@@ -442,6 +442,23 @@ class SettingsDialog(QDialog):
         self.context_window_spin.setSuffix(" tokens")
         form.addRow("Context Window:", self.context_window_spin)
 
+        limit_row = QHBoxLayout()
+        limit_row.setSpacing(10)
+        self.max_turn_iterations_spin = QSpinBox(tab)
+        self.max_turn_iterations_spin.setObjectName("maxTurnIterationsSpin")
+        self.max_turn_iterations_spin.setRange(1, 10_000)
+        self.max_turn_iterations_spin.setSingleStep(10)
+        self.max_turn_iterations_spin.setSuffix(" steps")
+        limit_row.addWidget(self.max_turn_iterations_spin, stretch=1)
+
+        self.unlimited_iterations_checkbox = QCheckBox("Unlimited (без лимита)", tab)
+        self.unlimited_iterations_checkbox.setObjectName("unlimitedIterationsCheckbox")
+        self.unlimited_iterations_checkbox.setToolTip(
+            "Allow the agent to run as many tool-call steps as needed until finished or stopped"
+        )
+        limit_row.addWidget(self.unlimited_iterations_checkbox)
+        form.addRow("Turn Step Limit:", limit_row)
+
         outer.addLayout(form)
         outer.addStretch(1)
         return tab
@@ -475,6 +492,7 @@ class SettingsDialog(QDialog):
 
         self.test_connection_button.clicked.connect(self._on_test_connection_clicked)
         self.use_default_model_button.clicked.connect(self._on_use_default_model_clicked)
+        self.unlimited_iterations_checkbox.toggled.connect(self._on_unlimited_iterations_toggled)
 
         self.button_box.accepted.connect(self._on_save_clicked)
         self.button_box.rejected.connect(self.reject)
@@ -627,6 +645,8 @@ class SettingsDialog(QDialog):
             updated.model_reasoning_effort = ReasoningEffort(raw_effort)
 
         updated.model_context_window = int(self.context_window_spin.value())
+        updated.max_turn_iterations = int(self.max_turn_iterations_spin.value())
+        updated.unlimited_turn_iterations = self.unlimited_iterations_checkbox.isChecked()
         return CodexConfig.model_validate(updated.model_dump(mode="json"))
 
     def pending_api_keys(self) -> dict[str, str]:
@@ -744,6 +764,13 @@ class SettingsDialog(QDialog):
             self.reasoning_effort_combo.setCurrentIndex(effort_idx)
 
         self.context_window_spin.setValue(self._original_config.model_context_window)
+        self.max_turn_iterations_spin.setValue(self._original_config.max_turn_iterations)
+        unlimited = bool(self._original_config.unlimited_turn_iterations)
+        self.unlimited_iterations_checkbox.setChecked(unlimited)
+        self.max_turn_iterations_spin.setEnabled(not unlimited)
+
+    def _on_unlimited_iterations_toggled(self, checked: bool) -> None:
+        self.max_turn_iterations_spin.setEnabled(not checked)
 
     def _refresh_default_model_combo_options(self, *, initial_model: str | None = None) -> None:
         current_text = (

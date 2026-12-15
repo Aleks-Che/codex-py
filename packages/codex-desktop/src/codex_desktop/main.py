@@ -5,12 +5,53 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import logging
 import sys
 from collections.abc import Sequence
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
+from codex_core import get_codex_home
 from codex_desktop.theme import ThemeName
+
+logger = logging.getLogger("codex_desktop")
+
+
+def _configure_desktop_logging() -> Path:
+    """Write desktop diagnostics and uncaught exceptions to ``<codex_home>/desktop.log``."""
+    log_dir = get_codex_home()
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / "desktop.log"
+
+    root_logger = logging.getLogger()
+    if not any(
+        isinstance(h, RotatingFileHandler) and Path(h.baseFilename) == log_path.resolve()
+        for h in root_logger.handlers
+    ):
+        handler = RotatingFileHandler(
+            log_path,
+            maxBytes=2 * 1024 * 1024,
+            backupCount=2,
+            encoding="utf-8",
+        )
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+        )
+        root_logger.addHandler(handler)
+        if root_logger.level == logging.NOTSET or root_logger.level > logging.INFO:
+            root_logger.setLevel(logging.INFO)
+
+    def _excepthook(
+        exc_type: type[BaseException],
+        exc_value: BaseException,
+        exc_tb: Any,
+    ) -> None:
+        logger.error("Uncaught exception in desktop app", exc_info=(exc_type, exc_value, exc_tb))
+        sys.__excepthook__(exc_type, exc_value, exc_tb)
+
+    sys.excepthook = _excepthook
+    return log_path
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -83,7 +124,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         app.setOrganizationName("codex-py")
         created_app = True
 
-    controller = DesktopBackendController(use_websocket=bool(args.websocket))
+    if not args.smoke_exit:
+        _configure_desktop_logging()
+
+    controller = DesktopBackendController(
+        use_websocket=bool(args.websocket),
+        persist_state=not args.smoke_exit,
+    )
     window = CodexMainWindow(
         controller=controller,
         provider=args.provider,
@@ -105,6 +152,19 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     loop = qasync.QEventLoop(app)
     asyncio.set_event_loop(loop)
+
+    def _asyncio_exception_handler(
+        _loop: asyncio.AbstractEventLoop,
+        context: dict[str, Any],
+    ) -> None:
+        exc = context.get("exception")
+        msg = context.get("message", "Unhandled asyncio exception")
+        if exc is not None:
+            logger.error("Asyncio error: %s", msg, exc_info=exc)
+        else:
+            logger.error("Asyncio error: %s", msg)
+
+    loop.set_exception_handler(_asyncio_exception_handler)
 
     app_close_event = asyncio.Event()
     app.aboutToQuit.connect(app_close_event.set)

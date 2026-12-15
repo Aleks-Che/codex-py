@@ -145,7 +145,7 @@ async def test_controller_updates_activity_text_and_captures_turn_error(tmp_path
     engine = CodexEngine(provider=_FailingProvider(), store=store)
     seen_activities: list[str] = []
 
-    controller = DesktopBackendController(engine=engine)
+    controller = DesktopBackendController(engine=engine, persist_state=False)
 
     def _record_activity(tid: str) -> None:
         m = controller.get_thread_model(tid)
