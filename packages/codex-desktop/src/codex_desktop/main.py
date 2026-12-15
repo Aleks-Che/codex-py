@@ -111,8 +111,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     async def _run_app() -> None:
         try:
+            window.showNormal()
+            window.raise_()
+            window.activateWindow()
+            if sys.platform == "win32":
+                import ctypes
+
+                with contextlib.suppress(Exception):
+                    ctypes.windll.user32.ShowWindow(int(window.winId()), 1)  # SW_SHOWNORMAL
+                    ctypes.windll.user32.SetForegroundWindow(int(window.winId()))
             await window.start_backend()
-            window.show()
             await app_close_event.wait()
         finally:
             await window.shutdown_backend()
