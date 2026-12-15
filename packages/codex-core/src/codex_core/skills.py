@@ -1,0 +1,404 @@
+"""SKILL.md discovery, progressive disclosure indexing, and on-demand body loading."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+from codex_core.compaction import estimate_tokens
+from codex_core.config_loader import _iter_dirs_from_root_to_cwd, find_project_root
+from codex_core.paths import get_codex_home
+
+logger = logging.getLogger(__name__)
+
+SkillScope = Literal["project", "user", "plugin"]
+
+SKILL_FILENAME = "SKILL.md"
+_KEY_VALUE_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$")
+_BLOCK_SCALAR_RE = re.compile(r"^([>|])[0-9]*[-+]?$")
+
+
+@dataclass(slots=True)
+class SkillMetadata:
+    """Lightweight metadata loaded from a ``SKILL.md`` YAML frontmatter header."""
+
+    name: str
+    description: str
+    path: Path
+    scope: SkillScope
+
+
+@dataclass(slots=True)
+class LoadedSkill:
+    """Full skill instructions loaded on demand along with optional resource directories."""
+
+    metadata: SkillMetadata
+    body: str
+    scripts_dir: Path | None
+    references_dir: Path | None
+
+
+def _unquote_yaml_scalar(raw: str) -> str:
+    value = raw.strip()
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        try:
+            decoded = json.loads(value)
+            if isinstance(decoded, str):
+                return decoded
+        except json.JSONDecodeError:
+            pass
+        return value[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    if len(value) >= 2 and value[0] == "'" and value[-1] == "'":
+        return value[1:-1].replace("''", "'")
+    return value
+
+
+def _dedent_block(block_lines: list[str]) -> list[str]:
+    non_empty = [line for line in block_lines if line.strip()]
+    if not non_empty:
+        return []
+    min_indent = min(len(line) - len(line.lstrip(" \t")) for line in non_empty)
+    return [line[min_indent:] if len(line) >= min_indent else "" for line in block_lines]
+
+
+def _fold_block(block_lines: list[str]) -> str:
+    dedented = _dedent_block(block_lines)
+    out_parts: list[str] = []
+    current_para: list[str] = []
+    pending_blanks = 0
+
+    for line in dedented:
+        stripped = line.strip()
+        if not stripped:
+            if current_para:
+                out_parts.append(" ".join(current_para))
+                current_para = []
+            if out_parts:
+                pending_blanks += 1
+        else:
+            if pending_blanks > 0:
+                out_parts.append("\n" * pending_blanks)
+                pending_blanks = 0
+            current_para.append(stripped)
+
+    if current_para:
+        out_parts.append(" ".join(current_para))
+    return "".join(out_parts).strip()
+
+
+def _literal_block(block_lines: list[str]) -> str:
+    dedented = _dedent_block(block_lines)
+    return "\n".join(line.rstrip() for line in dedented).strip()
+
+
+def _parse_frontmatter_mapping(fm_lines: Sequence[str]) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    idx = 0
+    total = len(fm_lines)
+
+    while idx < total:
+        line = fm_lines[idx]
+        idx += 1
+
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if line[0] in (" ", "\t"):
+            # Indented line belonging to an ignored/nested structure.
+            continue
+
+        match = _KEY_VALUE_RE.match(line)
+        if not match:
+            continue
+
+        key = match.group(1)
+        raw_val = match.group(2).strip()
+
+        block_match = _BLOCK_SCALAR_RE.match(raw_val)
+        if block_match:
+            style = block_match.group(1)
+            block_lines: list[str] = []
+            while idx < total:
+                next_line = fm_lines[idx]
+                if not next_line.strip() or next_line[0] in (" ", "\t"):
+                    block_lines.append(next_line)
+                    idx += 1
+                else:
+                    break
+            fields[key] = _fold_block(block_lines) if style == ">" else _literal_block(block_lines)
+            continue
+
+        if raw_val == "":
+            # Collect optional indented continuation lines (plain folded scalar or nested block).
+            cont_lines: list[str] = []
+            while idx < total:
+                next_line = fm_lines[idx]
+                if not next_line.strip() or next_line[0] in (" ", "\t"):
+                    cont_lines.append(next_line)
+                    idx += 1
+                else:
+                    break
+            # Treat indented continuation lines as folded text only if they are plain scalars.
+            non_empty = [c.strip() for c in cont_lines if c.strip()]
+            if non_empty and not any(c.startswith("- ") for c in non_empty):
+                fields[key] = _fold_block(cont_lines)
+            else:
+                fields[key] = ""
+            continue
+
+        value = _unquote_yaml_scalar(raw_val)
+        # Support folded plain multiline continuation lines for unquoted scalars.
+        is_quoted = len(raw_val) >= 2 and (
+            (raw_val[0] == '"' and raw_val[-1] == '"')
+            or (raw_val[0] == "'" and raw_val[-1] == "'")
+        )
+        if not is_quoted:
+            extra_lines: list[str] = []
+            while idx < total:
+                next_line = fm_lines[idx]
+                if next_line and next_line[0] in (" ", "\t") and next_line.strip():
+                    extra_lines.append(next_line.strip())
+                    idx += 1
+                else:
+                    break
+            if extra_lines:
+                value = " ".join([value, *extra_lines])
+
+        fields[key] = value
+
+    return fields
+
+
+def _read_frontmatter_lines(path: Path) -> list[str]:
+    """Read ONLY the YAML frontmatter lines from ``path`` without loading the body."""
+    with path.open("r", encoding="utf-8-sig") as handle:
+        first_line = handle.readline()
+        if not first_line or first_line.strip() != "---":
+            raise ValueError(f"Skill file {path} is missing YAML frontmatter delimiter '---'")
+
+        fm_lines: list[str] = []
+        for line in handle:
+            if line.strip() in ("---", "..."):
+                return fm_lines
+            fm_lines.append(line.rstrip("\r\n"))
+
+    raise ValueError(f"Skill file {path} has unterminated YAML frontmatter")
+
+
+def parse_skill_frontmatter(path: Path) -> tuple[str, str]:
+    """Parse ``name`` and ``description`` from a ``SKILL.md`` YAML frontmatter header.
+
+    Reads only the frontmatter block from disk (progressive disclosure) using Python's
+    standard library. Supports single-line quoted/unquoted values as well as folded
+    (``>``) and literal (``|``) multiline scalars.
+
+    Raises ``ValueError`` if frontmatter is missing/unterminated or if ``name`` or
+    ``description`` is missing or empty.
+    """
+    fm_lines = _read_frontmatter_lines(path)
+    fields = _parse_frontmatter_mapping(fm_lines)
+    name = fields.get("name", "").strip()
+    description = fields.get("description", "").strip()
+    if not name or not description:
+        raise ValueError(
+            f"Skill frontmatter in {path} must define non-empty 'name' and 'description'"
+        )
+    return name, description
+
+
+def _iter_skill_files(skills_root: Path) -> list[Path]:
+    """Yield candidate ``SKILL.md`` files under ``skills_root`` in deterministic order."""
+    if not skills_root.is_dir():
+        return []
+
+    found: list[Path] = []
+    direct = skills_root / SKILL_FILENAME
+    if direct.is_file():
+        found.append(direct.resolve())
+
+    for entry in sorted(skills_root.iterdir(), key=lambda p: p.name):
+        if entry.is_dir():
+            candidate = entry / SKILL_FILENAME
+            if candidate.is_file():
+                found.append(candidate.resolve())
+    return found
+
+
+def discover_skills(
+    *,
+    cwd: Path,
+    home: Path | None = None,
+    root_markers: Sequence[str] = (".git",),
+    extra_dirs: Sequence[tuple[Path, SkillScope]] = (),
+) -> list[SkillMetadata]:
+    """Discover ``SKILL.md`` metadata with progressive disclosure and scope precedence.
+
+    Scans:
+      1. Plugin directories from ``extra_dirs`` (lowest precedence)
+      2. User skills in ``<home>/skills/*/SKILL.md`` and user ``extra_dirs``
+      3. Project skills in ``<dir>/.agents/skills/*/SKILL.md`` walking from project root
+         down to ``cwd`` (closer directory overrides parent), plus project ``extra_dirs``
+
+    Deduplicates by ``name`` (higher-precedence / closer project skill wins) and reads
+    ONLY frontmatter headers without loading or caching skill bodies.
+    """
+    resolved_cwd = cwd.resolve()
+    resolved_home = (home or get_codex_home()).resolve()
+    project_root = find_project_root(resolved_cwd, root_markers)
+
+    scan_sources: list[tuple[Path, SkillScope]] = []
+
+    # 1. Plugin extra dirs (lowest precedence)
+    for directory, scope in extra_dirs:
+        if scope == "plugin":
+            scan_sources.append((directory.resolve(), "plugin"))
+
+    # 2. User skills (<home>/skills and user extra dirs)
+    scan_sources.append((resolved_home / "skills", "user"))
+    for directory, scope in extra_dirs:
+        if scope == "user":
+            scan_sources.append((directory.resolve(), "user"))
+
+    # 3. Project skills (project_root -> cwd so closer overrides farther, then project extra dirs)
+    for directory in _iter_dirs_from_root_to_cwd(project_root, resolved_cwd):
+        scan_sources.append((directory / ".agents" / "skills", "project"))
+    for directory, scope in extra_dirs:
+        if scope == "project":
+            scan_sources.append((directory.resolve(), "project"))
+
+    by_name: dict[str, SkillMetadata] = {}
+    for skills_root, scope in scan_sources:
+        for skill_file in _iter_skill_files(skills_root):
+            try:
+                name, description = parse_skill_frontmatter(skill_file)
+            except (OSError, ValueError) as exc:
+                logger.warning("Skipping invalid skill %s: %s", skill_file, exc)
+                continue
+            by_name[name] = SkillMetadata(
+                name=name,
+                description=description,
+                path=skill_file,
+                scope=scope,
+            )
+
+    return sorted(by_name.values(), key=lambda s: s.name)
+
+
+def build_skills_index_prompt(
+    skills: Sequence[SkillMetadata],
+    *,
+    max_tokens: int = 2000,
+) -> str:
+    """Build a compact prompt section listing only skill names and descriptions.
+
+    Respects ``max_tokens`` using :func:`codex_core.compaction.estimate_tokens`.
+    """
+    if not skills or max_tokens <= 0:
+        return ""
+
+    header = "# Available Skills\nInvoke explicitly with $<name> or /<name>."
+    if estimate_tokens(header) > max_tokens:
+        header = "# Skills"
+        if estimate_tokens(header) > max_tokens:
+            return ""
+
+    lines: list[str] = [header]
+    included = 0
+
+    for skill in skills:
+        compact_desc = " ".join(skill.description.split())
+        entry = f"- {skill.name}: {compact_desc}"
+        candidate = "\n".join([*lines, entry])
+        if estimate_tokens(candidate) <= max_tokens:
+            lines.append(entry)
+            included += 1
+            continue
+
+        if included == 0:
+            # Fit a truncated description for the first skill if possible.
+            prefix = f"- {skill.name}: "
+            base = "\n".join([*lines, prefix])
+            max_chars = max_tokens * 4
+            avail = max_chars - len(base)
+            if avail >= 4:
+                clipped = compact_desc[: max(0, avail - 3)].rstrip() + "..."
+                truncated_entry = f"{prefix}{clipped}"
+                candidate_trunc = "\n".join([*lines, truncated_entry])
+                if estimate_tokens(candidate_trunc) <= max_tokens:
+                    lines.append(truncated_entry)
+                    included += 1
+        break
+
+    if included == 0:
+        return ""
+
+    omitted = len(skills) - included
+    if omitted > 0:
+        footer = f"... ({omitted} more skills omitted)"
+        with_footer = "\n".join([*lines, footer])
+        if estimate_tokens(with_footer) <= max_tokens:
+            lines.append(footer)
+
+    return "\n".join(lines)
+
+
+def _extract_skill_body(raw_text: str) -> str:
+    """Strip the leading YAML frontmatter block and return the markdown body."""
+    lines = raw_text.splitlines(keepends=True)
+    if not lines or lines[0].strip() != "---":
+        return raw_text.strip()
+
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() in ("---", "..."):
+            return "".join(lines[idx + 1 :]).strip()
+    return raw_text.strip()
+
+
+def load_skill_body(skill: SkillMetadata) -> LoadedSkill:
+    """Read a skill's full markdown body on demand and detect sibling resource directories."""
+    raw = skill.path.read_text(encoding="utf-8-sig")
+    body = _extract_skill_body(raw)
+
+    skill_dir = skill.path.parent
+    scripts_candidate = skill_dir / "scripts"
+    references_candidate = skill_dir / "references"
+
+    return LoadedSkill(
+        metadata=skill,
+        body=body,
+        scripts_dir=scripts_candidate.resolve() if scripts_candidate.is_dir() else None,
+        references_dir=references_candidate.resolve() if references_candidate.is_dir() else None,
+    )
+
+
+def match_skills(prompt: str, skills: Sequence[SkillMetadata]) -> list[SkillMetadata]:
+    """Match explicit ``$skill-name`` or ``/skill-name`` triggers in ``prompt``.
+
+    Returns matched skills deduplicated in order of first mention in ``prompt``.
+    Avoids false positives inside file paths and URLs (e.g. ``/path/to/skill``).
+    """
+    if not prompt or not skills:
+        return []
+
+    first_matches: list[tuple[int, SkillMetadata]] = []
+    for skill in skills:
+        escaped = re.escape(skill.name)
+        pattern = re.compile(
+            rf"(?<![A-Za-z0-9_./:-])(?:\${escaped}(?![A-Za-z0-9_-])|/{escaped}(?![A-Za-z0-9_/-]))"
+        )
+        found = pattern.search(prompt)
+        if found is not None:
+            first_matches.append((found.start(), skill))
+
+    first_matches.sort(key=lambda pair: pair[0])
+    seen: set[str] = set()
+    ordered: list[SkillMetadata] = []
+    for _, skill in first_matches:
+        if skill.name not in seen:
+            seen.add(skill.name)
+            ordered.append(skill)
+    return ordered

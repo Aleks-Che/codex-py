@@ -115,16 +115,21 @@
 
 ---
 
-## Этап 5. Экосистема расширений (поверх верифицированной безопасности)
-1. **MCP Client**: STDIO и Streamable HTTP (`mcp` SDK), allow/deny списки, per-tool approval.
-2. **Skills (`SKILL.md`)**: прогрессивная загрузка (индекс метаданных в префиксе, тело по `/<skill>` или авто-матчу).
-3. **Hooks**: `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PermissionRequest`, `PostToolUse`, `PreCompact`, `Stop` + SHA-256 trust pinning (запуск внутри политики доверия/изоляции).
-4. **Subagents**: `.codex/agents/*.toml`, `spawn_agent` / `wait_agent` / `close_agent` со строгим наследованием ограничений безопасности родителя.
-5. **Plugins**: бандлы `Skills + MCP + Hooks + Subagents`.
+## Этап 5. Экосистема расширений (поверх верифицированной безопасности) *(выполнено)*
+1. **MCP Client** (`mcp_client.py`):
+   - [x] STDIO и Streamable HTTP клиент, allow/deny списки (`disabled_tools` приоритетнее `enabled_tools`), per-tool approval mode, `output_token_limit` и адаптер в `Tool`.
+2. **Skills (`SKILL.md`)** (`skills.py`):
+   - [x] Прогрессивная загрузка (только frontmatter `name`/`description` в индекс с лимитом `max_tokens`, тело и `scripts/`/`references/` по `$skill` или `/<skill>`).
+3. **Hooks** (`hooks.py`):
+   - [x] `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PermissionRequest`, `PostToolUse`, `PreCompact`, `Stop` + fail-closed SHA-256 trust pinning (`HookTrustStore`, `HookTrustError`).
+4. **Subagents** (`subagents.py`):
+   - [x] Роли `.codex/agents/*.toml` (только для trusted-проектов), встроенные роли `default`/`worker`/`explorer`, `SpawnAgentTool`/`WaitAgentTool`/`CloseAgentTool`, строгое наследование ограничений безопасности родителя (`validate_child_security_inheritance`).
+5. **Plugins** (`plugins.py`):
+   - [x] `PluginManager`: локальная установка бандлов `.codex-plugin/plugin.json` (`Skills + MCP + Hooks + Subagents`), `enable`/`disable`, `remove`.
 
 - **Измеримый DoD**:
-  - Изменение файла хука инвалидирует SHA-256 trust и блокирует выполнение до повторного подтверждения.
-  - Тест subagent подтверждает невозможность повысить права относительно родительского треда.
+  - [x] Изменение файла хука или его скрипта на 1 байт немедленно инвалидирует SHA-256 trust и блокирует выполнение (`HookTrustError`) до повторного подтверждения.
+  - [x] Тест subagent подтверждает невозможность повысить права относительно родительского треда (`SubagentSecurityError` + блокировка записи в read-only режиме).
 
 ---
 

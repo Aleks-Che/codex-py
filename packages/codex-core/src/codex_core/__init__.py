@@ -31,6 +31,17 @@ from codex_core.execpolicy import (
     split_shell_chain,
 )
 from codex_core.fake_provider import FakeModelProvider
+from codex_core.hooks import (
+    HookAction,
+    HookDecision,
+    HookDefinition,
+    HookEvent,
+    HookRunner,
+    HookTrustError,
+    HookTrustStore,
+    compute_hook_hash,
+    load_hooks_file,
+)
 from codex_core.instructions import LoadedInstructions, load_agents_instructions
 from codex_core.interfaces import (
     ApprovalGate,
@@ -39,6 +50,14 @@ from codex_core.interfaces import (
     SessionStore,
     Tool,
     ToolResult,
+)
+from codex_core.mcp_client import (
+    McpApprovalMode,
+    McpClientManager,
+    McpError,
+    McpServerConfig,
+    McpToolAdapter,
+    McpToolInfo,
 )
 from codex_core.network_proxy import DomainMatcher, LocalNetworkProxy
 from codex_core.paths import (
@@ -52,6 +71,7 @@ from codex_core.permissions import (
     resolve_permission_profile,
     validate_permission_config,
 )
+from codex_core.plugins import InstalledPlugin, PluginManager, PluginManifest
 from codex_core.process import CommandResult, run_command_bounded
 from codex_core.providers import (
     OpenAICompatibleProvider,
@@ -76,7 +96,28 @@ from codex_core.security import (
     PolicyApprovalGate,
     build_sanitized_env,
 )
+from codex_core.skills import (
+    LoadedSkill,
+    SkillMetadata,
+    build_skills_index_prompt,
+    discover_skills,
+    load_skill_body,
+    match_skills,
+    parse_skill_frontmatter,
+)
 from codex_core.sqlite_index import SqliteThreadIndex
+from codex_core.subagents import (
+    BUILTIN_SUBAGENT_ROLES,
+    CloseAgentTool,
+    SpawnAgentTool,
+    SubagentManager,
+    SubagentResult,
+    SubagentRole,
+    SubagentSecurityError,
+    WaitAgentTool,
+    load_subagent_roles,
+    validate_child_security_inheritance,
+)
 from codex_core.tools import (
     ApplyPatchTool,
     GrepSearchTool,
@@ -95,12 +136,14 @@ from codex_core.worktrees import (
 
 __all__ = [
     "BUILTIN_PERMISSION_PROFILES",
+    "BUILTIN_SUBAGENT_ROLES",
     "DEFAULT_SKIP_DIRS",
     "ApplyPatchTool",
     "ApprovalGate",
     "AutoReviewGate",
     "CheckpointManager",
     "CheckpointRecord",
+    "CloseAgentTool",
     "CodexEngine",
     "CommandResult",
     "ConfigLoadResult",
@@ -114,18 +157,35 @@ __all__ = [
     "FakeModelProvider",
     "GrepSearchTool",
     "HandoffResult",
+    "HookAction",
+    "HookDecision",
+    "HookDefinition",
+    "HookEvent",
+    "HookRunner",
+    "HookTrustError",
+    "HookTrustStore",
+    "InstalledPlugin",
     "JsonlRolloutStore",
     "LinuxBwrapSandboxBackend",
     "ListDirTool",
     "LoadedInstructions",
+    "LoadedSkill",
     "LocalNetworkProxy",
     "MacOSSeatbeltSandboxBackend",
+    "McpApprovalMode",
+    "McpClientManager",
+    "McpError",
+    "McpServerConfig",
+    "McpToolAdapter",
+    "McpToolInfo",
     "ModelChunk",
     "ModelProvider",
     "OpenAICompatibleProvider",
     "OpenAIResponsesProvider",
     "PathGuard",
     "PathSecurityError",
+    "PluginManager",
+    "PluginManifest",
     "PolicyApprovalGate",
     "ProviderError",
     "ReadFileTool",
@@ -135,18 +195,28 @@ __all__ = [
     "SandboxCommandSpec",
     "SandboxUnavailableError",
     "SessionStore",
+    "SkillMetadata",
+    "SpawnAgentTool",
     "SqliteThreadIndex",
+    "SubagentManager",
+    "SubagentResult",
+    "SubagentRole",
+    "SubagentSecurityError",
     "Tool",
     "ToolRegistry",
     "ToolResult",
+    "WaitAgentTool",
     "WindowsRustSandboxBackend",
     "WorktreeError",
     "WorktreeInfo",
     "WorktreeManager",
     "WriteFileTool",
     "build_sanitized_env",
+    "build_skills_index_prompt",
+    "compute_hook_hash",
     "create_provider",
     "deep_merge",
+    "discover_skills",
     "estimate_messages_tokens",
     "estimate_tokens",
     "find_project_root",
@@ -157,7 +227,12 @@ __all__ = [
     "is_project_trusted",
     "load_agents_instructions",
     "load_config",
+    "load_hooks_file",
+    "load_skill_body",
+    "load_subagent_roles",
+    "match_skills",
     "parse_rules_file",
+    "parse_skill_frontmatter",
     "parse_toml_override",
     "resolve_api_key",
     "resolve_permission_profile",
@@ -165,5 +240,6 @@ __all__ = [
     "save_project_trust",
     "select_sandbox_backend",
     "split_shell_chain",
+    "validate_child_security_inheritance",
     "validate_permission_config",
 ]
