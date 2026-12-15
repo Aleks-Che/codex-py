@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from types import TracebackType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from codex_core import load_config, save_user_config
+from codex_core import get_codex_home, load_config, save_user_config
 from codex_desktop.state import (
     DeltaKey,
     PendingApprovalState,
@@ -47,6 +49,7 @@ from codex_protocol import (
     TurnFailedEvent,
     TurnStartedEvent,
     TurnStatus,
+    UserMessageItem,
     WorkMode,
 )
 from codex_sdk import (
@@ -89,6 +92,22 @@ def _describe_item_activity(item: ThreadItem) -> str | None:
     return None
 
 
+def _summarize_prompt_title(text: str, max_len: int = 48) -> str:
+    first_line = next((line.strip() for line in text.splitlines() if line.strip()), "")
+    if not first_line:
+        return "New chat"
+    if len(first_line) <= max_len:
+        return first_line
+    return f"{first_line[: max_len - 1].rstrip()}…"
+
+
+def _extract_first_user_title(item: UserMessageItem) -> str | None:
+    for entry in item.content:
+        if entry.type == "text" and entry.text.strip():
+            return _summarize_prompt_title(entry.text)
+    return None
+
+
 def _normalize_folder_path(folder: str | Path) -> str:
     """Resolve a workspace folder path into a canonical cross-platform string."""
     return str(Path(folder).expanduser().resolve())
@@ -112,6 +131,8 @@ class DesktopBackendController:
         on_approval_resolved: Callable[[str, str], None] | None = None,
         *,
         config: CodexConfig | None = None,
+        state_file: Path | None = None,
+        persist_state: bool | None = None,
     ) -> None:
         self._engine: CodexEngine | None = engine
         self._use_websocket: bool = use_websocket
@@ -130,6 +151,11 @@ class DesktopBackendController:
             self._config = load_config().config
             self._config_dirty = False
 
+        self._persist_state: bool = (
+            persist_state if persist_state is not None else (engine is None)
+        )
+        self._state_file: Path = state_file or (get_codex_home() / "desktop_state.json")
+
         self._throttler = RenderThrottler(on_flush=self._handle_throttler_flush, interval_ms=33)
 
         self._server: CodexAppServer | None = None
@@ -139,11 +165,107 @@ class DesktopBackendController:
 
         self._projects: dict[str, ProjectWorkspace] = {}
         self._project_by_primary: dict[str, str] = {}
+        self._selected_project_cwd: str | None = None
+        self._saved_active_thread_id: str | None = None
         self._threads: dict[str, ThreadUiModel] = {}
+        self._hydrated_threads: set[str] = set()
         self._active_turns: dict[str, TurnHandle] = {}
         self._completed_turn_ids: set[str] = set()
         self._orphan_approvals: dict[tuple[str, str], PendingApprovalState] = {}
         self._resolved_approval_ids: set[str] = set()
+
+        if self._persist_state:
+            self._load_desktop_state()
+
+    @property
+    def selected_project_cwd(self) -> str | None:
+        return self._selected_project_cwd
+
+    @property
+    def saved_active_thread_id(self) -> str | None:
+        return self._saved_active_thread_id
+
+    def _load_desktop_state(self) -> None:
+        if not self._state_file.exists():
+            return
+        try:
+            raw = json.loads(self._state_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(raw, dict):
+            return
+
+        projects_data = raw.get("projects")
+        if isinstance(projects_data, list):
+            for entry in projects_data:
+                if not isinstance(entry, dict):
+                    continue
+                folders = entry.get("folders")
+                if not isinstance(folders, list) or not folders:
+                    continue
+                valid_folders = [str(f) for f in folders if isinstance(f, str) and f.strip()]
+                if not valid_folders:
+                    continue
+                primary = _normalize_folder_path(valid_folders[0])
+                primary_key = _folder_key(primary)
+                if primary_key in self._project_by_primary:
+                    continue
+                ws_id = str(entry.get("id") or f"proj_{uuid4().hex[:10]}")
+                ws_name = str(entry.get("name") or Path(primary).name or primary)
+                norm_folders = [_normalize_folder_path(f) for f in valid_folders]
+                self._projects[ws_id] = ProjectWorkspace(
+                    id=ws_id,
+                    name=ws_name,
+                    folders=norm_folders,
+                )
+                self._project_by_primary[primary_key] = ws_id
+
+        sel_proj = raw.get("selected_project_cwd")
+        if isinstance(sel_proj, str) and sel_proj.strip():
+            self._selected_project_cwd = _normalize_folder_path(sel_proj)
+
+        sel_thr = raw.get("active_thread_id")
+        if isinstance(sel_thr, str) and sel_thr.strip():
+            self._saved_active_thread_id = sel_thr
+
+    def _save_desktop_state(self) -> None:
+        if not self._persist_state:
+            return
+        payload: dict[str, Any] = {
+            "projects": [
+                {"id": p.id, "name": p.name, "folders": list(p.folders)}
+                for p in self._projects.values()
+            ],
+            "selected_project_cwd": self._selected_project_cwd,
+            "active_thread_id": self._saved_active_thread_id,
+        }
+        try:
+            self._state_file.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(
+                prefix=".desktop_state_",
+                suffix=".tmp",
+                dir=str(self._state_file.parent),
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh, indent=2, ensure_ascii=False)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_path, self._state_file)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_path)
+                raise
+        except OSError:
+            pass
+
+    def set_selected_project(self, cwd: str | None) -> None:
+        self._selected_project_cwd = _normalize_folder_path(cwd) if cwd else None
+        self._save_desktop_state()
+
+    def set_active_thread_id(self, thread_id: str | None) -> None:
+        self._saved_active_thread_id = thread_id
+        self._save_desktop_state()
 
     @property
     def config(self) -> CodexConfig:
@@ -315,7 +437,25 @@ class DesktopBackendController:
         )
         self._projects[workspace_id] = workspace
         self._project_by_primary[primary_key] = workspace_id
+        self._selected_project_cwd = primary
+        self._save_desktop_state()
         return workspace
+
+    def remove_project(self, folder: str | Path) -> bool:
+        """Remove a project workspace by primary folder path and persist state."""
+        primary_key = _folder_key(_normalize_folder_path(folder))
+        ws_id = self._project_by_primary.pop(primary_key, None)
+        if ws_id is None:
+            return False
+        self._projects.pop(ws_id, None)
+        if (
+            self._selected_project_cwd is not None
+            and _folder_key(self._selected_project_cwd) == primary_key
+        ):
+            remaining = list(self._projects.values())
+            self._selected_project_cwd = remaining[0].primary_folder if remaining else None
+        self._save_desktop_state()
+        return True
 
     def list_projects(self) -> list[ProjectWorkspace]:
         """Return all registered project workspaces in insertion order."""
@@ -345,6 +485,7 @@ class DesktopBackendController:
             approval_policy=resolved_policy,
         )
         model_obj = self._ensure_thread_model(thread)
+        self._hydrated_threads.add(thread.id)
         self._notify_state_changed(thread.id)
         return model_obj
 
@@ -354,7 +495,59 @@ class DesktopBackendController:
         threads = await client.thread_list(query=query)
         for thread in threads:
             self._ensure_thread_model(thread)
+            if thread.cwd and Path(thread.cwd).exists():
+                primary_key = _folder_key(_normalize_folder_path(thread.cwd))
+                if primary_key not in self._project_by_primary:
+                    self.add_project(thread.cwd)
         return threads
+
+    async def load_thread_history(
+        self,
+        thread_id: str,
+        *,
+        force: bool = False,
+    ) -> ThreadUiModel | None:
+        """Hydrate persisted JSONL events for a saved thread into its ``ThreadUiModel``."""
+        client = self._require_client()
+        model = self._threads.get(thread_id)
+        if model is None:
+            return None
+        if not force and thread_id in self._hydrated_threads and model.items:
+            return model
+
+        events = await client.thread_read_events(thread_id, after_seq=0)
+        if events:
+            model.items.clear()
+            model.item_order.clear()
+            model.changed_files.clear()
+            model.last_error = None
+            for ev in events:
+                if ev.seq > model.thread.last_seq:
+                    model.thread.last_seq = ev.seq
+                if isinstance(ev, (ItemStartedEvent, ItemCompletedEvent)):
+                    item_copy = ev.item.model_copy(deep=True)
+                    model.upsert_item(item_copy)
+                    if (
+                        isinstance(item_copy, UserMessageItem)
+                        and model.thread.title in {"", "New thread", "New chat"}
+                    ):
+                        derived = _extract_first_user_title(item_copy)
+                        if derived:
+                            model.thread.title = derived
+                elif isinstance(ev, ItemDeltaEvent):
+                    model.apply_delta(ev.item_id, ev.field, ev.delta)
+                elif isinstance(ev, ItemStatusChangedEvent):
+                    model.update_item_execution_status(ev.item_id, ev.execution_status)
+                elif isinstance(ev, TurnCompletedEvent):
+                    if ev.usage.input_tokens > 0:
+                        model.usage.input_tokens = ev.usage.input_tokens
+                    model.usage.output_tokens += ev.usage.output_tokens
+                    model.last_error = None
+                elif isinstance(ev, TurnFailedEvent):
+                    model.last_error = ev.error
+        self._hydrated_threads.add(thread_id)
+        self._notify_state_changed(thread_id)
+        return model
 
     async def send_prompt(
         self,
@@ -380,6 +573,8 @@ class DesktopBackendController:
                 ui_model.thread.provider = provider
             if model is not None:
                 ui_model.thread.model = model
+            if ui_model.thread.title in {"", "New thread", "New chat"} and text.strip():
+                ui_model.thread.title = _summarize_prompt_title(text)
             ui_model.run_state = "running"
             ui_model.last_error = None
             ui_model.activity_text = (

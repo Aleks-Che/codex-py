@@ -415,7 +415,7 @@ QPushButton#iconButton {{
     color: {p.fg_primary};
     border: 1px solid {p.border_subtle};
     border-radius: 8px;
-    padding: 4px;
+    padding: 0px;
 }}
 
 QPushButton#iconButton:hover {{
@@ -426,6 +426,18 @@ QPushButton#iconButton:hover {{
 QPushButton#iconButton:disabled {{
     color: {p.fg_muted};
     background-color: {p.bg_surface};
+}}
+
+QPushButton#regenerateButton {{
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 0px;
+}}
+
+QPushButton#regenerateButton:hover {{
+    background-color: {p.bg_hover};
+    border-color: {p.border_strong};
 }}
 
 QPushButton#approveButton, QPushButton[role="approve"] {{

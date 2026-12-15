@@ -71,7 +71,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     from codex_desktop.window import CodexMainWindow
 
     theme = cast(ThemeName, args.theme)
-    cwd = str(Path(args.cwd).expanduser().resolve()) if args.cwd else str(Path.cwd())
+    cwd = str(Path(args.cwd).expanduser().resolve()) if args.cwd else None
 
     existing_app = QApplication.instance()
     created_app = False

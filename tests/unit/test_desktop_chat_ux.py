@@ -9,15 +9,15 @@ from typing import Any
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QEvent, Qt
-from PySide6.QtGui import QKeyEvent
+from PySide6.QtCore import QEvent, QPointF, Qt
+from PySide6.QtGui import QEnterEvent, QKeyEvent
 from PySide6.QtWidgets import QApplication
 
 from codex_core import CodexEngine, FakeModelProvider, JsonlRolloutStore, ModelChunk
 from codex_desktop.controller import DesktopBackendController
 from codex_desktop.state import ThreadUiModel
-from codex_desktop.widgets.chat_panel import ChatPanelWidget
-from codex_protocol import Thread
+from codex_desktop.widgets.chat_panel import ChatPanelWidget, MessageCardWidget
+from codex_protocol import TextInput, Thread, UserMessageItem
 
 
 def _ensure_qapp() -> QApplication:
@@ -154,3 +154,91 @@ async def test_controller_updates_activity_text_and_captures_turn_error(tmp_path
         assert updated.last_error is not None
         assert "Local server returned 500" in updated.last_error
         assert any("Thinking" in act for act in seen_activities)
+
+
+def test_user_message_hover_regenerate_button() -> None:
+    _ensure_qapp()
+    panel = ChatPanelWidget()
+    regenerated: list[str] = []
+    panel.regenerate_requested.connect(regenerated.append)
+
+    thread = Thread(cwd="/repo", model="MiniMax-M3.1-Flash", provider="MiniMax")
+    model = ThreadUiModel(thread=thread)
+    user_item = UserMessageItem(content=[TextInput(text="Write a Tetris game")])
+    model.upsert_item(user_item)
+    panel.render_thread(model)
+
+    card = panel.item_widgets[user_item.id]
+    assert isinstance(card, MessageCardWidget)
+    regen_btn = card.regenerate_button
+    assert regen_btn is not None
+    assert regen_btn.text() == ""
+    assert not regen_btn.icon().isNull()
+
+    # Hidden until hover
+    assert regen_btn.isHidden() is True
+    enter_ev = QEnterEvent(QPointF(10.0, 10.0), QPointF(10.0, 10.0), QPointF(10.0, 10.0))
+    QApplication.sendEvent(card, enter_ev)
+    assert regen_btn.isHidden() is False
+
+    # Clicking emits regenerate_requested with the original prompt text
+    regen_btn.click()
+    assert regenerated == ["Write a Tetris game"]
+
+    # Leave hides the button again
+    QApplication.sendEvent(card, QEvent(QEvent.Type.Leave))
+    assert regen_btn.isHidden() is True
+
+    # Disabled while agent is running
+    panel.set_running(True)
+    assert regen_btn.isEnabled() is False
+
+
+async def test_projects_and_chat_history_persist_across_restart(tmp_path: Path) -> None:
+    state_file = tmp_path / "desktop_state.json"
+    sessions_dir = tmp_path / "sessions"
+    proj_dir = tmp_path / "my_game_project"
+    proj_dir.mkdir()
+
+    # Session 1: add project, create chat, run turn
+    engine1 = CodexEngine(
+        provider=FakeModelProvider(),
+        store=JsonlRolloutStore(sessions_dir=sessions_dir),
+    )
+    ctrl1 = DesktopBackendController(
+        engine=engine1,
+        state_file=state_file,
+        persist_state=True,
+    )
+    async with ctrl1:
+        ws = ctrl1.add_project(proj_dir)
+        model = await ctrl1.create_thread(cwd=ws.primary_folder, provider="fake", model="m1")
+        handle = await ctrl1.send_prompt(model.thread.id, "Create snake game in Python")
+        await handle.wait()
+        ctrl1.set_active_thread_id(model.thread.id)
+        saved_tid = model.thread.id
+
+    # Session 2 (fresh restart): projects restored from desktop_state.json, history hydrated
+    engine2 = CodexEngine(
+        provider=FakeModelProvider(),
+        store=JsonlRolloutStore(sessions_dir=sessions_dir),
+    )
+    ctrl2 = DesktopBackendController(
+        engine=engine2,
+        state_file=state_file,
+        persist_state=True,
+    )
+    assert len(ctrl2.list_projects()) == 1
+    assert Path(ctrl2.list_projects()[0].primary_folder) == proj_dir.resolve()
+    assert ctrl2.saved_active_thread_id == saved_tid
+
+    async with ctrl2:
+        threads = await ctrl2.refresh_threads()
+        assert any(t.id == saved_tid for t in threads)
+        hydrated = await ctrl2.load_thread_history(saved_tid)
+        assert hydrated is not None
+        assert len(hydrated.items) >= 2
+        assert "Create snake game" in hydrated.thread.title
+
+        assert ctrl2.remove_project(proj_dir) is True
+        assert ctrl2.list_projects() == []

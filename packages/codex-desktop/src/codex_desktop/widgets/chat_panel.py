@@ -6,9 +6,10 @@ import json
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
+    QEnterEvent,
     QFontDatabase,
     QIcon,
     QKeyEvent,
@@ -56,7 +57,37 @@ _SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "�
 
 
 def _make_paperclip_icon(color_hex: str) -> QIcon:
-    """Render a crisp antialiased vector paperclip icon."""
+    """Render an unmistakable tilted geometric paperclip icon."""
+    size = 36
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.translate(size / 2.0, size / 2.0)
+    painter.rotate(45.0)
+    painter.translate(-size / 2.0, -size / 2.0)
+
+    pen = QPen(QColor(color_hex), 2.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+
+    path = QPainterPath()
+    # Inner right wire -> inner bottom loop -> left wire -> top loop -> outer bottom loop
+    path.moveTo(20.0, 12.0)
+    path.lineTo(20.0, 23.0)
+    path.arcTo(QRectF(15.0, 20.5, 5.0, 5.0), 0.0, -180.0)
+    path.lineTo(15.0, 10.5)
+    path.arcTo(QRectF(15.0, 6.0, 9.0, 9.0), 180.0, -180.0)
+    path.lineTo(24.0, 24.0)
+    path.arcTo(QRectF(11.0, 17.5, 13.0, 13.0), 0.0, -180.0)
+    path.lineTo(11.0, 13.5)
+    painter.drawPath(path)
+    painter.end()
+    return QIcon(pixmap)
+
+
+def _make_regenerate_icon(color_hex: str) -> QIcon:
+    """Render a crisp circular regenerate / retry arrow icon."""
     size = 36
     pixmap = QPixmap(size, size)
     pixmap.fill(Qt.GlobalColor.transparent)
@@ -66,16 +97,17 @@ def _make_paperclip_icon(color_hex: str) -> QIcon:
     pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
     painter.setPen(pen)
 
+    arc_rect = QRectF(8.0, 8.0, 20.0, 20.0)
     path = QPainterPath()
-    path.moveTo(24.5, 13.5)
-    path.lineTo(13.5, 24.5)
-    path.cubicTo(11.0, 27.0, 7.2, 23.2, 9.7, 20.7)
-    path.lineTo(22.0, 8.4)
-    path.cubicTo(25.6, 4.8, 31.2, 10.4, 27.6, 14.0)
-    path.lineTo(15.2, 26.4)
-    path.cubicTo(10.6, 31.0, 3.6, 24.0, 8.2, 19.4)
-    path.lineTo(19.0, 8.6)
+    path.arcMoveTo(arc_rect, 45.0)
+    path.arcTo(arc_rect, 45.0, -295.0)
     painter.drawPath(path)
+
+    head = QPainterPath()
+    head.moveTo(20.5, 11.5)
+    head.lineTo(26.0, 11.5)
+    head.lineTo(26.0, 6.0)
+    painter.drawPath(head)
     painter.end()
     return QIcon(pixmap)
 
@@ -333,6 +365,8 @@ class CollapsibleItemWidget(QFrame):
 class MessageCardWidget(QFrame):
     """Rich Markdown / text card for user, agent, and plan messages."""
 
+    regenerate_requested = Signal(str)
+
     def __init__(
         self,
         role_label: str,
@@ -340,6 +374,8 @@ class MessageCardWidget(QFrame):
         *,
         use_markdown: bool = True,
         card_kind: str = "agent",
+        show_regenerate_on_hover: bool = False,
+        theme_mode: ThemeName = "dark",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -353,14 +389,38 @@ class MessageCardWidget(QFrame):
         self.setFrameShape(QFrame.Shape.StyledPanel)
         self._use_markdown = use_markdown
         self._raw_text = text
+        self._show_regenerate_on_hover = show_regenerate_on_hover
+        self._theme_mode: ThemeName = theme_mode
+        self._regenerate_enabled = True
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 8, 10, 8)
         layout.setSpacing(4)
 
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(6)
+
         self._header = QLabel(role_label, self)
         self._header.setObjectName("messageRoleLabel")
-        layout.addWidget(self._header)
+        self._header.setMinimumHeight(24)
+        header_row.addWidget(self._header)
+        header_row.addStretch(1)
+
+        self._regenerate_btn: QPushButton | None = None
+        if show_regenerate_on_hover:
+            regen_btn = QPushButton("", self)
+            regen_btn.setObjectName("regenerateButton")
+            regen_btn.setFixedSize(24, 24)
+            regen_btn.setIconSize(QSize(16, 16))
+            regen_btn.setToolTip("Regenerate response")
+            regen_btn.setVisible(False)
+            regen_btn.clicked.connect(self._on_regenerate_clicked)
+            self._regenerate_btn = regen_btn
+            self._refresh_regenerate_icon()
+            header_row.addWidget(regen_btn)
+
+        layout.addLayout(header_row)
 
         self._browser = QTextBrowser(self)
         self._browser.setObjectName("messageBody")
@@ -382,6 +442,44 @@ class MessageCardWidget(QFrame):
     @property
     def raw_text(self) -> str:
         return self._raw_text
+
+    @property
+    def regenerate_button(self) -> QPushButton | None:
+        return self._regenerate_btn
+
+    def set_theme_mode(self, theme: ThemeName) -> None:
+        self._theme_mode = theme
+        self._refresh_regenerate_icon()
+
+    def set_regenerate_enabled(self, enabled: bool) -> None:
+        self._regenerate_enabled = enabled
+        if self._regenerate_btn is not None:
+            self._regenerate_btn.setEnabled(enabled)
+            self._refresh_regenerate_icon()
+
+    def _refresh_regenerate_icon(self) -> None:
+        if self._regenerate_btn is None:
+            return
+        if not self._regenerate_enabled:
+            color = "#6E7681" if self._theme_mode == "dark" else "#8C959F"
+        else:
+            color = "#C9D1D9" if self._theme_mode == "dark" else "#24292F"
+        self._regenerate_btn.setIcon(_make_regenerate_icon(color))
+
+    def _on_regenerate_clicked(self) -> None:
+        text = self._raw_text.strip()
+        if text and self._regenerate_enabled:
+            self.regenerate_requested.emit(text)
+
+    def enterEvent(self, event: QEnterEvent) -> None:
+        if self._regenerate_btn is not None:
+            self._regenerate_btn.setVisible(True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        if self._regenerate_btn is not None:
+            self._regenerate_btn.setVisible(False)
+        super().leaveEvent(event)
 
     def set_text(self, text: str) -> None:
         self._raw_text = text
@@ -609,6 +707,7 @@ class ChatPanelWidget(QWidget):
     """Center panel: scrollable conversation log, approval card, and prompt composer."""
 
     prompt_submitted = Signal(str, list)
+    regenerate_requested = Signal(str)
     interrupt_requested = Signal()
     approval_decided = Signal(str, str)
 
@@ -685,8 +784,8 @@ class ChatPanelWidget(QWidget):
 
         self._attach_btn = QPushButton("", composer_frame)
         self._attach_btn.setObjectName("iconButton")
-        self._attach_btn.setFixedSize(34, 34)
-        self._attach_btn.setIconSize(QSize(18, 18))
+        self._attach_btn.setFixedSize(36, 36)
+        self._attach_btn.setIconSize(QSize(20, 20))
         self._attach_btn.setToolTip("Attach file or image")
         self._attach_btn.clicked.connect(self._on_attach_clicked)
         controls_row.addWidget(self._attach_btn)
@@ -761,6 +860,9 @@ class ChatPanelWidget(QWidget):
     def set_theme_mode(self, theme: ThemeName) -> None:
         self._theme_mode = theme
         self._refresh_action_icons()
+        for widget in self._item_widgets.values():
+            if isinstance(widget, MessageCardWidget):
+                widget.set_theme_mode(theme)
 
     def _refresh_action_icons(self) -> None:
         attach_color = "#E6EDF3" if self._theme_mode == "dark" else "#1F2328"
@@ -779,6 +881,9 @@ class ChatPanelWidget(QWidget):
         self._stop_btn.setEnabled(running)
         self._send_btn.setEnabled(not running)
         self._refresh_action_icons()
+        for widget in self._item_widgets.values():
+            if isinstance(widget, MessageCardWidget):
+                widget.set_regenerate_enabled(not running)
 
     def set_activity(self, state: ThreadRunState, message: str = "") -> None:
         """Update the live animated activity banner directly."""
@@ -802,7 +907,8 @@ class ChatPanelWidget(QWidget):
             self._workspace_cwd = model.thread.cwd
 
         self._active_thread_id = thread_id
-        self._thread_header.setText(f"{title}  ({thread_id})" if thread_id else title)
+        header_meta = f"{model.thread.provider} / {model.thread.model}"
+        self._thread_header.setText(f"{title}  •  {header_meta}")
         is_active = model.run_state in {"running", "needs_approval"}
         self.set_running(is_active)
 
@@ -930,13 +1036,18 @@ class ChatPanelWidget(QWidget):
 
     def _build_item_widget(self, item: ThreadItem) -> QWidget:
         if isinstance(item, UserMessageItem):
-            return MessageCardWidget(
+            card = MessageCardWidget(
                 "You",
                 _format_user_item_text(item),
                 use_markdown=False,
                 card_kind="user",
+                show_regenerate_on_hover=True,
+                theme_mode=self._theme_mode,
                 parent=self._messages_container,
             )
+            card.set_regenerate_enabled(not self._is_running)
+            card.regenerate_requested.connect(self._on_regenerate_requested)
+            return card
         if isinstance(item, AgentMessageItem):
             label = "Codex" if item.phase == "final_answer" else f"Codex ({item.phase})"
             return MessageCardWidget(
@@ -1088,6 +1199,11 @@ class ChatPanelWidget(QWidget):
         self._prompt_edit.clear()
         self._clear_attachments()
         self.prompt_submitted.emit(text, attachments)
+
+    def _on_regenerate_requested(self, text: str) -> None:
+        if self._is_running or not text.strip():
+            return
+        self.regenerate_requested.emit(text.strip())
 
     def _on_approval_decision(self, request_id: str, decision_value: str) -> None:
         self._approval_card.clear_request(request_id)

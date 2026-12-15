@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any, TypeVar
@@ -169,10 +170,14 @@ class CodexMainWindow(QMainWindow):
         self._build_ui(provider=resolved_provider, model=resolved_model)
         self._wire_signals()
 
-        # Register initial workspace folder so sidebar is populated immediately
-        self._controller.add_project(self._default_cwd)
+        # Restore persisted projects; add explicit --cwd or fallback to current folder if empty
+        existing_projects = self._controller.list_projects()
+        if cwd is not None or not existing_projects:
+            self._controller.add_project(self._default_cwd)
         self._sidebar.set_projects(self._controller.list_projects())
-        self._chat_panel.set_workspace_cwd(self._default_cwd)
+        initial_cwd = self._controller.selected_project_cwd or self._default_cwd
+        self._sidebar.select_project(initial_cwd)
+        self._chat_panel.set_workspace_cwd(initial_cwd)
 
         self.set_theme(theme)
 
@@ -336,11 +341,15 @@ class CodexMainWindow(QMainWindow):
         self._theme_button.clicked.connect(self.toggle_theme)
 
         self._sidebar.project_added.connect(self._on_project_added)
+        self._sidebar.project_selected.connect(self._on_project_selected)
+        self._sidebar.project_removed.connect(self._on_project_removed)
+        self._sidebar.show_all_changed.connect(self._on_show_all_changed)
         self._sidebar.new_thread_requested.connect(self._on_new_thread_requested)
         self._sidebar.thread_selected.connect(self.select_thread)
         self._sidebar.search_changed.connect(self._on_search_changed)
 
         self._chat_panel.prompt_submitted.connect(self._on_prompt_submitted)
+        self._chat_panel.regenerate_requested.connect(self._on_regenerate_requested)
         self._chat_panel.interrupt_requested.connect(self._on_interrupt_requested)
         self._chat_panel.approval_decided.connect(self._on_approval_decided)
 
@@ -521,15 +530,34 @@ class CodexMainWindow(QMainWindow):
         self._apply_config_to_ui(updated, discovered_models=discovered_models)
 
     async def start_backend(self) -> None:
-        """Start the local backend controller and load existing threads."""
+        """Start the local backend controller, restore projects, and hydrate saved chats."""
         self._status_message.setText("Starting backend...")
         await self._controller.start()
         self._populate_provider_combo(select_provider=self.selected_provider())
         threads = await self._controller.refresh_threads()
         self._thread_order = [t.id for t in threads]
+
+        # Sync any newly discovered projects from saved threads while preserving saved selection
+        self._sidebar.set_projects(self._controller.list_projects())
+        if self._controller.selected_project_cwd:
+            self._sidebar.select_project(self._controller.selected_project_cwd)
+            self._chat_panel.set_workspace_cwd(self._controller.selected_project_cwd)
+
+        # Hydrate titles & history for recent threads so sidebar and active chat are populated
+        visible_ids = self._visible_thread_ids()
+        saved_tid = self._controller.saved_active_thread_id
+        initial_tid: str | None = None
+        if saved_tid and saved_tid in visible_ids:
+            initial_tid = saved_tid
+        elif visible_ids:
+            initial_tid = visible_ids[0]
+
+        for tid in visible_ids[:15]:
+            await self._controller.load_thread_history(tid)
+
         self._refresh_sidebar_threads()
-        if self._thread_order and self._active_thread_id is None:
-            self.select_thread(self._thread_order[0])
+        if initial_tid is not None and self._active_thread_id is None:
+            self.select_thread(initial_tid)
         self._status_message.setText(
             f"Connected ({self.selected_provider()} / {self.selected_model()})"
         )
@@ -546,6 +574,7 @@ class CodexMainWindow(QMainWindow):
     def select_thread(self, thread_id: str) -> None:
         """Switch the active thread shown in the center chat and right diff panels."""
         self._active_thread_id = thread_id
+        self._controller.set_active_thread_id(thread_id)
         self._sidebar.select_thread(thread_id)
         model = self._controller.get_thread_model(thread_id)
         if model is None:
@@ -553,6 +582,8 @@ class CodexMainWindow(QMainWindow):
         self._chat_panel.render_thread(model)
         self._diff_viewer.set_changes(model.changed_files)
         self._update_context_status(model)
+        if not model.items and model.thread.last_seq > 1 and self._controller.is_started:
+            self._schedule_task(self._controller.load_thread_history(thread_id))
 
     def _schedule_task(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any] | None:
         """Schedule an async task safely inside qasync or close cleanly if no loop is active."""
@@ -584,8 +615,45 @@ class CodexMainWindow(QMainWindow):
     def _on_project_added(self, folder: str) -> None:
         workspace = self._controller.add_project(folder)
         self._sidebar.set_projects(self._controller.list_projects())
+        self._sidebar.select_project(workspace.primary_folder)
         self._chat_panel.set_workspace_cwd(workspace.primary_folder)
+        self._refresh_sidebar_threads()
+        visible_ids = self._visible_thread_ids()
+        if visible_ids:
+            self.select_thread(visible_ids[0])
+        else:
+            self._active_thread_id = None
+            self._chat_panel.clear_conversation()
+            self._chat_panel.set_activity("idle")
         self._status_message.setText(f"Opened project: {workspace.name}")
+
+    def _on_project_selected(self, folder: str) -> None:
+        self._controller.set_selected_project(folder)
+        self._chat_panel.set_workspace_cwd(folder)
+        self._refresh_sidebar_threads()
+        visible_ids = self._visible_thread_ids()
+        if visible_ids:
+            if self._active_thread_id not in visible_ids:
+                self.select_thread(visible_ids[0])
+        else:
+            self._active_thread_id = None
+            self._chat_panel.clear_conversation()
+            self._chat_panel.set_activity("idle")
+
+    def _on_project_removed(self, folder: str) -> None:
+        if not self._controller.remove_project(folder):
+            return
+        self._sidebar.set_projects(self._controller.list_projects())
+        next_cwd = self._sidebar.selected_project_cwd() or self._default_cwd
+        self._chat_panel.set_workspace_cwd(next_cwd)
+        self._refresh_sidebar_threads()
+        self._status_message.setText(f"Removed project: {Path(folder).name or folder}")
+
+    def _on_show_all_changed(self, _show_all: bool) -> None:
+        self._refresh_sidebar_threads()
+
+    def _on_regenerate_requested(self, text: str) -> None:
+        self._on_prompt_submitted(text, [])
 
     def _on_new_thread_requested(self, cwd: str) -> None:
         self._schedule_task(self._create_and_select_thread(cwd))
@@ -730,9 +798,28 @@ class CodexMainWindow(QMainWindow):
         if thread_id == self._active_thread_id:
             self._chat_panel.clear_approval(request_id)
 
+    def _visible_thread_ids(self) -> list[str]:
+        if self._sidebar.show_all_chats:
+            return [tid for tid in self._thread_order if self._controller.get_thread_model(tid)]
+        selected_cwd = self._sidebar.selected_project_cwd()
+        if not selected_cwd:
+            return [tid for tid in self._thread_order if self._controller.get_thread_model(tid)]
+        norm_selected = os.path.normcase(str(Path(selected_cwd).expanduser().resolve(strict=False)))
+        visible: list[str] = []
+        for tid in self._thread_order:
+            model = self._controller.get_thread_model(tid)
+            if model is None:
+                continue
+            model_norm = os.path.normcase(
+                str(Path(model.thread.cwd).expanduser().resolve(strict=False))
+            )
+            if model_norm == norm_selected:
+                visible.append(tid)
+        return visible
+
     def _refresh_sidebar_threads(self) -> None:
         entries: list[tuple[str, str, ThreadRunState]] = []
-        for thread_id in self._thread_order:
+        for thread_id in self._visible_thread_ids():
             model = self._controller.get_thread_model(thread_id)
             if model is not None:
                 entries.append((thread_id, model.thread.title, model.run_state))
