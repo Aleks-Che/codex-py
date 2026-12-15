@@ -1,8 +1,10 @@
 """Shared protocol types for codex-py."""
 
 from codex_protocol.config import (
+    DEFAULT_COMMIT_PROMPT,
     PROTECTED_PROJECT_CONFIG_KEYS,
     CodexConfig,
+    CommitConfig,
     ModelProviderConfig,
     ProjectConfigEntry,
     ProviderCapabilities,
@@ -109,6 +111,7 @@ from codex_protocol.security import (
 )
 
 __all__ = [
+    "DEFAULT_COMMIT_PROMPT",
     "PROTECTED_PROJECT_CONFIG_KEYS",
     "PROTOCOL_VERSION",
     "ROLLOUT_SCHEMA_VERSION",
@@ -123,6 +126,7 @@ __all__ = [
     "CodexConfig",
     "CollabToolCallItem",
     "CommandExecutionItem",
+    "CommitConfig",
     "ContextCompactionItem",
     "ErrorEvent",
     "ExecDecision",

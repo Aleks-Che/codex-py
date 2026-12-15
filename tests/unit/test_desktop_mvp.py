@@ -150,10 +150,17 @@ def test_native_diff_viewer_highlighting_and_inline_comment() -> None:
         assert widget.file_list.count() == 1
         assert widget.comment_button.isEnabled()
 
-        # Select lines 5 through 7 (the removed line and both added lines) via QTextCursor.
+        # File-level diff headers (--- / +++) are stripped; visible blocks are:
+        # 0: @@ -1,3 +1,4 @@
+        # 1:  def greet(name: str) -> str:       (L1)
+        # 2: -    return f'hi {name}'            (old L2)
+        # 3: +    cleaned = name.strip()         (new L2)
+        # 4: +    return f'hello {cleaned}'      (new L3)
         doc = widget.diff_view.document()
-        start_block = doc.findBlockByNumber(4)  # 0-indexed block 4 -> L5
-        end_block = doc.findBlockByNumber(6)  # 0-indexed block 6 -> L7
+        assert "--- a/src/app.py" not in widget.diff_view.toPlainText()
+        assert "+++ b/src/app.py" not in widget.diff_view.toPlainText()
+        start_block = doc.findBlockByNumber(2)
+        end_block = doc.findBlockByNumber(4)
         assert start_block.isValid()
         assert end_block.isValid()
 
@@ -176,7 +183,7 @@ def test_native_diff_viewer_highlighting_and_inline_comment() -> None:
         assert len(captured) == 1
         emitted_path, emitted_range, emitted_text = captured[0]
         assert emitted_path == "src/app.py"
-        assert emitted_range == "L5-L7"
+        assert emitted_range == "L2-L3"
         assert emitted_text == "\n".join(
             [
                 "-    return f'hi {name}'",
@@ -441,7 +448,7 @@ def test_main_window_offscreen_smoke(
             {"demo.py": FileChangeEntry(path="demo.py", kind="modify", diff=diff_text)}
         )
         doc = window.diff_viewer.diff_view.document()
-        target_block = doc.findBlockByNumber(4)  # "+new()"
+        target_block = doc.findBlockByNumber(2)  # "+new()" (headers stripped)
         cursor = window.diff_viewer.diff_view.textCursor()
         cursor.setPosition(target_block.position())
         cursor.setPosition(
@@ -454,7 +461,7 @@ def test_main_window_offscreen_smoke(
 
         prompt_text = window.chat_panel.prompt_edit.toPlainText()
         assert "demo.py" in prompt_text
-        assert "L5-L5" in prompt_text
+        assert "L1-L1" in prompt_text
         assert "+new()" in prompt_text
     finally:
         assert window.close()

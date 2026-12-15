@@ -64,6 +64,31 @@ class ModelProviderConfig(BaseModel):
     max_concurrent_sessions: int = Field(default=4, ge=1, le=64)
 
 
+DEFAULT_COMMIT_PROMPT = (
+    "Write a Git commit message based only on the staged diff provided. "
+    "Describe the actual changes and their purpose when evident. "
+    "Do not invent tests, issue numbers, motivation, or changes absent from the diff. "
+    "Use a single-line summary, preferably at most 72 characters, without a trailing period. "
+    "Include a useful description explaining the main changes. "
+    "Use type(scope): summary; omit scope if unclear. Choose an appropriate "
+    "type from feat, fix, docs, refactor, perf, test, build, ci, chore, revert. "
+    "Keep type/scope in English. Mark breaking changes only when proven by the diff. "
+    "Use concise bullet points in the description."
+)
+
+
+class CommitConfig(BaseModel):
+    """Settings for AI-assisted Git commit message generation (ported from git-py)."""
+
+    language: str = "Русский"
+    preset: str = "conventional"
+    prompt: str = DEFAULT_COMMIT_PROMPT
+    include_branch_name: bool = False
+    branch_in_summary: bool = True
+    branch_in_description: bool = False
+    max_diff_chars: int = Field(default=120_000, ge=4_096, le=500_000)
+
+
 class ProjectConfigEntry(BaseModel):
     """Per-project trust metadata."""
 
@@ -154,6 +179,7 @@ class CodexConfig(BaseModel):
         }
     )
 
+    commit: CommitConfig = Field(default_factory=CommitConfig)
     projects: dict[str, ProjectConfigEntry] = Field(default_factory=dict)
 
     def effective_context_window(self, provider_id: str | None = None) -> int:

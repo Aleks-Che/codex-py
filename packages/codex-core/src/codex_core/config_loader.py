@@ -296,6 +296,15 @@ def save_user_config(config: CodexConfig, *, home: Path | None = None) -> Path:
         f"max_command_output_bytes = {_toml_value(config.max_command_output_bytes)}",
         f"project_doc_max_bytes = {_toml_value(config.project_doc_max_bytes)}",
         "",
+        "[commit]",
+        f"language = {_toml_value(config.commit.language)}",
+        f"preset = {_toml_value(config.commit.preset)}",
+        f"prompt = {_toml_value(config.commit.prompt)}",
+        f"include_branch_name = {_toml_value(config.commit.include_branch_name)}",
+        f"branch_in_summary = {_toml_value(config.commit.branch_in_summary)}",
+        f"branch_in_description = {_toml_value(config.commit.branch_in_description)}",
+        f"max_diff_chars = {_toml_value(config.commit.max_diff_chars)}",
+        "",
     ]
 
     for provider_id in sorted(config.model_providers):

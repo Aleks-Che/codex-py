@@ -29,7 +29,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from codex_core import delete_api_key, save_api_key
+from codex_core import (
+    create_git_commit,
+    create_provider,
+    delete_api_key,
+    generate_commit_message,
+    is_git_repository,
+    read_file_diff_pair,
+    read_workspace_git_files,
+    save_api_key,
+)
 from codex_desktop.controller import DesktopBackendController
 from codex_desktop.state import ProjectWorkspace, ThreadRunState, ThreadUiModel
 from codex_desktop.theme import ThemeName, get_stylesheet
@@ -45,6 +54,7 @@ from codex_protocol import (
     ApprovalDecision,
     ApprovalRequestedEvent,
     CodexConfig,
+    FileChangeEntry,
     InputItem,
     LocalImageInput,
     MentionInput,
@@ -375,6 +385,10 @@ class CodexMainWindow(QMainWindow):
         self._diff_viewer.inline_comment_requested.connect(
             self._chat_panel.insert_inline_comment
         )
+        self._diff_viewer.file_selected.connect(self._on_diff_file_selected)
+        self._diff_viewer.refresh_git_requested.connect(self._on_refresh_git_changes)
+        self._diff_viewer.generate_commit_requested.connect(self._on_generate_commit_requested)
+        self._diff_viewer.commit_requested.connect(self._on_commit_requested)
 
     def selected_provider(self) -> str:
         return self._provider_combo.currentText().strip() or "ollama"
@@ -402,6 +416,7 @@ class CodexMainWindow(QMainWindow):
             app.setStyleSheet(qss)
         self._theme_button.setText("Theme: Dark" if theme == "dark" else "Theme: Light")
         self._chat_panel.set_theme_mode(theme)
+        self._diff_viewer.set_theme_mode(theme)
 
     def toggle_theme(self) -> None:
         next_theme: ThemeName = "light" if self._current_theme == "dark" else "dark"
@@ -587,6 +602,8 @@ class CodexMainWindow(QMainWindow):
         self._refresh_sidebar_threads()
         if initial_tid is not None and self._active_thread_id is None:
             self.select_thread(initial_tid)
+        else:
+            self._schedule_git_diff_refresh()
         self._status_message.setText(
             f"Connected ({self.selected_provider()} / {self.selected_model()})"
         )
@@ -617,6 +634,7 @@ class CodexMainWindow(QMainWindow):
             return
         self._chat_panel.render_thread(model, parent_title=self._parent_title_for(model))
         self._diff_viewer.set_changes(model.changed_files)
+        self._schedule_git_diff_refresh(model.thread.worktree_path or model.thread.cwd)
         self._update_context_status(model)
         if not model.items and model.thread.last_seq > 1 and self._controller.is_started:
             self._schedule_task(self._controller.load_thread_history(thread_id))
@@ -710,6 +728,7 @@ class CodexMainWindow(QMainWindow):
             self._active_thread_id = None
             self._chat_panel.clear_conversation()
             self._chat_panel.set_activity("idle")
+            self._schedule_git_diff_refresh(workspace.primary_folder)
         self._status_message.setText(f"{status_prefix}: {workspace.name}")
 
     def _on_project_selected(self, folder: str) -> None:
@@ -724,6 +743,7 @@ class CodexMainWindow(QMainWindow):
             self._active_thread_id = None
             self._chat_panel.clear_conversation()
             self._chat_panel.set_activity("idle")
+            self._schedule_git_diff_refresh(folder)
 
     def _on_project_removed(self, folder: str) -> None:
         if not self._controller.remove_project(folder):
@@ -1083,6 +1103,171 @@ class CodexMainWindow(QMainWindow):
                     self._status_message.setText(
                         f"Ready ({model.thread.provider} / {model.thread.model})"
                     )
+                    self._schedule_git_diff_refresh(
+                        model.thread.worktree_path or model.thread.cwd
+                    )
+
+    # ------------------------------------------------------------------
+    # Git Workspace Diffs & AI Commit Integration
+    # ------------------------------------------------------------------
+
+    def _active_workspace_cwd(self) -> str:
+        if self._active_thread_id is not None:
+            model = self._controller.get_thread_model(self._active_thread_id)
+            if model is not None:
+                return model.thread.worktree_path or model.thread.cwd
+        return self._sidebar.selected_project_cwd() or self._default_cwd
+
+    def _schedule_git_diff_refresh(self, cwd: str | None = None) -> None:
+        target_cwd = cwd or self._active_workspace_cwd()
+        if not target_cwd:
+            return
+        self._schedule_task(self._refresh_workspace_git_changes_async(target_cwd))
+
+    def _on_refresh_git_changes(self) -> None:
+        self._schedule_git_diff_refresh()
+
+    def _on_diff_file_selected(self, rel_path: str) -> None:
+        cwd = self._active_workspace_cwd()
+        if not cwd or not rel_path:
+            return
+        self._schedule_task(self._load_file_diff_pair_async(cwd, rel_path))
+
+    async def _refresh_workspace_git_changes_async(self, cwd: str) -> None:
+        is_repo = await is_git_repository(cwd)
+        active_model = (
+            self._controller.get_thread_model(self._active_thread_id)
+            if self._active_thread_id is not None
+            else None
+        )
+        if not is_repo:
+            self._diff_viewer.set_git_commit_available(False)
+            if active_model is not None:
+                self._diff_viewer.set_changes(active_model.changed_files)
+            return
+
+        try:
+            git_files = await read_workspace_git_files(cwd)
+        except Exception as exc:
+            self._diff_viewer.set_commit_status(f"Git status error: {exc}", is_error=True)
+            return
+
+        # Determine active branch name for the commit block caption.
+        branch_name = ""
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "git",
+                "symbolic-ref",
+                "--short",
+                "HEAD",
+                cwd=cwd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            out, _ = await proc.communicate()
+            if proc.returncode == 0:
+                branch_name = out.decode("utf-8", errors="replace").strip()
+        except OSError:
+            branch_name = ""
+
+        entries: dict[str, FileChangeEntry] = {}
+        line_stats: dict[str, tuple[int, int]] = {}
+        model_changes = active_model.changed_files if active_model is not None else {}
+
+        for gf in git_files:
+            existing = model_changes.get(gf.path)
+            entries[gf.path] = FileChangeEntry(
+                path=gf.path,
+                kind=gf.kind,
+                diff=existing.diff if existing is not None else "",
+            )
+            line_stats[gf.path] = (gf.added, gf.removed)
+
+        self._diff_viewer.set_changes(entries, line_stats=line_stats)
+        self._diff_viewer.set_git_commit_available(
+            True,
+            branch=branch_name,
+            file_count=len(entries),
+        )
+
+        selected = self._diff_viewer.current_file_path
+        if selected and selected in entries:
+            await self._load_file_diff_pair_async(cwd, selected)
+
+    async def _load_file_diff_pair_async(self, cwd: str, rel_path: str) -> None:
+        if not await is_git_repository(cwd):
+            return
+        kind = "modify"
+        item_row = self._diff_viewer.file_list.currentItem()
+        if item_row is not None and item_row.data(Qt.ItemDataRole.UserRole) == rel_path:
+            raw_kind = item_row.data(Qt.ItemDataRole.UserRole + 1)
+            if raw_kind in {"create", "modify", "delete", "rename"}:
+                kind = str(raw_kind)
+        try:
+            short_diff, full_diff = await read_file_diff_pair(
+                cwd,
+                rel_path,
+                kind=kind,  # type: ignore[arg-type]
+            )
+        except Exception:
+            return
+        if short_diff or full_diff:
+            self._diff_viewer.set_file_diff_pair(rel_path, short_diff, full_diff)
+
+    def _on_generate_commit_requested(self) -> None:
+        self._schedule_task(self._generate_commit_message_async())
+
+    async def _generate_commit_message_async(self) -> None:
+        cwd = self._active_workspace_cwd()
+        provider_id = self.selected_provider()
+        model_name = self.selected_model()
+        cfg = self._controller.config
+
+        self._diff_viewer.set_commit_generating(
+            True,
+            status_text=f"Generating commit message ({provider_id} / {model_name})...",
+        )
+        self._status_message.setText(f"Generating commit message ({model_name})...")
+        try:
+            provider = create_provider(provider_id, cfg)
+            msg = await generate_commit_message(
+                cwd,
+                provider=provider,
+                model=model_name,
+                commit_cfg=cfg.commit,
+            )
+        except Exception as exc:
+            self._diff_viewer.set_commit_generating(False)
+            self._diff_viewer.set_commit_status(f"Error: {exc}", is_error=True)
+            self._status_message.setText(f"Commit message error: {exc}")
+            return
+
+        self._diff_viewer.set_commit_message(msg.summary, msg.description)
+        self._diff_viewer.set_commit_generating(False, status_text="Commit message ready.")
+        self._status_message.setText("Generated AI commit message.")
+
+    def _on_commit_requested(self, summary: str, description: str) -> None:
+        self._schedule_task(self._commit_changes_async(summary, description))
+
+    async def _commit_changes_async(self, summary: str, description: str) -> None:
+        cwd = self._active_workspace_cwd()
+        combined = f"{summary}\n\n{description}" if description.strip() else summary
+        self._diff_viewer.set_commit_status("Committing changes...")
+        try:
+            short_sha, subject = await create_git_commit(cwd, combined)
+        except Exception as exc:
+            self._diff_viewer.set_commit_status(f"Commit failed: {exc}", is_error=True)
+            self._status_message.setText(f"Commit failed: {exc}")
+            return
+
+        self._diff_viewer.clear_commit_inputs()
+        self._diff_viewer.set_commit_status(f"Committed {short_sha}: {subject}")
+        self._status_message.setText(f"Committed {short_sha}: {subject}")
+        if self._active_thread_id is not None:
+            model = self._controller.get_thread_model(self._active_thread_id)
+            if model is not None:
+                model.changed_files.clear()
+        await self._refresh_workspace_git_changes_async(cwd)
 
     def _on_backend_delta_flush(self, deltas: dict[tuple[str, str, str], str]) -> None:
         self._chat_panel.apply_delta_batch(deltas, self._active_thread_id)

@@ -902,6 +902,60 @@ QLabel#worktreeBannerLabel {{
     font-weight: 600;
 }}
 
+/* === Diff Viewer Mode Bar & Git Commit Block === */
+QPushButton#diffModeButton {{
+    background-color: transparent;
+    color: {p.fg_secondary};
+    border: 1px solid {p.border_subtle};
+    border-radius: 5px;
+    padding: 3px 10px;
+    font-size: 11px;
+    font-weight: 500;
+}}
+
+QPushButton#diffModeButton:hover {{
+    background-color: {p.bg_hover};
+    color: {p.fg_primary};
+}}
+
+QPushButton#diffModeButton:checked {{
+    background-color: {p.accent_primary};
+    color: {p.accent_on_primary};
+    border-color: {p.accent_primary};
+    font-weight: 600;
+}}
+
+QLabel#diffTotalStats {{
+    font-family: "Cascadia Code", "JetBrains Mono", "Consolas", "SF Mono", "Menlo", monospace;
+    font-size: 11px;
+    padding: 1px 4px;
+}}
+
+QFrame#commitBlock {{
+    background-color: {p.bg_elevated};
+    border: 1px solid {p.border_subtle};
+    border-radius: 6px;
+}}
+
+QToolButton#commitToggleButton {{
+    background-color: transparent;
+    border: none;
+    color: {p.fg_primary};
+    font-weight: 600;
+    font-size: 12px;
+    padding: 2px 0px;
+}}
+
+QToolButton#commitToggleButton:hover {{
+    color: {p.accent_primary};
+}}
+
+QScrollBar#diffMinimapScrollBar:vertical {{
+    width: 21px;
+    background: transparent;
+    margin: 0px;
+}}
+
 /* === Scrollbars === */
 QScrollBar:vertical {{
     background: transparent;
