@@ -178,6 +178,7 @@ class CodexMainWindow(QMainWindow):
         initial_cwd = self._controller.selected_project_cwd or self._default_cwd
         self._sidebar.select_project(initial_cwd)
         self._chat_panel.set_workspace_cwd(initial_cwd)
+        self._chat_panel.set_auto_approve(self._controller.auto_approve)
 
         self.set_theme(theme)
 
@@ -350,6 +351,7 @@ class CodexMainWindow(QMainWindow):
 
         self._chat_panel.prompt_submitted.connect(self._on_prompt_submitted)
         self._chat_panel.regenerate_requested.connect(self._on_regenerate_requested)
+        self._chat_panel.auto_approve_toggled.connect(self._on_auto_approve_toggled)
         self._chat_panel.interrupt_requested.connect(self._on_interrupt_requested)
         self._chat_panel.approval_decided.connect(self._on_approval_decided)
 
@@ -652,8 +654,47 @@ class CodexMainWindow(QMainWindow):
     def _on_show_all_changed(self, _show_all: bool) -> None:
         self._refresh_sidebar_threads()
 
-    def _on_regenerate_requested(self, text: str) -> None:
-        self._on_prompt_submitted(text, [])
+    def _on_auto_approve_toggled(self, enabled: bool) -> None:
+        self._controller.set_auto_approve(enabled)
+        if enabled:
+            self._chat_panel.approval_card.clear_request()
+        self._status_message.setText(
+            "YOLO auto-approve enabled (all requests auto-approved)"
+            if enabled
+            else "Approval prompts enabled"
+        )
+
+    def _on_regenerate_requested(self, user_item_id: str, text: str) -> None:
+        if self._active_thread_id is None:
+            self._on_prompt_submitted(text, [])
+            return
+        self._chat_panel.set_running(True)
+        self._chat_panel.set_activity(
+            "running",
+            f"Regenerating ({self.selected_provider()} / {self.selected_model()})...",
+        )
+        self._status_message.setText(
+            f"Regenerating ({self.selected_provider()} / {self.selected_model()})..."
+        )
+        self._schedule_task(self._regenerate_async(self._active_thread_id, user_item_id, text))
+
+    async def _regenerate_async(self, thread_id: str, user_item_id: str, text: str) -> None:
+        try:
+            if not self._controller.is_started:
+                await self._controller.start()
+            await self._controller.regenerate_from_item(
+                thread_id,
+                user_item_id,
+                text,
+                mode=self.selected_mode(),
+                provider=self.selected_provider(),
+                model=self.selected_model(),
+            )
+        except Exception as exc:
+            self._chat_panel.set_running(False)
+            self._chat_panel.set_activity("error", f"Error: {exc}")
+            self._status_message.setText(f"Error: {exc}")
+            raise
 
     def _on_new_thread_requested(self, cwd: str) -> None:
         self._schedule_task(self._create_and_select_thread(cwd))

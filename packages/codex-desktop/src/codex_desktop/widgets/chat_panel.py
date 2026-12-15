@@ -1,4 +1,4 @@
-"""Central native chat panel with Markdown cards, collapsible blocks, and approvals."""
+"""Central native chat panel with flat Codex-style messages, grouped work steps, and approvals."""
 
 from __future__ import annotations
 
@@ -45,6 +45,7 @@ from codex_protocol import (
     ContextCompactionItem,
     FileChangeItem,
     FunctionCallOutputItem,
+    ItemStatus,
     McpToolCallItem,
     PlanItem,
     ReasoningItem,
@@ -202,7 +203,7 @@ class ActivityIndicatorWidget(QFrame):
 
         self._progress = QProgressBar(self)
         self._progress.setObjectName("activityProgress")
-        self._progress.setRange(0, 0)  # Indeterminate smooth animation
+        self._progress.setRange(0, 0)
         self._progress.setTextVisible(False)
         layout.addWidget(self._progress)
 
@@ -244,7 +245,6 @@ class ActivityIndicatorWidget(QFrame):
             self.setVisible(True)
             return
 
-        # running or needs_approval
         if prev_state not in {"running", "needs_approval"} or self._started_at is None:
             self._started_at = time.monotonic()
             self._frame_idx = 0
@@ -279,7 +279,7 @@ class ActivityIndicatorWidget(QFrame):
 
 
 class CollapsibleItemWidget(QFrame):
-    """Collapsible card for ReasoningItem, CommandExecutionItem, and tool outputs."""
+    """Legacy single-item collapsible block kept for backwards compatibility."""
 
     def __init__(
         self,
@@ -292,14 +292,14 @@ class CollapsibleItemWidget(QFrame):
     ) -> None:
         super().__init__(parent)
         self.setObjectName("toolCard" if monospace else "reasoningCard")
-        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.setFrameShape(QFrame.Shape.NoFrame)
 
         self._title = title
         self._expanded = expanded
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 6, 8, 6)
-        layout.setSpacing(4)
+        layout.setContentsMargins(4, 2, 4, 2)
+        layout.setSpacing(2)
 
         self._toggle_btn = QPushButton(self)
         self._toggle_btn.setObjectName("cardHeader")
@@ -309,9 +309,9 @@ class CollapsibleItemWidget(QFrame):
         layout.addWidget(self._toggle_btn)
 
         self._body_edit = QPlainTextEdit(self)
-        self._body_edit.setObjectName("commandOutput")
+        self._body_edit.setObjectName("stepItemDetail")
         self._body_edit.setReadOnly(True)
-        self._body_edit.setMaximumHeight(240)
+        self._body_edit.setMaximumHeight(200)
         if monospace:
             mono = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
             mono.setPointSize(9)
@@ -323,18 +323,12 @@ class CollapsibleItemWidget(QFrame):
         self._refresh_header()
 
     @property
-    def toggle_button(self) -> QPushButton:
-        return self._toggle_btn
-
-    @property
     def body_text(self) -> str:
         return self._body_edit.toPlainText()
 
+    @property
     def is_expanded(self) -> bool:
         return self._expanded
-
-    def set_expanded(self, expanded: bool) -> None:
-        self._toggle_btn.setChecked(expanded)
 
     def set_title(self, title: str) -> None:
         self._title = title
@@ -350,7 +344,9 @@ class CollapsibleItemWidget(QFrame):
         cursor.movePosition(cursor.MoveOperation.End)
         cursor.insertText(chunk)
         self._body_edit.setTextCursor(cursor)
-        self._body_edit.ensureCursorVisible()
+
+    def set_expanded(self, expanded: bool) -> None:
+        self._toggle_btn.setChecked(expanded)
 
     def _on_toggled(self, checked: bool) -> None:
         self._expanded = checked
@@ -362,16 +358,219 @@ class CollapsibleItemWidget(QFrame):
         self._toggle_btn.setText(f"{arrow} {self._title}")
 
 
-class MessageCardWidget(QFrame):
-    """Rich Markdown / text card for user, agent, and plan messages."""
+def _is_work_step_item(item: ThreadItem) -> bool:
+    """Return True if an item belongs inside a grouped Codex work-step dropdown."""
+    if isinstance(item, (UserMessageItem, PlanItem)):
+        return False
+    if isinstance(item, AgentMessageItem):
+        return item.phase != "final_answer"
+    return True
 
-    regenerate_requested = Signal(str)
+
+def _summarize_step(item: ThreadItem) -> tuple[str, str, bool]:
+    """Return ``(short_title, detail_body, is_monospace)`` for a single work step."""
+    if isinstance(item, ReasoningItem):
+        body = (item.summary or item.raw or "").strip()
+        first_line = body.splitlines()[0][:64] if body else "Thinking..."
+        return (f"Reasoning · {first_line}", body, False)
+    if isinstance(item, CommandExecutionItem):
+        cmd = item.command.strip()
+        preview = cmd if len(cmd) <= 58 else f"{cmd[:55]}..."
+        exit_part = f" (exit {item.exit_code})" if item.exit_code is not None else ""
+        return (f"$ {preview}{exit_part}", _format_command_body(item), True)
+    if isinstance(item, FileChangeItem):
+        paths = ", ".join(c.path for c in item.changes) or "files"
+        body = "\n\n".join(c.diff or f"[{c.kind}] {c.path}" for c in item.changes)
+        return (f"Edited {paths}", body, True)
+    if isinstance(item, FunctionCallOutputItem):
+        return (f"Tool: {item.tool_name}", item.output.strip(), True)
+    if isinstance(item, McpToolCallItem):
+        body = f"args: {json.dumps(item.arguments, indent=2)}\n\n{item.result}".strip()
+        return (f"MCP: {item.server}.{item.tool}", body, True)
+    if isinstance(item, CollabToolCallItem):
+        body = f"prompt:\n{item.prompt}\n\nresult:\n{item.result}".strip()
+        return (f"Subagent: {item.agent_role}", body, False)
+    if isinstance(item, WebSearchItem):
+        return (f"Search: {item.query}", json.dumps(item.results, indent=2), True)
+    if isinstance(item, ContextCompactionItem):
+        return (
+            f"Compacted context ({item.tokens_before} -> {item.tokens_after} tokens)",
+            item.summary,
+            False,
+        )
+    if isinstance(item, AgentMessageItem):
+        text = item.text.strip()
+        first = text.splitlines()[0][:64] if text else "Commentary"
+        return (first, text, False)
+    return ("Step", str(item), False)
+
+
+class WorkStepGroupWidget(QWidget):
+    """Codex-style collapsible phase dropdown grouping tool calls & reasoning cleanly."""
+
+    expanded_changed = Signal(str, bool)
+
+    def __init__(
+        self,
+        group_id: str,
+        items: list[ThreadItem],
+        *,
+        active: bool = False,
+        expanded: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("stepGroup")
+        self._group_id = group_id
+        self._active = active
+        self._expanded = expanded
+        self._frame_idx = 0
+        self._item_count = len(items)
+        self._latest_summary = ""
+        self._has_failure = any(
+            it.status in {ItemStatus.FAILED, ItemStatus.DECLINED} for it in items
+        )
+        self._detail_widgets: dict[str, QPlainTextEdit] = {}
+        self._title_labels: dict[str, QLabel] = {}
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 2, 0, 2)
+        layout.setSpacing(2)
+
+        self._header_btn = QPushButton(self)
+        self._header_btn.setObjectName("stepGroupHeader")
+        self._header_btn.setCheckable(True)
+        self._header_btn.setChecked(expanded)
+        self._header_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._header_btn.toggled.connect(self._on_toggled)
+        layout.addWidget(self._header_btn)
+
+        self._body_frame = QFrame(self)
+        self._body_frame.setObjectName("stepGroupBody")
+        self._body_frame.setFrameShape(QFrame.Shape.NoFrame)
+        self._body_layout = QVBoxLayout(self._body_frame)
+        self._body_layout.setContentsMargins(6, 4, 4, 4)
+        self._body_layout.setSpacing(6)
+        self._body_frame.setVisible(expanded)
+        layout.addWidget(self._body_frame)
+
+        for item in items:
+            self._add_step_entry(item)
+
+        self._spinner_timer = QTimer(self)
+        self._spinner_timer.setInterval(120)
+        self._spinner_timer.timeout.connect(self._on_tick)
+        if active:
+            self._spinner_timer.start()
+
+        self._refresh_header()
+
+    @property
+    def group_id(self) -> str:
+        return self._group_id
+
+    @property
+    def is_expanded(self) -> bool:
+        return self._expanded
+
+    @property
+    def step_count(self) -> int:
+        return self._item_count
+
+    @property
+    def header_text(self) -> str:
+        return self._header_btn.text()
+
+    @property
+    def header_button(self) -> QPushButton:
+        return self._header_btn
+
+    def set_expanded(self, expanded: bool) -> None:
+        self._header_btn.setChecked(expanded)
+
+    def _add_step_entry(self, item: ThreadItem) -> None:
+        title, body, monospace = _summarize_step(item)
+        self._latest_summary = title
+
+        title_lbl = QLabel(f"• {title}", self._body_frame)
+        title_lbl.setObjectName("stepItemTitle")
+        title_lbl.setWordWrap(True)
+        self._body_layout.addWidget(title_lbl)
+        self._title_labels[item.id] = title_lbl
+
+        detail_edit = QPlainTextEdit(self._body_frame)
+        detail_edit.setObjectName("stepItemDetail")
+        detail_edit.setReadOnly(True)
+        detail_edit.setMaximumHeight(160)
+        if monospace:
+            mono = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+            mono.setPointSize(9)
+            detail_edit.setFont(mono)
+        detail_edit.setPlainText(body)
+        detail_edit.setVisible(bool(body))
+        self._body_layout.addWidget(detail_edit)
+        self._detail_widgets[item.id] = detail_edit
+
+    def append_item_delta(self, item_id: str, field: str, chunk: str) -> None:
+        """Append streaming text delta into a step's detail view and update header."""
+        if not chunk:
+            return
+        detail_edit = self._detail_widgets.get(item_id)
+        if detail_edit is None:
+            return
+        text_chunk = f"[stderr] {chunk}" if field == "stderr" else chunk
+        cursor = detail_edit.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+        cursor.insertText(text_chunk)
+        detail_edit.setTextCursor(cursor)
+        detail_edit.setVisible(True)
+        if field == "summary":
+            first_line = detail_edit.toPlainText().strip().splitlines()[0][:64]
+            self._latest_summary = f"Reasoning · {first_line}"
+            title_lbl = self._title_labels.get(item_id)
+            if title_lbl is not None:
+                title_lbl.setText(f"• {self._latest_summary}")
+            self._refresh_header()
+
+    def _on_toggled(self, checked: bool) -> None:
+        self._expanded = checked
+        self._body_frame.setVisible(checked)
+        self._refresh_header()
+        self.expanded_changed.emit(self._group_id, checked)
+
+    def _on_tick(self) -> None:
+        if not self._active:
+            self._spinner_timer.stop()
+            return
+        self._frame_idx = (self._frame_idx + 1) % len(_SPINNER_FRAMES)
+        self._refresh_header()
+
+    def _refresh_header(self) -> None:
+        chevron = "▾" if self._expanded else "▸"
+        noun = "step" if self._item_count == 1 else "steps"
+        if self._active:
+            icon = _SPINNER_FRAMES[self._frame_idx]
+            prefix = f"{icon} Working ({self._item_count} {noun})"
+        elif self._has_failure:
+            prefix = f"✖ Ran {self._item_count} {noun}"
+        else:
+            prefix = f"✓ Completed {self._item_count} {noun}"
+
+        summary = f" · {self._latest_summary}" if self._latest_summary else ""
+        self._header_btn.setText(f"{prefix}{summary}  {chevron}")
+
+
+class MessageCardWidget(QFrame):
+    """Flat Codex-style message block; user messages include bottom-right hover regenerate."""
+
+    regenerate_requested = Signal(str, str)  # (item_id, raw_text)
 
     def __init__(
         self,
         role_label: str,
         text: str = "",
         *,
+        item_id: str = "",
         use_markdown: bool = True,
         card_kind: str = "agent",
         show_regenerate_on_hover: bool = False,
@@ -379,50 +578,53 @@ class MessageCardWidget(QFrame):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        card_names = {
-            "user": "userMessageCard",
-            "agent": "agentMessageCard",
-            "plan": "planCard",
-            "error": "errorCard",
-        }
-        self.setObjectName(card_names.get(card_kind, "timelineCard"))
-        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self._item_id = item_id
+        self._card_kind = card_kind
         self._use_markdown = use_markdown
         self._raw_text = text
         self._show_regenerate_on_hover = show_regenerate_on_hover
         self._theme_mode: ThemeName = theme_mode
         self._regenerate_enabled = True
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 8, 10, 8)
-        layout.setSpacing(4)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        if card_kind == "user":
+            self.setObjectName("userMessageContainer")
+        elif card_kind == "error":
+            self.setObjectName("errorCard")
+            self.setFrameShape(QFrame.Shape.StyledPanel)
+        elif card_kind == "plan":
+            self.setObjectName("planFlat")
+        else:
+            self.setObjectName("agentMessageFlat")
 
-        header_row = QHBoxLayout()
-        header_row.setContentsMargins(0, 0, 0, 0)
-        header_row.setSpacing(6)
+        outer_layout = QVBoxLayout(self)
+        outer_layout.setContentsMargins(2, 2, 2, 4 if show_regenerate_on_hover else 2)
+        outer_layout.setSpacing(2)
 
-        self._header = QLabel(role_label, self)
-        self._header.setObjectName("messageRoleLabel")
-        self._header.setMinimumHeight(24)
-        header_row.addWidget(self._header)
-        header_row.addStretch(1)
+        # For user messages, place text inside a clean soft bubble so hover area extends underneath
+        content_parent: QWidget = self
+        if card_kind == "user":
+            bubble = QFrame(self)
+            bubble.setObjectName("userMessageBubble")
+            bubble.setFrameShape(QFrame.Shape.NoFrame)
+            bubble_layout = QVBoxLayout(bubble)
+            bubble_layout.setContentsMargins(10, 8, 10, 8)
+            bubble_layout.setSpacing(2)
+            outer_layout.addWidget(bubble)
+            content_parent = bubble
+            target_layout = bubble_layout
+        else:
+            target_layout = outer_layout
 
-        self._regenerate_btn: QPushButton | None = None
-        if show_regenerate_on_hover:
-            regen_btn = QPushButton("", self)
-            regen_btn.setObjectName("regenerateButton")
-            regen_btn.setFixedSize(24, 24)
-            regen_btn.setIconSize(QSize(16, 16))
-            regen_btn.setToolTip("Regenerate response")
-            regen_btn.setVisible(False)
-            regen_btn.clicked.connect(self._on_regenerate_clicked)
-            self._regenerate_btn = regen_btn
-            self._refresh_regenerate_icon()
-            header_row.addWidget(regen_btn)
+        if card_kind in {"error", "plan"}:
+            self._header = QLabel(role_label, content_parent)
+            self._header.setObjectName("messageRoleLabel")
+            target_layout.addWidget(self._header)
+        else:
+            self._header = QLabel("", content_parent)
+            self._header.setVisible(False)
 
-        layout.addLayout(header_row)
-
-        self._browser = QTextBrowser(self)
+        self._browser = QTextBrowser(content_parent)
         self._browser.setObjectName("messageBody")
         self._browser.setOpenExternalLinks(True)
         self._browser.setFrameShape(QFrame.Shape.NoFrame)
@@ -435,13 +637,40 @@ class MessageCardWidget(QFrame):
         self._browser.document().documentLayout().documentSizeChanged.connect(
             self._sync_height
         )
-        layout.addWidget(self._browser)
+        target_layout.addWidget(self._browser)
+
+        # Bottom-right hover action bar directly underneath user message (extended hover zone!)
+        self._regenerate_btn: QPushButton | None = None
+        if show_regenerate_on_hover:
+            footer_holder = QWidget(self)
+            footer_holder.setFixedHeight(28)
+            footer_row = QHBoxLayout(footer_holder)
+            footer_row.setContentsMargins(0, 2, 2, 0)
+            footer_row.setSpacing(4)
+            footer_row.addStretch(1)
+
+            regen_btn = QPushButton("", footer_holder)
+            regen_btn.setObjectName("regenerateButton")
+            regen_btn.setFixedSize(24, 24)
+            regen_btn.setIconSize(QSize(16, 16))
+            regen_btn.setToolTip("Regenerate response")
+            regen_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            regen_btn.setVisible(False)
+            regen_btn.clicked.connect(self._on_regenerate_clicked)
+            self._regenerate_btn = regen_btn
+            self._refresh_regenerate_icon()
+            footer_row.addWidget(regen_btn)
+            outer_layout.addWidget(footer_holder)
 
         self.set_text(text)
 
     @property
     def raw_text(self) -> str:
         return self._raw_text
+
+    @property
+    def item_id(self) -> str:
+        return self._item_id
 
     @property
     def regenerate_button(self) -> QPushButton | None:
@@ -469,7 +698,7 @@ class MessageCardWidget(QFrame):
     def _on_regenerate_clicked(self) -> None:
         text = self._raw_text.strip()
         if text and self._regenerate_enabled:
-            self.regenerate_requested.emit(text)
+            self.regenerate_requested.emit(self._item_id, text)
 
     def enterEvent(self, event: QEnterEvent) -> None:
         if self._regenerate_btn is not None:
@@ -501,7 +730,7 @@ class MessageCardWidget(QFrame):
 
     def _sync_height(self) -> None:
         doc_height = int(self._browser.document().size().height())
-        self._browser.setFixedHeight(max(28, doc_height + 10))
+        self._browser.setFixedHeight(max(24, doc_height + 8))
 
 
 class ApprovalCardWidget(QFrame):
@@ -536,7 +765,6 @@ class ApprovalCardWidget(QFrame):
         self._details_label.setVisible(False)
         layout.addWidget(self._details_label)
 
-        # Optional redirect hint input
         redirect_row = QHBoxLayout()
         redirect_row.setContentsMargins(0, 0, 0, 0)
         redirect_row.setSpacing(6)
@@ -556,7 +784,6 @@ class ApprovalCardWidget(QFrame):
         redirect_row.addWidget(self._redirect_btn)
         layout.addLayout(redirect_row)
 
-        # Primary 4 approval buttons
         btn_row = QHBoxLayout()
         btn_row.setContentsMargins(0, 0, 0, 0)
         btn_row.setSpacing(6)
@@ -624,7 +851,6 @@ class ApprovalCardWidget(QFrame):
         return self._redirect_input.text().strip()
 
     def show_request(self, event: ApprovalRequestedEvent) -> None:
-        """Display the approval card for a pending ApprovalRequestedEvent."""
         self._request_id = event.request_id
         self._title_label.setText(f"⚠ Approval Required — {event.kind}")
         self._summary_label.setText(event.summary)
@@ -641,7 +867,6 @@ class ApprovalCardWidget(QFrame):
         self.setVisible(True)
 
     def clear_request(self, request_id: str | None = None) -> None:
-        """Hide the card if request_id matches the current pending approval (or is None)."""
         if request_id is not None and self._request_id != request_id:
             return
         self._request_id = None
@@ -676,11 +901,6 @@ def _format_user_item_text(item: UserMessageItem) -> str:
     return "\n".join(p for p in parts if p)
 
 
-def _format_command_title(item: CommandExecutionItem) -> str:
-    exit_info = f", exit={item.exit_code}" if item.exit_code is not None else ""
-    return f"Command: {item.command} [{item.execution_status.value}{exit_info}]"
-
-
 def _format_command_body(item: CommandExecutionItem) -> str:
     chunks: list[str] = [f"$ {item.command}", f"cwd: {item.cwd}"]
     if item.stdout:
@@ -696,7 +916,6 @@ def _extract_model_items(model: ThreadUiModel) -> list[ThreadItem]:
 
 
 def _extract_pending_approval_event(model: ThreadUiModel) -> ApprovalRequestedEvent | None:
-    """Return the first pending ApprovalRequestedEvent for this thread, if any."""
     if not model.pending_approvals:
         return None
     first = next(iter(model.pending_approvals.values()))
@@ -704,12 +923,13 @@ def _extract_pending_approval_event(model: ThreadUiModel) -> ApprovalRequestedEv
 
 
 class ChatPanelWidget(QWidget):
-    """Center panel: scrollable conversation log, approval card, and prompt composer."""
+    """Center panel: flat Codex-style chat, grouped step dropdowns, YOLO toggle, and composer."""
 
     prompt_submitted = Signal(str, list)
-    regenerate_requested = Signal(str)
+    regenerate_requested = Signal(str, str)  # (user_item_id, text)
     interrupt_requested = Signal()
     approval_decided = Signal(str, str)
+    auto_approve_toggled = Signal(bool)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -719,15 +939,17 @@ class ChatPanelWidget(QWidget):
         self._workspace_cwd: str | None = None
         self._attachments: list[str] = []
         self._item_widgets: dict[str, QWidget] = {}
+        self._step_groups: list[WorkStepGroupWidget] = []
+        self._expanded_groups: set[str] = set()
         self._is_running = False
         self._theme_mode: ThemeName = "dark"
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(8, 8, 8, 8)
-        root.setSpacing(8)
+        root.setContentsMargins(10, 8, 10, 8)
+        root.setSpacing(6)
 
         # Header
-        self._thread_header = QLabel("No active thread", self)
+        self._thread_header = QLabel("No active chat", self)
         self._thread_header.setObjectName("panelTitle")
         root.addWidget(self._thread_header)
 
@@ -740,13 +962,13 @@ class ChatPanelWidget(QWidget):
         self._messages_container = QWidget(self._scroll_area)
         self._messages_layout = QVBoxLayout(self._messages_container)
         self._messages_layout.setContentsMargins(4, 4, 4, 4)
-        self._messages_layout.setSpacing(8)
+        self._messages_layout.setSpacing(6)
         self._messages_layout.addStretch(1)
 
         self._scroll_area.setWidget(self._messages_container)
         root.addWidget(self._scroll_area, stretch=1)
 
-        # Live activity indicator banner (animated spinner + status + elapsed timer)
+        # Live activity indicator banner
         self._activity_banner = ActivityIndicatorWidget(self)
         root.addWidget(self._activity_banner)
 
@@ -796,6 +1018,16 @@ class ChatPanelWidget(QWidget):
         self._mention_btn.clicked.connect(self._on_mention_file_clicked)
         controls_row.addWidget(self._mention_btn)
 
+        self._yolo_btn = QPushButton("⚡ YOLO: OFF", composer_frame)
+        self._yolo_btn.setObjectName("yoloToggle")
+        self._yolo_btn.setCheckable(True)
+        self._yolo_btn.setChecked(False)
+        self._yolo_btn.setToolTip(
+            "Auto-approve all tool calls and shell commands without confirmation prompts"
+        )
+        self._yolo_btn.toggled.connect(self._on_yolo_toggled)
+        controls_row.addWidget(self._yolo_btn)
+
         self._clear_attachments_btn = QPushButton("Clear Attachments", composer_frame)
         self._clear_attachments_btn.setObjectName("secondaryButton")
         self._clear_attachments_btn.setVisible(False)
@@ -839,6 +1071,10 @@ class ChatPanelWidget(QWidget):
         return self._attach_btn
 
     @property
+    def yolo_button(self) -> QPushButton:
+        return self._yolo_btn
+
+    @property
     def activity_banner(self) -> ActivityIndicatorWidget:
         return self._activity_banner
 
@@ -854,8 +1090,21 @@ class ChatPanelWidget(QWidget):
     def item_widgets(self) -> dict[str, QWidget]:
         return self._item_widgets
 
+    @property
+    def step_groups(self) -> list[WorkStepGroupWidget]:
+        return self._step_groups
+
     def set_workspace_cwd(self, cwd: str | None) -> None:
         self._workspace_cwd = cwd
+
+    def set_auto_approve(self, enabled: bool) -> None:
+        """Programmatically sync the YOLO auto-approve button state without re-emitting."""
+        self._yolo_btn.blockSignals(True)
+        try:
+            self._yolo_btn.setChecked(enabled)
+            self._yolo_btn.setText("⚡ YOLO: ON" if enabled else "⚡ YOLO: OFF")
+        finally:
+            self._yolo_btn.blockSignals(False)
 
     def set_theme_mode(self, theme: ThemeName) -> None:
         self._theme_mode = theme
@@ -890,8 +1139,9 @@ class ChatPanelWidget(QWidget):
         self._activity_banner.set_activity(state, message)
 
     def clear_conversation(self) -> None:
-        """Remove all rendered item widgets from the conversation log."""
+        """Remove all rendered widgets from the conversation log."""
         self._item_widgets.clear()
+        self._step_groups.clear()
         while self._messages_layout.count() > 1:
             child = self._messages_layout.takeAt(0)
             if child is not None:
@@ -900,9 +1150,9 @@ class ChatPanelWidget(QWidget):
                     widget.deleteLater()
 
     def render_thread(self, model: ThreadUiModel) -> None:
-        """Render the complete UI state for a thread model."""
+        """Render conversation with grouped Codex work-step dropdowns and flat prose."""
         thread_id = model.thread.id
-        title = model.thread.title or "New thread"
+        title = model.thread.title or "New chat"
         if model.thread.cwd:
             self._workspace_cwd = model.thread.cwd
 
@@ -921,9 +1171,39 @@ class ChatPanelWidget(QWidget):
             self._activity_banner.set_activity(model.run_state, model.activity_text)
 
         self.clear_conversation()
-        for item in _extract_model_items(model):
-            widget = self._build_item_widget(item)
-            self._insert_item_widget(item.id, widget)
+        ordered_items = _extract_model_items(model)
+
+        # Group consecutive work-step items into collapsible phase dropdowns
+        pending_steps: list[ThreadItem] = []
+
+        def _flush_steps(*, group_is_active: bool) -> None:
+            if not pending_steps:
+                return
+            group_id = f"{thread_id}:step:{pending_steps[0].id}"
+            group_widget = WorkStepGroupWidget(
+                group_id,
+                list(pending_steps),
+                active=group_is_active,
+                expanded=group_id in self._expanded_groups,
+                parent=self._messages_container,
+            )
+            group_widget.expanded_changed.connect(self._on_group_expanded_changed)
+            insert_index = max(0, self._messages_layout.count() - 1)
+            self._messages_layout.insertWidget(insert_index, group_widget)
+            self._step_groups.append(group_widget)
+            for step_item in pending_steps:
+                self._item_widgets[step_item.id] = group_widget
+            pending_steps.clear()
+
+        for item in ordered_items:
+            if _is_work_step_item(item):
+                pending_steps.append(item)
+            else:
+                _flush_steps(group_is_active=False)
+                widget = self._build_message_widget(item)
+                self._insert_item_widget(item.id, widget)
+
+        _flush_steps(group_is_active=is_active)
 
         if model.last_error:
             err_widget = MessageCardWidget(
@@ -948,7 +1228,7 @@ class ChatPanelWidget(QWidget):
         deltas: dict[tuple[str, str, str], str],
         active_thread_id: str | None,
     ) -> None:
-        """Apply coalesced streaming deltas incrementally to rendered item widgets."""
+        """Apply coalesced streaming deltas incrementally to messages and step groups."""
         if not deltas or active_thread_id is None:
             return
 
@@ -959,11 +1239,13 @@ class ChatPanelWidget(QWidget):
             updated = True
             widget = self._item_widgets.get(item_id)
             if widget is None:
-                widget = self._create_streaming_widget(field)
+                widget = self._create_streaming_widget(item_id, field)
                 self._insert_item_widget(item_id, widget)
 
             if isinstance(widget, MessageCardWidget):
                 widget.append_text(chunk)
+            elif isinstance(widget, WorkStepGroupWidget):
+                widget.append_item_delta(item_id, field, chunk)
             elif isinstance(widget, CollapsibleItemWidget):
                 if field == "stderr":
                     widget.append_body(f"[stderr] {chunk}")
@@ -974,15 +1256,12 @@ class ChatPanelWidget(QWidget):
             self._scroll_to_bottom()
 
     def show_approval(self, event: ApprovalRequestedEvent) -> None:
-        """Show the dedicated interactive approval card."""
         self._approval_card.show_request(event)
 
     def clear_approval(self, request_id: str) -> None:
-        """Clear the approval card if it matches request_id."""
         self._approval_card.clear_request(request_id)
 
     def insert_inline_comment(self, file_path: str, line_range: str, selected_text: str) -> None:
-        """Inject an inline diff comment reference directly into the prompt box."""
         snippet = (
             f"Regarding `{file_path}` ({line_range}):\n"
             f"```diff\n{selected_text}\n```\n"
@@ -1001,20 +1280,12 @@ class ChatPanelWidget(QWidget):
         self._messages_layout.insertWidget(insert_index, widget)
         self._item_widgets[item_id] = widget
 
-    def _create_streaming_widget(self, field: str) -> QWidget:
-        if field == "summary":
+    def _create_streaming_widget(self, item_id: str, field: str) -> QWidget:
+        if field in {"summary", "stdout", "stderr"}:
             return CollapsibleItemWidget(
-                "Reasoning",
+                "Reasoning" if field == "summary" else "Command Output",
                 "",
-                monospace=False,
-                expanded=False,
-                parent=self._messages_container,
-            )
-        if field in {"stdout", "stderr"}:
-            return CollapsibleItemWidget(
-                "Command Output",
-                "",
-                monospace=True,
+                monospace=(field != "summary"),
                 expanded=False,
                 parent=self._messages_container,
             )
@@ -1022,6 +1293,7 @@ class ChatPanelWidget(QWidget):
             return MessageCardWidget(
                 "Plan",
                 "",
+                item_id=item_id,
                 use_markdown=True,
                 card_kind="plan",
                 parent=self._messages_container,
@@ -1029,16 +1301,18 @@ class ChatPanelWidget(QWidget):
         return MessageCardWidget(
             "Codex",
             "",
+            item_id=item_id,
             use_markdown=True,
             card_kind="agent",
             parent=self._messages_container,
         )
 
-    def _build_item_widget(self, item: ThreadItem) -> QWidget:
+    def _build_message_widget(self, item: ThreadItem) -> QWidget:
         if isinstance(item, UserMessageItem):
             card = MessageCardWidget(
                 "You",
                 _format_user_item_text(item),
+                item_id=item.id,
                 use_markdown=False,
                 card_kind="user",
                 show_regenerate_on_hover=True,
@@ -1049,10 +1323,10 @@ class ChatPanelWidget(QWidget):
             card.regenerate_requested.connect(self._on_regenerate_requested)
             return card
         if isinstance(item, AgentMessageItem):
-            label = "Codex" if item.phase == "final_answer" else f"Codex ({item.phase})"
             return MessageCardWidget(
-                label,
+                "Codex",
                 item.text,
+                item_id=item.id,
                 use_markdown=True,
                 card_kind="agent",
                 parent=self._messages_container,
@@ -1061,87 +1335,29 @@ class ChatPanelWidget(QWidget):
             return MessageCardWidget(
                 "Plan",
                 item.markdown,
+                item_id=item.id,
                 use_markdown=True,
                 card_kind="plan",
-                parent=self._messages_container,
-            )
-        if isinstance(item, ReasoningItem):
-            body = item.summary or (item.raw or "")
-            return CollapsibleItemWidget(
-                "Reasoning",
-                body,
-                monospace=False,
-                expanded=False,
-                parent=self._messages_container,
-            )
-        if isinstance(item, CommandExecutionItem):
-            return CollapsibleItemWidget(
-                _format_command_title(item),
-                _format_command_body(item),
-                monospace=True,
-                expanded=False,
-                parent=self._messages_container,
-            )
-        if isinstance(item, FileChangeItem):
-            paths = ", ".join(c.path for c in item.changes) or "files"
-            body = "\n\n".join(c.diff or f"[{c.kind}] {c.path}" for c in item.changes)
-            return CollapsibleItemWidget(
-                f"File Changes: {paths} [{item.execution_status.value}]",
-                body,
-                monospace=True,
-                expanded=False,
-                parent=self._messages_container,
-            )
-        if isinstance(item, McpToolCallItem):
-            body = f"args: {json.dumps(item.arguments, indent=2)}\n\nresult:\n{item.result}"
-            return CollapsibleItemWidget(
-                f"MCP Tool: {item.server}.{item.tool} [{item.execution_status.value}]",
-                body,
-                monospace=True,
-                expanded=False,
-                parent=self._messages_container,
-            )
-        if isinstance(item, CollabToolCallItem):
-            body = f"prompt:\n{item.prompt}\n\nresult:\n{item.result}"
-            return CollapsibleItemWidget(
-                f"Subagent: {item.agent_role} [{item.execution_status.value}]",
-                body,
-                monospace=False,
-                expanded=False,
-                parent=self._messages_container,
-            )
-        if isinstance(item, WebSearchItem):
-            body = json.dumps(item.results, indent=2, ensure_ascii=False)
-            return CollapsibleItemWidget(
-                f"Web Search: {item.query}",
-                body,
-                monospace=True,
-                expanded=False,
-                parent=self._messages_container,
-            )
-        if isinstance(item, ContextCompactionItem):
-            return CollapsibleItemWidget(
-                f"Context Compacted ({item.tokens_before} -> {item.tokens_after} tokens)",
-                item.summary,
-                monospace=False,
-                expanded=False,
-                parent=self._messages_container,
-            )
-        if isinstance(item, FunctionCallOutputItem):
-            return CollapsibleItemWidget(
-                f"Tool Output: {item.tool_name}",
-                item.output,
-                monospace=True,
-                expanded=False,
                 parent=self._messages_container,
             )
         return MessageCardWidget(
             "Event",
             str(item),
+            item_id=item.id,
             use_markdown=False,
-            card_kind="system",
+            card_kind="agent",
             parent=self._messages_container,
         )
+
+    def _on_group_expanded_changed(self, group_id: str, expanded: bool) -> None:
+        if expanded:
+            self._expanded_groups.add(group_id)
+        else:
+            self._expanded_groups.discard(group_id)
+
+    def _on_yolo_toggled(self, checked: bool) -> None:
+        self._yolo_btn.setText("⚡ YOLO: ON" if checked else "⚡ YOLO: OFF")
+        self.auto_approve_toggled.emit(checked)
 
     def _scroll_to_bottom(self) -> None:
         scrollbar = self._scroll_area.verticalScrollBar()
@@ -1200,10 +1416,10 @@ class ChatPanelWidget(QWidget):
         self._clear_attachments()
         self.prompt_submitted.emit(text, attachments)
 
-    def _on_regenerate_requested(self, text: str) -> None:
+    def _on_regenerate_requested(self, item_id: str, text: str) -> None:
         if self._is_running or not text.strip():
             return
-        self.regenerate_requested.emit(text.strip())
+        self.regenerate_requested.emit(item_id, text.strip())
 
     def _on_approval_decision(self, request_id: str, decision_value: str) -> None:
         self._approval_card.clear_request(request_id)

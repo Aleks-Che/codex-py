@@ -167,6 +167,7 @@ class DesktopBackendController:
         self._project_by_primary: dict[str, str] = {}
         self._selected_project_cwd: str | None = None
         self._saved_active_thread_id: str | None = None
+        self._auto_approve: bool = False
         self._threads: dict[str, ThreadUiModel] = {}
         self._hydrated_threads: set[str] = set()
         self._active_turns: dict[str, TurnHandle] = {}
@@ -184,6 +185,22 @@ class DesktopBackendController:
     @property
     def saved_active_thread_id(self) -> str | None:
         return self._saved_active_thread_id
+
+    @property
+    def auto_approve(self) -> bool:
+        """Whether YOLO / auto-approve mode is enabled for desktop approvals."""
+        return self._auto_approve
+
+    def set_auto_approve(self, enabled: bool) -> None:
+        """Enable or disable YOLO auto-approve and immediately unblock pending approvals."""
+        self._auto_approve = enabled
+        self._save_desktop_state()
+        if enabled:
+            for tid, model in list(self._threads.items()):
+                for req_id in list(model.pending_approvals):
+                    self.resolve_approval(tid, req_id, ApprovalDecision.ACCEPT_FOR_SESSION)
+            for (tid, req_id) in list(self._orphan_approvals):
+                self.resolve_approval(tid, req_id, ApprovalDecision.ACCEPT_FOR_SESSION)
 
     def _load_desktop_state(self) -> None:
         if not self._state_file.exists():
@@ -228,6 +245,10 @@ class DesktopBackendController:
         if isinstance(sel_thr, str) and sel_thr.strip():
             self._saved_active_thread_id = sel_thr
 
+        auto_app = raw.get("auto_approve")
+        if isinstance(auto_app, bool):
+            self._auto_approve = auto_app
+
     def _save_desktop_state(self) -> None:
         if not self._persist_state:
             return
@@ -238,6 +259,7 @@ class DesktopBackendController:
             ],
             "selected_project_cwd": self._selected_project_cwd,
             "active_thread_id": self._saved_active_thread_id,
+            "auto_approve": self._auto_approve,
         }
         try:
             self._state_file.parent.mkdir(parents=True, exist_ok=True)
@@ -516,7 +538,7 @@ class DesktopBackendController:
             return model
 
         events = await client.thread_read_events(thread_id, after_seq=0)
-        if events:
+        if events or force:
             model.items.clear()
             model.item_order.clear()
             model.changed_files.clear()
@@ -601,6 +623,61 @@ class DesktopBackendController:
         if handle.turn_id not in self._completed_turn_ids:
             self._active_turns[thread_id] = handle
         return handle
+
+    async def regenerate_from_item(
+        self,
+        thread_id: str,
+        user_item_id: str,
+        text: str,
+        *,
+        mode: WorkMode = WorkMode.DEFAULT,
+        provider: str | None = None,
+        model: str | None = None,
+    ) -> TurnHandle:
+        """Revert thread history before ``user_item_id``'s turn and re-run without duplicating."""
+        client = self._require_client()
+        events = await client.thread_read_events(thread_id, after_seq=0)
+
+        target_turn_id: str | None = None
+        target_item_seq: int | None = None
+        for ev in events:
+            if isinstance(ev, (ItemStartedEvent, ItemCompletedEvent)) and (
+                ev.item.id == user_item_id
+            ):
+                target_turn_id = ev.turn_id
+                target_item_seq = ev.seq
+                break
+
+        revert_to_seq: int | None = None
+        if target_turn_id is not None:
+            for ev in events:
+                if isinstance(ev, TurnStartedEvent) and ev.turn_id == target_turn_id:
+                    revert_to_seq = max(1, ev.seq - 1)
+                    break
+        if revert_to_seq is None and target_item_seq is not None:
+            revert_to_seq = max(1, target_item_seq - 1)
+
+        if revert_to_seq is not None:
+            await client.thread_revert(thread_id, to_seq=revert_to_seq)
+            await self.load_thread_history(thread_id, force=True)
+        else:
+            # Fallback for ephemeral threads: trim in-memory UI items from user_item_id onwards
+            ui_model = self._threads.get(thread_id)
+            if ui_model is not None and user_item_id in ui_model.item_order:
+                cut_idx = ui_model.item_order.index(user_item_id)
+                for stale_id in ui_model.item_order[cut_idx:]:
+                    ui_model.items.pop(stale_id, None)
+                ui_model.item_order = ui_model.item_order[:cut_idx]
+                ui_model.last_error = None
+                self._notify_state_changed(thread_id)
+
+        return await self.send_prompt(
+            thread_id,
+            text,
+            mode=mode,
+            provider=provider,
+            model=model,
+        )
 
     async def interrupt_thread(self, thread_id: str) -> bool:
         """Interrupt the currently running turn on ``thread_id``, if any."""
@@ -712,6 +789,13 @@ class DesktopBackendController:
         self,
         event: ApprovalRequestedEvent,
     ) -> ApprovalDecision:
+        if self._auto_approve:
+            model = self._threads.get(event.thread_id)
+            if model is not None:
+                model.activity_text = f"Auto-approved: {event.summary}"
+                self._notify_state_changed(event.thread_id)
+            return ApprovalDecision.ACCEPT_FOR_SESSION
+
         loop = asyncio.get_running_loop()
         future: asyncio.Future[ApprovalDecision] = loop.create_future()
         pending = PendingApprovalState(event=event, future=future)

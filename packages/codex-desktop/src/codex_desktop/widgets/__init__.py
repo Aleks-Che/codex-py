@@ -8,6 +8,7 @@ from codex_desktop.widgets.chat_panel import (
     ChatPanelWidget,
     CollapsibleItemWidget,
     MessageCardWidget,
+    WorkStepGroupWidget,
 )
 from codex_desktop.widgets.diff_viewer import DiffSyntaxHighlighter, NativeDiffPanelWidget
 from codex_desktop.widgets.settings_dialog import (
@@ -29,4 +30,5 @@ __all__ = [
     "NativeDiffPanelWidget",
     "ProjectSidebarWidget",
     "SettingsDialog",
+    "WorkStepGroupWidget",
 ]

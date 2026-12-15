@@ -440,6 +440,27 @@ QPushButton#regenerateButton:hover {{
     border-color: {p.border_strong};
 }}
 
+QPushButton#yoloToggle {{
+    background-color: {p.bg_elevated};
+    color: {p.fg_secondary};
+    border: 1px solid {p.border_subtle};
+    border-radius: 8px;
+    padding: 4px 10px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+
+QPushButton#yoloToggle:hover {{
+    border-color: {p.border_strong};
+    color: {p.fg_primary};
+}}
+
+QPushButton#yoloToggle:checked {{
+    background-color: {p.status_approval_bg};
+    color: {p.status_approval_fg};
+    border: 1px solid {p.status_approval_fg};
+}}
+
 QPushButton#approveButton, QPushButton[role="approve"] {{
     background-color: {p.approve_bg};
     color: {p.accent_on_primary};
@@ -527,23 +548,81 @@ QLabel[status="error"] {{
     border: 1px solid {p.status_error_fg};
 }}
 
-/* === Timeline & Collapsible Cards === */
+/* === Flat Codex-Style Chat Messages & Grouped Work Steps === */
+QFrame#agentMessageFlat,
+QFrame#userMessageContainer,
+QFrame#planFlat {{
+    background-color: transparent;
+    border: none;
+    padding: 2px 4px;
+}}
+
+QFrame#userMessageBubble {{
+    background-color: {p.bg_elevated};
+    border: none;
+    border-radius: 10px;
+    padding: 8px 12px;
+}}
+
+QWidget#stepGroup {{
+    background-color: transparent;
+    border: none;
+}}
+
+QPushButton#stepGroupHeader {{
+    background-color: transparent;
+    border: none;
+    border-radius: 6px;
+    color: {p.fg_secondary};
+    text-align: left;
+    padding: 5px 8px;
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+QPushButton#stepGroupHeader:hover {{
+    background-color: {p.bg_hover};
+    color: {p.fg_primary};
+}}
+
+QFrame#stepGroupBody {{
+    background-color: transparent;
+    border: none;
+    border-left: 2px solid {p.border_subtle};
+    margin-left: 12px;
+    padding-left: 10px;
+}}
+
+QLabel#stepItemTitle {{
+    color: {p.fg_secondary};
+    font-size: 12px;
+    font-weight: 600;
+    padding: 2px 0px;
+}}
+
+QPlainTextEdit#stepItemDetail {{
+    background-color: transparent;
+    color: {p.fg_muted};
+    border: none;
+    padding: 0px 0px 4px 10px;
+    font-size: 11px;
+}}
+
+QTextBrowser#messageBody {{
+    background-color: transparent;
+    border: none;
+    padding: 0px;
+}}
+
 QFrame#timelineCard,
-QFrame#userMessageCard,
-QFrame#agentMessageCard,
 QFrame#toolCard,
 QFrame#reasoningCard,
-QFrame#planCard,
 QFrame#diffCard,
 QFrame[card="true"] {{
     background-color: {p.bg_surface};
     border: 1px solid {p.border_subtle};
     border-radius: 8px;
     padding: 8px;
-}}
-
-QFrame#userMessageCard {{
-    background-color: {p.bg_elevated};
 }}
 
 QFrame#approvalCard {{

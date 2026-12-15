@@ -16,8 +16,20 @@ from PySide6.QtWidgets import QApplication
 from codex_core import CodexEngine, FakeModelProvider, JsonlRolloutStore, ModelChunk
 from codex_desktop.controller import DesktopBackendController
 from codex_desktop.state import ThreadUiModel
-from codex_desktop.widgets.chat_panel import ChatPanelWidget, MessageCardWidget
-from codex_protocol import TextInput, Thread, UserMessageItem
+from codex_desktop.widgets.chat_panel import (
+    ChatPanelWidget,
+    MessageCardWidget,
+    WorkStepGroupWidget,
+)
+from codex_protocol import (
+    AgentMessageItem,
+    CommandExecutionItem,
+    FunctionCallOutputItem,
+    ReasoningItem,
+    TextInput,
+    Thread,
+    UserMessageItem,
+)
 
 
 def _ensure_qapp() -> QApplication:
@@ -159,8 +171,8 @@ async def test_controller_updates_activity_text_and_captures_turn_error(tmp_path
 def test_user_message_hover_regenerate_button() -> None:
     _ensure_qapp()
     panel = ChatPanelWidget()
-    regenerated: list[str] = []
-    panel.regenerate_requested.connect(regenerated.append)
+    regenerated: list[tuple[str, str]] = []
+    panel.regenerate_requested.connect(lambda iid, txt: regenerated.append((iid, txt)))
 
     thread = Thread(cwd="/repo", model="MiniMax-M3.1-Flash", provider="MiniMax")
     model = ThreadUiModel(thread=thread)
@@ -181,9 +193,9 @@ def test_user_message_hover_regenerate_button() -> None:
     QApplication.sendEvent(card, enter_ev)
     assert regen_btn.isHidden() is False
 
-    # Clicking emits regenerate_requested with the original prompt text
+    # Clicking emits regenerate_requested(item_id, text)
     regen_btn.click()
-    assert regenerated == ["Write a Tetris game"]
+    assert regenerated == [(user_item.id, "Write a Tetris game")]
 
     # Leave hides the button again
     QApplication.sendEvent(card, QEvent(QEvent.Type.Leave))
@@ -192,6 +204,123 @@ def test_user_message_hover_regenerate_button() -> None:
     # Disabled while agent is running
     panel.set_running(True)
     assert regen_btn.isEnabled() is False
+
+
+def test_grouped_work_steps_dropdown_and_flat_messages() -> None:
+    _ensure_qapp()
+    panel = ChatPanelWidget()
+    thread = Thread(cwd="/repo", model="m1", provider="fake")
+    model = ThreadUiModel(thread=thread, run_state="running")
+
+    u_item = UserMessageItem(content=[TextInput(text="Build snake")])
+    r_item = ReasoningItem(summary="Planning game loop")
+    t_item = FunctionCallOutputItem(tool_name="read_file", output="ok")
+    c_item = CommandExecutionItem(command="pytest -q", cwd="/repo", exit_code=0)
+    a_item = AgentMessageItem(text="All done!", phase="final_answer")
+
+    for it in (u_item, r_item, t_item, c_item, a_item):
+        model.upsert_item(it)
+
+    panel.render_thread(model)
+    # 3 intermediate steps collapsed into ONE dropdown group
+    assert len(panel.step_groups) == 1
+    group = panel.step_groups[0]
+    assert isinstance(group, WorkStepGroupWidget)
+    assert group.step_count == 3
+    assert group.is_expanded is False
+    assert "3 steps" in group.header_text
+    assert "pytest -q" in group.header_text
+
+    # Expanding persists across re-render
+    group.header_button.click()
+    assert group.is_expanded is True
+    panel.render_thread(model)
+    assert panel.step_groups[0].is_expanded is True
+
+
+async def test_yolo_auto_approve_and_regenerate_replaces_without_duplicate(tmp_path: Path) -> None:
+    state_file = tmp_path / "desktop_state.json"
+    sessions_dir = tmp_path / "sessions"
+    approval_prompts: list[str] = []
+
+    scripted = [
+        # Turn 1: write_file + run_command -> final answer
+        [
+            ModelChunk(
+                tool_calls=[
+                    {
+                        "id": "call_w1",
+                        "name": "write_file",
+                        "arguments": {"path": "game.py", "content": "print('v1')\n"},
+                    },
+                    {
+                        "id": "call_c1",
+                        "name": "run_command",
+                        "arguments": {"command": "python -c \"print('ok')\""},
+                    },
+                ],
+                finish_reason="tool_calls",
+            )
+        ],
+        [ModelChunk(text_delta="Version 1 built", finish_reason="stop")],
+        # Regenerated turn: clean text answer
+        [ModelChunk(text_delta="Version 2 regenerated", finish_reason="stop")],
+    ]
+    engine = CodexEngine(
+        provider=FakeModelProvider(scripted_responses=scripted),
+        store=JsonlRolloutStore(sessions_dir=sessions_dir),
+    )
+    ctrl = DesktopBackendController(
+        engine=engine,
+        state_file=state_file,
+        persist_state=True,
+        on_approval_requested=lambda ev: approval_prompts.append(ev.request_id),
+    )
+    ctrl.set_auto_approve(True)
+    assert ctrl.auto_approve is True
+
+    async with ctrl:
+        model = await ctrl.create_thread(cwd=str(tmp_path), provider="fake", model="m1")
+        h1 = await ctrl.send_prompt(model.thread.id, "Write a game")
+        await h1.wait()
+
+        # Both write_file and run_command ran with ZERO approval prompts!
+        assert approval_prompts == []
+        assert (tmp_path / "game.py").exists()
+
+        ui_after_t1 = ctrl.get_thread_model(model.thread.id)
+        assert ui_after_t1 is not None
+        user_items_t1 = [
+            it for it in ui_after_t1.items.values() if isinstance(it, UserMessageItem)
+        ]
+        assert len(user_items_t1) == 1
+        first_user_id = user_items_t1[0].id
+
+        # Regenerate from that user message -> must NOT duplicate user message!
+        h2 = await ctrl.regenerate_from_item(
+            model.thread.id,
+            first_user_id,
+            "Write a game",
+            provider="fake",
+            model="m1",
+        )
+        res2 = await h2.wait()
+        assert "Version 2 regenerated" in res2.final_response
+
+        ui_after_regen = ctrl.get_thread_model(model.thread.id)
+        assert ui_after_regen is not None
+        user_items_regen = [
+            it for it in ui_after_regen.items.values() if isinstance(it, UserMessageItem)
+        ]
+        assert len(user_items_regen) == 1
+
+    # Verify YOLO preference persisted across restart
+    ctrl_reloaded = DesktopBackendController(
+        engine=engine,
+        state_file=state_file,
+        persist_state=True,
+    )
+    assert ctrl_reloaded.auto_approve is True
 
 
 async def test_projects_and_chat_history_persist_across_restart(tmp_path: Path) -> None:
