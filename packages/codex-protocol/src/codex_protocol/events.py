@@ -33,6 +33,8 @@ class TurnStartedEvent(BaseEvent):
     type: Literal["turn.started"] = "turn.started"
     thread_id: str
     turn_id: str
+    task_id: str | None = None
+    is_continuation: bool = False
     idempotency_key: str | None = None
 
 

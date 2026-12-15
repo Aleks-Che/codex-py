@@ -509,6 +509,54 @@ def _validate_output_schema(final_response: str, output_schema: dict[str, Any]) 
         raise ValueError("Final JSON response does not match output_schema type 'array'")
 
 
+_CONTINUATION_PHRASES: frozenset[str] = frozenset(
+    {
+        "continue",
+        "go",
+        "go on",
+        "keep going",
+        "resume",
+        "proceed",
+        "next",
+        "more",
+        "ok",
+        "okay",
+        "yes",
+        "yep",
+        "do it",
+        "продолжай",
+        "продолжи",
+        "продолжить",
+        "продолжаем",
+        "дальше",
+        "далее",
+        "давай",
+        "давай дальше",
+        "поехали",
+        "ок",
+        "окей",
+        "хорошо",
+        "ладно",
+        "да",
+    }
+)
+
+
+def _normalize_prompt_key(text: str) -> str:
+    return " ".join(text.strip().lower().split())
+
+
+def _is_continuation_text(text: str) -> bool:
+    cleaned = _normalize_prompt_key(text).strip(".!?,;…\"'")
+    return cleaned in _CONTINUATION_PHRASES
+
+
+def _is_empty_resume_inputs(inputs: list[InputItem], rendered_text: str) -> bool:
+    return not inputs or (
+        not rendered_text.strip() and all(isinstance(inp, TextInput) for inp in inputs)
+    )
+
+
 async def _return_existing_turn(turn: Turn) -> Turn:
     return turn
 
@@ -587,6 +635,10 @@ class CodexEngine:
         self._thread_messages: dict[str, list[dict[str, Any]]] = {}
         self._thread_last_usage: dict[str, tuple[int, int]] = {}
         self._thread_body_parts: dict[str, list[str]] = {}
+        self._thread_open_task_id: dict[str, str] = {}
+        self._thread_last_task_id: dict[str, str] = {}
+        self._thread_open_task_prompt: dict[str, str] = {}
+        self._thread_task_state_loaded: set[str] = set()
 
         self._thread_configs: dict[str, CodexConfig] = {}
         self._thread_instructions: dict[str, str] = {}
@@ -1147,6 +1199,10 @@ class CodexEngine:
             await self._store.replace_events(thread_id, kept)
 
         self._thread_messages.pop(thread_id, None)
+        self._thread_open_task_id.pop(thread_id, None)
+        self._thread_last_task_id.pop(thread_id, None)
+        self._thread_open_task_prompt.pop(thread_id, None)
+        self._thread_task_state_loaded.discard(thread_id)
         body_text = extract_body_text(kept)
         self._thread_body_parts[thread_id] = [body_text] if body_text else []
 
@@ -1219,6 +1275,10 @@ class CodexEngine:
         )
         self._seq.pop(thread_id, None)
         self._thread_messages.pop(thread_id, None)
+        self._thread_open_task_id.pop(thread_id, None)
+        self._thread_last_task_id.pop(thread_id, None)
+        self._thread_open_task_prompt.pop(thread_id, None)
+        self._thread_task_state_loaded.discard(thread_id)
         self._thread_body_parts.pop(thread_id, None)
         self._thread_configs.pop(thread_id, None)
         self._thread_instructions.pop(thread_id, None)
@@ -1385,6 +1445,64 @@ class CodexEngine:
             )
         return messages, cfg, approval_policy
 
+    async def _ensure_open_task_state(self, thread_id: str) -> None:
+        if thread_id in self._thread_task_state_loaded:
+            return
+        self._thread_task_state_loaded.add(thread_id)
+        prior_events = await self._store.read_events(thread_id, after_seq=0)
+        open_tid: str | None = None
+        last_tid: str | None = None
+        open_prompt: str | None = None
+        current_turn_id: str | None = None
+        current_turn_explicit = False
+        current_turn_is_cont = False
+        for ev in prior_events:
+            if isinstance(ev, TurnStartedEvent):
+                current_turn_id = ev.turn_id
+                current_turn_explicit = ev.task_id is not None or ev.is_continuation
+                if ev.task_id:
+                    resolved = ev.task_id
+                    current_turn_is_cont = ev.is_continuation or (
+                        open_tid is not None and resolved == open_tid
+                    )
+                elif ev.is_continuation and (open_tid or last_tid):
+                    resolved = open_tid or last_tid or ev.turn_id
+                    current_turn_is_cont = True
+                elif open_tid is not None:
+                    resolved = open_tid
+                    current_turn_is_cont = True
+                else:
+                    resolved = ev.turn_id
+                    current_turn_is_cont = False
+                open_tid = resolved
+                last_tid = resolved
+            elif (
+                isinstance(ev, ItemCompletedEvent)
+                and isinstance(ev.item, UserMessageItem)
+                and ev.turn_id == current_turn_id
+            ):
+                norm = _normalize_prompt_key(_render_inputs(ev.item.content))
+                if not current_turn_is_cont or open_prompt is None:
+                    open_prompt = norm
+                elif (
+                    not current_turn_explicit
+                    and not _is_continuation_text(norm)
+                    and norm != open_prompt
+                ):
+                    open_tid = ev.turn_id
+                    last_tid = ev.turn_id
+                    open_prompt = norm
+                    current_turn_is_cont = False
+            elif isinstance(ev, TurnCompletedEvent) and ev.status == TurnStatus.COMPLETED:
+                open_tid = None
+                open_prompt = None
+        if open_tid is not None:
+            self._thread_open_task_id[thread_id] = open_tid
+        if last_tid is not None:
+            self._thread_last_task_id[thread_id] = last_tid
+        if open_prompt is not None:
+            self._thread_open_task_prompt[thread_id] = open_prompt
+
     def _has_active_turn_for_thread(self, thread_id: str) -> bool:
         stale_keys: list[tuple[str, str]] = []
         active = False
@@ -1449,12 +1567,40 @@ class CodexEngine:
             if not thread.ephemeral:
                 await self._sync_index(thread)
 
+        await self._ensure_open_task_state(thread_id)
+        rendered_input = _render_inputs(inputs)
+        is_empty_resume = _is_empty_resume_inputs(inputs, rendered_input)
+        norm_input = _normalize_prompt_key(rendered_input)
+        open_task_id = self._thread_open_task_id.get(thread_id)
+        last_task_id = self._thread_last_task_id.get(thread_id)
+        open_prompt = self._thread_open_task_prompt.get(thread_id)
+
         turn = Turn(
             thread_id=thread_id,
             idempotency_key=idempotency_key,
             mode=mode,
             status=TurnStatus.RUNNING,
         )
+        if is_empty_resume and (open_task_id or last_task_id):
+            turn.task_id = open_task_id or last_task_id
+            turn.is_continuation = True
+        elif open_task_id is not None and (
+            _is_continuation_text(rendered_input)
+            or (open_prompt is not None and norm_input == open_prompt)
+        ):
+            turn.task_id = open_task_id
+            turn.is_continuation = True
+        else:
+            turn.task_id = turn.id
+            turn.is_continuation = False
+            if norm_input:
+                self._thread_open_task_prompt[thread_id] = norm_input
+            else:
+                self._thread_open_task_prompt.pop(thread_id, None)
+
+        self._thread_open_task_id[thread_id] = turn.task_id or turn.id
+        self._thread_last_task_id[thread_id] = turn.task_id or turn.id
+
         if idempotency_key is not None:
             self._idempotency[(thread_id, idempotency_key)] = turn
 
@@ -2002,6 +2148,8 @@ class CodexEngine:
                 TurnStartedEvent(
                     thread_id=thread.id,
                     turn_id=turn.id,
+                    task_id=turn.task_id,
+                    is_continuation=turn.is_continuation,
                     idempotency_key=turn.idempotency_key,
                 ),
                 fsync=True,
@@ -2009,10 +2157,7 @@ class CodexEngine:
             )
 
             rendered_user_text = _render_inputs(inputs)
-            is_resume_turn = not inputs or (
-                not rendered_user_text.strip()
-                and all(isinstance(inp, TextInput) for inp in inputs)
-            )
+            is_resume_turn = _is_empty_resume_inputs(inputs, rendered_user_text)
             if not is_resume_turn:
                 user_item = UserMessageItem(content=list(inputs), status=ItemStatus.IN_PROGRESS)
                 await self._emit(
@@ -2642,6 +2787,9 @@ class CodexEngine:
             turn.tokens_per_second = avg_tps
             turn.status = TurnStatus.COMPLETED
             turn.completed_at = _utcnow()
+            if not hit_iteration_limit:
+                self._thread_open_task_id.pop(thread.id, None)
+                self._thread_open_task_prompt.pop(thread.id, None)
             await self._store.save_turn(turn)
             self._active_turns.pop(key, None)
             self._active_turn_meta.pop(key, None)

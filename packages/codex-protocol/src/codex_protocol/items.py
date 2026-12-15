@@ -247,6 +247,8 @@ class TokenUsage(BaseModel):
 class Turn(BaseModel):
     id: str = Field(default_factory=lambda: _new_id("turn"))
     thread_id: str
+    task_id: str | None = None
+    is_continuation: bool = False
     idempotency_key: str | None = None
     mode: WorkMode = WorkMode.DEFAULT
     status: TurnStatus = TurnStatus.QUEUED

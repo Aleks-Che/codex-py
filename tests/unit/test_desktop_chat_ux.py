@@ -30,6 +30,7 @@ from codex_protocol import (
     FileChangeEntry,
     FileChangeItem,
     FunctionCallOutputItem,
+    ItemStatus,
     ReasoningItem,
     TextInput,
     Thread,
@@ -772,3 +773,226 @@ async def test_turn_duration_and_speed_persisted_in_jsonl_and_restored(tmp_path:
         restored_stats = rehydrated.completed_turn_metrics[h.turn_id]
         assert restored_stats.duration_seconds == done.duration_seconds
         assert restored_stats.tokens_per_second == done.tokens_per_second
+
+
+def test_multi_turn_task_span_folds_retries_continuations_and_empty_resume() -> None:
+    _ensure_qapp()
+    panel = ChatPanelWidget()
+    thread = Thread(cwd="/repo", model="m1", provider="fake")
+    model = ThreadUiModel(thread=thread, run_state="idle")
+
+    # Task 1: failed initial attempt -> duplicate retry (interrupted) -> "продолжай" (interrupted)
+    # -> "go" (interrupted) -> empty resume turn (completed with final_answer).
+    u1_fail = UserMessageItem(content=[TextInput(text="Create zombie shooter")])
+    model.upsert_item(u1_fail, turn_id="t1")
+    model.failed_turn_ids.add("t1")
+
+    u2_retry = UserMessageItem(content=[TextInput(text="Create zombie shooter")])
+    c2 = AgentMessageItem(text="Scaffolding project.", phase="commentary")
+    cmd2_fail = CommandExecutionItem(
+        command="pytest",
+        cwd="/repo",
+        exit_code=1,
+        status=ItemStatus.FAILED,
+    )
+    for it in (u2_retry, c2, cmd2_fail):
+        model.upsert_item(it, turn_id="t2")
+    model.completed_turn_metrics["t2"] = TurnCompletionStats(
+        turn_id="t2",
+        duration_seconds=30.0,
+        tokens_per_second=20.0,
+        output_tokens=600,
+        interrupted=True,
+    )
+
+    u3_cont = UserMessageItem(content=[TextInput(text="продолжай")])
+    c3 = AgentMessageItem(text="Adding zombie waves.", phase="commentary")
+    r3 = ReasoningItem(summary="Implementing spawner")
+    for it in (u3_cont, c3, r3):
+        model.upsert_item(it, turn_id="t3")
+    model.completed_turn_metrics["t3"] = TurnCompletionStats(
+        turn_id="t3",
+        duration_seconds=45.0,
+        tokens_per_second=40.0,
+        output_tokens=1800,
+        interrupted=True,
+    )
+
+    u4_go = UserMessageItem(content=[TextInput(text="go")])
+    t4 = FunctionCallOutputItem(tool_name="read_file", output="main.py")
+    for it in (u4_go, t4):
+        model.upsert_item(it, turn_id="t4")
+    model.completed_turn_metrics["t4"] = TurnCompletionStats(
+        turn_id="t4",
+        duration_seconds=15.0,
+        tokens_per_second=40.0,
+        output_tokens=600,
+        interrupted=True,
+    )
+
+    # Empty resume turn: NO UserMessageItem!
+    c5 = AgentMessageItem(text="Running final verification.", phase="commentary")
+    final1 = AgentMessageItem(text="Shooter game created and tested.", phase="final_answer")
+    for it in (c5, final1):
+        model.upsert_item(it, turn_id="t5")
+    model.completed_turn_metrics["t5"] = TurnCompletionStats(
+        turn_id="t5",
+        duration_seconds=60.0,
+        tokens_per_second=50.0,
+        output_tokens=3000,
+        interrupted=False,
+    )
+
+    # Task 2: brand-new user prompt starts a separate task span!
+    u6_new = UserMessageItem(content=[TextInput(text="Add boss fights")])
+    t6 = FunctionCallOutputItem(tool_name="write_file", output="ok")
+    final2 = AgentMessageItem(text="Boss fights added!", phase="final_answer")
+    for it in (u6_new, t6, final2):
+        model.upsert_item(it, turn_id="t6")
+    model.completed_turn_metrics["t6"] = TurnCompletionStats(
+        turn_id="t6",
+        duration_seconds=20.0,
+        tokens_per_second=55.0,
+        output_tokens=1100,
+        interrupted=False,
+    )
+
+    panel.render_thread(model)
+
+    top_cards = {
+        w for w in panel.item_widgets.values() if isinstance(w, MessageCardWidget)
+    }
+    assert len(top_cards) == 4
+    assert isinstance(panel.item_widgets[u1_fail.id], MessageCardWidget)
+    assert isinstance(panel.item_widgets[final1.id], MessageCardWidget)
+    assert isinstance(panel.item_widgets[u6_new.id], MessageCardWidget)
+    assert isinstance(panel.item_widgets[final2.id], MessageCardWidget)
+
+    assert len(panel.step_groups) == 2
+    g1, g2 = panel.step_groups
+    assert g1.is_expanded is False
+    assert g1.header_text.startswith("✓ Worked for 2m 30s")
+    assert g1.step_count == 9
+    for folded in (u2_retry, c2, cmd2_fail, u3_cont, c3, r3, u4_go, t4, c5):
+        assert panel.item_widgets[folded.id] is g1
+
+    assert g2.is_expanded is False
+    assert g2.header_text.startswith("✓ Worked for 20.0s")
+    assert g2.step_count == 1
+    assert panel.item_widgets[t6.id] is g2
+
+    # Exactly 2 footers (no intermediate 'interrupted' footers for t2..t4)
+    assert set(panel.turn_metrics_labels.keys()) == {"t5", "t6"}
+    assert "2m 30s" in panel.turn_metrics_labels["t5"].text()
+    assert "interrupted" not in panel.turn_metrics_labels["t5"].text()
+    assert "20.0s" in panel.turn_metrics_labels["t6"].text()
+    panel.close()
+
+
+async def test_engine_tracks_explicit_task_id_and_is_continuation_across_restart(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+
+    class _TaskBoundaryProvider(FakeModelProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self._call = 0
+
+        async def stream(self, **kwargs: Any) -> Any:
+            self._call += 1
+            if self._call == 1:
+                raise RuntimeError("HTTP 402 insufficient balance")
+            if self._call == 2:
+                yield ModelChunk(text_delta="Working...")
+                await asyncio.sleep(5.0)
+                yield ModelChunk(finish_reason="stop")
+                return
+            yield ModelChunk(text_delta=f"Completed call {self._call}", finish_reason="stop")
+
+    sessions_dir = tmp_path / "sessions"
+    store = JsonlRolloutStore(sessions_dir)
+    provider = _TaskBoundaryProvider()
+    engine1 = CodexEngine(
+        provider=provider,
+        store=store,
+        config=CodexConfig(model_provider="fake", model="fake"),
+        enable_subagents=False,
+    )
+    thread = await engine1.start_thread(cwd=str(tmp_path), provider="fake", model="fake")
+
+    # Turn 1: fails -> opens task_id = t1.id
+    t1 = await engine1.run_turn(
+        thread_id=thread.id,
+        inputs=[TextInput(text="Build game")],
+    )
+    assert t1.status == TurnStatus.FAILED
+    assert t1.task_id == t1.id
+    assert t1.is_continuation is False
+
+    # Turn 2: retries identical prompt -> links to t1.id as continuation, then interrupted
+    t2, t2_task = await engine1.start_turn_task(
+        thread_id=thread.id,
+        inputs=[TextInput(text="Build game")],
+    )
+    assert t2.task_id == t1.id
+    assert t2.is_continuation is True
+    await asyncio.sleep(0.05)
+    await engine1.interrupt_turn(thread.id, t2.id)
+    t2_done = await t2_task
+    assert t2_done.status == TurnStatus.INTERRUPTED
+
+    # Fresh engine (simulating full app restart): "продолжай" still links to t1.id and closes it!
+    engine2 = CodexEngine(
+        provider=FakeModelProvider(
+            scripted_responses=[
+                [ModelChunk(text_delta="Game finished!", finish_reason="stop")],
+                [ModelChunk(text_delta="Sounds added!", finish_reason="stop")],
+                [ModelChunk(text_delta="Polished!", finish_reason="stop")],
+            ]
+        ),
+        store=JsonlRolloutStore(sessions_dir),
+        config=CodexConfig(model_provider="fake", model="fake"),
+        enable_subagents=False,
+    )
+    t3 = await engine2.run_turn(
+        thread_id=thread.id,
+        inputs=[TextInput(text="продолжай")],
+    )
+    assert t3.status == TurnStatus.COMPLETED
+    assert t3.task_id == t1.id
+    assert t3.is_continuation is True
+
+    # Turn 4: after clean completion, new prompt opens a brand-new task_id = t4.id
+    t4 = await engine2.run_turn(
+        thread_id=thread.id,
+        inputs=[TextInput(text="Add sound effects")],
+    )
+    assert t4.status == TurnStatus.COMPLETED
+    assert t4.task_id == t4.id
+    assert t4.is_continuation is False
+
+    # Turn 5: empty resume inherits latest task_id (t4.id) as continuation
+    t5 = await engine2.run_turn(thread_id=thread.id, inputs=[])
+    assert t5.task_id == t4.id
+    assert t5.is_continuation is True
+
+    # Verify DesktopBackendController hydrates task_ids, continuations, and failed turns
+    ctrl = DesktopBackendController(
+        engine=engine2,
+        config=CodexConfig(model_provider="fake", model="fake"),
+        persist_state=False,
+    )
+    async with ctrl:
+        await ctrl.refresh_threads()
+        rehydrated = await ctrl.load_thread_history(thread.id, force=True)
+        assert rehydrated is not None
+        assert rehydrated.failed_turn_ids == {t1.id}
+        assert rehydrated.turn_task_ids[t1.id] == t1.id
+        assert rehydrated.turn_task_ids[t2.id] == t1.id
+        assert rehydrated.turn_task_ids[t3.id] == t1.id
+        assert rehydrated.turn_task_ids[t4.id] == t4.id
+        assert rehydrated.turn_task_ids[t5.id] == t4.id
+        assert {t2.id, t3.id, t5.id}.issubset(rehydrated.continuation_turn_ids)
+        assert t1.id not in rehydrated.continuation_turn_ids
+        assert t4.id not in rehydrated.continuation_turn_ids

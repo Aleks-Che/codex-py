@@ -904,6 +904,9 @@ class DesktopBackendController:
             model.items.clear()
             model.item_order.clear()
             model.item_turn_ids.clear()
+            model.turn_task_ids.clear()
+            model.continuation_turn_ids.clear()
+            model.failed_turn_ids.clear()
             model.completed_turn_metrics.clear()
             model.changed_files.clear()
             model.usage = TokenUsage()
@@ -916,6 +919,10 @@ class DesktopBackendController:
                     model.thread.last_seq = ev.seq
                 if isinstance(ev, TurnStartedEvent):
                     turn_start_times[ev.turn_id] = ev.timestamp.timestamp()
+                    if ev.task_id:
+                        model.turn_task_ids[ev.turn_id] = ev.task_id
+                    if ev.is_continuation:
+                        model.continuation_turn_ids.add(ev.turn_id)
                 elif isinstance(ev, (ItemStartedEvent, ItemCompletedEvent)):
                     item_copy = ev.item.model_copy(deep=True)
                     model.upsert_item(item_copy, turn_id=ev.turn_id)
@@ -960,6 +967,7 @@ class DesktopBackendController:
                         interrupted=(ev.status == TurnStatus.INTERRUPTED),
                     )
                 elif isinstance(ev, TurnFailedEvent):
+                    model.failed_turn_ids.add(ev.turn_id)
                     model.last_error = ev.error
             model.context_tokens = estimated_ctx
         self._hydrated_threads.add(thread_id)
@@ -1298,6 +1306,10 @@ class DesktopBackendController:
             model = self._threads.get(event.thread_id)
             if model is not None:
                 model.thread.last_seq = max(model.thread.last_seq, event.seq)
+                if event.task_id:
+                    model.turn_task_ids[event.turn_id] = event.task_id
+                if event.is_continuation:
+                    model.continuation_turn_ids.add(event.turn_id)
                 model.active_turn_id = event.turn_id
                 model.run_state = "running"
                 model.last_error = None
@@ -1415,6 +1427,7 @@ class DesktopBackendController:
             model = self._threads.get(event.thread_id)
             if model is not None:
                 model.thread.last_seq = max(model.thread.last_seq, event.seq)
+                model.failed_turn_ids.add(event.turn_id)
                 model.run_state = "error"
                 model.last_error = event.error
                 model.activity_text = ""

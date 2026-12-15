@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import dataclass
+from dataclasses import field as dc_field
 from functools import partial
 from pathlib import Path
 
@@ -503,6 +505,198 @@ def _format_elapsed_duration(seconds: float | None) -> str:
     return f"{mins}m {secs}s"
 
 
+_CONTINUATION_PHRASES: frozenset[str] = frozenset(
+    {
+        "continue",
+        "go",
+        "go on",
+        "keep going",
+        "resume",
+        "proceed",
+        "next",
+        "more",
+        "ok",
+        "okay",
+        "yes",
+        "yep",
+        "do it",
+        "продолжай",
+        "продолжи",
+        "продолжить",
+        "продолжаем",
+        "дальше",
+        "далее",
+        "давай",
+        "давай дальше",
+        "поехали",
+        "ок",
+        "окей",
+        "хорошо",
+        "ладно",
+        "да",
+    }
+)
+
+
+def _normalize_prompt_key(text: str) -> str:
+    return " ".join(text.strip().lower().split())
+
+
+def _is_continuation_text(text: str) -> bool:
+    cleaned = _normalize_prompt_key(text).strip(".!?,;…\"'")
+    return cleaned in _CONTINUATION_PHRASES
+
+
+@dataclass(slots=True)
+class _TaskSpan:
+    """Logical user-task boundary spanning one or more turns (retries/resumes/continuations)."""
+
+    task_id: str | None
+    turn_ids: list[str] = dc_field(default_factory=list)
+    items: list[ThreadItem] = dc_field(default_factory=list)
+    anchor_user_norm: str = ""
+    ended_open: bool = True
+
+
+def _aggregate_task_stats(
+    final_turn_id: str,
+    turn_ids: list[str],
+    metrics_map: dict[str, TurnCompletionStats],
+) -> TurnCompletionStats:
+    """Aggregate total elapsed work time & weighted average tok/s across all turns in a task."""
+    durations: list[float] = []
+    total_output_tokens = 0
+    weighted_tps_num = 0.0
+    weighted_tps_den = 0.0
+    fallback_tps: float | None = None
+
+    for tid in turn_ids:
+        st = metrics_map.get(tid)
+        if st is None:
+            continue
+        if st.duration_seconds is not None:
+            durations.append(max(0.0, st.duration_seconds))
+        total_output_tokens += max(0, st.output_tokens)
+        if st.tokens_per_second is not None and st.tokens_per_second > 0.0:
+            fallback_tps = st.tokens_per_second
+            weight = (
+                float(st.output_tokens)
+                if st.output_tokens > 0
+                else (st.duration_seconds or 1.0)
+            )
+            weighted_tps_num += st.tokens_per_second * weight
+            weighted_tps_den += weight
+
+    total_duration = round(sum(durations), 2) if durations else None
+    avg_tps: float | None = None
+    if weighted_tps_den > 0.0:
+        avg_tps = round(weighted_tps_num / weighted_tps_den, 1)
+    elif fallback_tps is not None:
+        avg_tps = fallback_tps
+    elif total_duration is not None and total_duration >= 0.05 and total_output_tokens > 0:
+        avg_tps = round(total_output_tokens / total_duration, 1)
+
+    final_st = metrics_map.get(final_turn_id)
+    return TurnCompletionStats(
+        turn_id=final_turn_id,
+        duration_seconds=total_duration,
+        tokens_per_second=avg_tps,
+        output_tokens=total_output_tokens,
+        interrupted=bool(final_st.interrupted) if final_st is not None else False,
+    )
+
+
+def _group_turns_into_task_spans(
+    ordered_items: list[ThreadItem],
+    model: ThreadUiModel,
+) -> list[_TaskSpan]:
+    """Partition chronological turns into logical Task Spans (original prompt -> final answer).
+
+    Combines explicit backend task boundaries (``turn_task_ids`` / ``continuation_turn_ids``)
+    with Codex-style ``UserMessageItem`` / interrupted-continuation fallback so both new and
+    previously persisted JSONL sessions fold retries, empty resumes, and short continuations
+    under the original user task prompt.
+    """
+    ordered_turn_ids: list[str] = []
+    turn_items_map: dict[str, list[ThreadItem]] = {}
+    for it in ordered_items:
+        tid = model.item_turn_ids.get(it.id)
+        if tid is None:
+            continue
+        if tid not in turn_items_map:
+            ordered_turn_ids.append(tid)
+            turn_items_map[tid] = []
+        turn_items_map[tid].append(it)
+
+    spans: list[_TaskSpan] = []
+    for tid in ordered_turn_ids:
+        t_items = turn_items_map[tid]
+        stats = model.completed_turn_metrics.get(tid)
+        is_failed = tid in model.failed_turn_ids
+        is_completed_clean = stats is not None and not stats.interrupted and not is_failed
+        has_agent_answer = any(
+            isinstance(it, (PlanItem, AgentMessageItem)) for it in t_items
+        )
+        first_user = next((it for it in t_items if isinstance(it, UserMessageItem)), None)
+        first_user_norm = (
+            _normalize_prompt_key(_format_user_item_text(first_user)) if first_user else ""
+        )
+        explicit_task_id = model.turn_task_ids.get(tid)
+        explicit_is_cont = tid in model.continuation_turn_ids
+        is_compaction_only = tid.startswith("compact_") or all(
+            isinstance(it, ContextCompactionItem) for it in t_items
+        )
+
+        merge_with_prev = False
+        if spans:
+            prev = spans[-1]
+            if explicit_task_id is not None:
+                merge_with_prev = (
+                    prev.task_id == explicit_task_id
+                    or explicit_is_cont
+                    or first_user is None
+                )
+            elif (
+                explicit_is_cont
+                or is_compaction_only
+                or first_user is None
+                or (
+                    prev.ended_open
+                    and (
+                        _is_continuation_text(first_user_norm)
+                        or (
+                            bool(prev.anchor_user_norm)
+                            and first_user_norm == prev.anchor_user_norm
+                        )
+                    )
+                )
+            ):
+                merge_with_prev = True
+
+        if merge_with_prev:
+            span = spans[-1]
+            span.turn_ids.append(tid)
+            span.items.extend(t_items)
+            if not span.anchor_user_norm and first_user_norm:
+                span.anchor_user_norm = first_user_norm
+            if span.task_id is None and explicit_task_id is not None:
+                span.task_id = explicit_task_id
+        else:
+            span = _TaskSpan(
+                task_id=explicit_task_id or tid,
+                turn_ids=[tid],
+                items=list(t_items),
+                anchor_user_norm=first_user_norm,
+                ended_open=True,
+            )
+            spans.append(span)
+
+        if not is_compaction_only:
+            span.ended_open = not (is_completed_clean and has_agent_answer)
+
+    return spans
+
+
 def _format_turn_metrics_footer(stats: TurnCompletionStats) -> str:
     """Format compact post-response timing & model speed footer."""
     parts: list[str] = []
@@ -553,7 +747,8 @@ def _summarize_step(item: ThreadItem) -> tuple[str, str, bool]:
     if isinstance(item, UserMessageItem):
         text = _format_user_item_text(item).strip()
         first = text.splitlines()[0][:64] if text else "Follow-up"
-        return (f"Steer · {first}", text, False)
+        label = "Continue" if _is_continuation_text(text) else "Steer"
+        return (f"{label} · {first}", text, False)
     return ("Step", str(item), False)
 
 
@@ -572,6 +767,7 @@ class WorkStepGroupWidget(QWidget):
         expanded: bool = False,
         expanded_steps: set[str] | None = None,
         summary_prefix: str | None = None,
+        task_completed: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -587,7 +783,7 @@ class WorkStepGroupWidget(QWidget):
             f"{summary_prefix} · {base_summary}" if summary_prefix else base_summary
         )
         self._latest_summary = ""
-        self._has_failure = any(
+        self._has_failure = (not task_completed) and any(
             it.status in {ItemStatus.FAILED, ItemStatus.DECLINED} for it in items
         )
         self._detail_widgets: dict[str, QPlainTextEdit] = {}
@@ -1617,11 +1813,17 @@ class ChatPanelWidget(QWidget):
             )
             for tid, st in sorted(model.completed_turn_metrics.items())
         )
+        task_sig = (
+            tuple(sorted(model.turn_task_ids.items())),
+            tuple(sorted(model.continuation_turn_ids)),
+            tuple(sorted(model.failed_turn_ids)),
+        )
         render_sig: tuple[object, ...] = (
             thread_id,
             is_active,
             model.last_error,
             metrics_sig,
+            task_sig,
             tuple(_item_render_signature(it) for it in ordered_items),
         )
         if not switching_thread and render_sig == self._last_render_sig:
@@ -1635,29 +1837,25 @@ class ChatPanelWidget(QWidget):
         else:
             saved_scroll_value = scrollbar.value()
 
-        # Precompute official Codex completed-turn folding (`turn_details.rs`):
-        # For each completed non-interrupted turn that produced a final answer, collapse ALL
-        # intermediate steps (commentary, steered follow-ups, reasoning, tools) into ONE
-        # summary dropdown between the original user prompt and the final answer, and attach
-        # the elapsed-time + avg tok/s footer directly underneath the final answer.
-        turn_items_map: dict[str, list[ThreadItem]] = {}
-        for it in ordered_items:
-            tid = model.item_turn_ids.get(it.id)
-            if tid is not None:
-                turn_items_map.setdefault(tid, []).append(it)
+        # Precompute official Codex task-span folding (`turn_details.rs` + multi-turn tasks):
+        # Partition turns into logical Task Spans (original task prompt -> final answer across
+        # failed retries, interrupted runs, empty resumes, and short continuations). Once a task
+        # finishes cleanly with a final answer, collapse ALL intermediate items across all turns
+        # of that task into ONE summary dropdown between the original user prompt and the final
+        # answer, with a single aggregated elapsed-time + avg tok/s footer underneath.
+        task_spans = _group_turns_into_task_spans(ordered_items, model)
 
         folded_item_ids: set[str] = set()
         folded_prefix_by_item: dict[str, str] = {}
         footer_after_item: dict[str, TurnCompletionStats] = {}
 
-        for tid, stats in model.completed_turn_metrics.items():
-            t_items = turn_items_map.get(tid, [])
-            if not t_items:
+        for span in task_spans:
+            if not span.items or not span.turn_ids:
                 continue
             first_user_id: str | None = None
             final_answer_id: str | None = None
             fallback_agent_id: str | None = None
-            for it in t_items:
+            for it in span.items:
                 if first_user_id is None and isinstance(it, UserMessageItem):
                     first_user_id = it.id
                 if isinstance(it, PlanItem):
@@ -1666,24 +1864,39 @@ class ChatPanelWidget(QWidget):
                     fallback_agent_id = it.id
                     if it.phase == "final_answer":
                         final_answer_id = it.id
-            anchor_answer_id = final_answer_id or fallback_agent_id
 
-            if not stats.interrupted and anchor_answer_id is not None:
+            non_compact_tids = [t for t in span.turn_ids if not t.startswith("compact_")]
+            last_tid = non_compact_tids[-1] if non_compact_tids else span.turn_ids[-1]
+            last_stats = model.completed_turn_metrics.get(last_tid)
+            span_completed = (
+                last_stats is not None
+                and not last_stats.interrupted
+                and last_tid not in model.failed_turn_ids
+            )
+            anchor_answer_id = final_answer_id or (fallback_agent_id if span_completed else None)
+
+            if span_completed and anchor_answer_id is not None:
+                agg_stats = _aggregate_task_stats(
+                    last_tid,
+                    span.turn_ids,
+                    model.completed_turn_metrics,
+                )
                 worked_label = (
-                    f"Worked for {_format_elapsed_duration(stats.duration_seconds)}"
-                    if stats.duration_seconds is not None
+                    f"Worked for {_format_elapsed_duration(agg_stats.duration_seconds)}"
+                    if agg_stats.duration_seconds is not None
                     else None
                 )
-                for it in t_items:
+                for it in span.items:
                     if it.id in {first_user_id, anchor_answer_id}:
                         continue
                     folded_item_ids.add(it.id)
                     if worked_label:
                         folded_prefix_by_item[it.id] = worked_label
 
-            footer_target_id = anchor_answer_id or t_items[-1].id
-            if _format_turn_metrics_footer(stats):
-                footer_after_item[footer_target_id] = stats
+                if _format_turn_metrics_footer(agg_stats):
+                    footer_after_item[anchor_answer_id] = agg_stats
+            elif last_stats is not None and _format_turn_metrics_footer(last_stats):
+                footer_after_item[span.items[-1].id] = last_stats
 
         self._is_rebuilding = True
         self._messages_container.setUpdatesEnabled(False)
@@ -1693,11 +1906,13 @@ class ChatPanelWidget(QWidget):
             # Group consecutive work-step items into collapsible phase dropdowns
             pending_steps: list[ThreadItem] = []
             pending_prefix: str | None = None
+            pending_is_folded = False
 
             def _flush_steps(*, group_is_active: bool) -> None:
-                nonlocal pending_prefix
+                nonlocal pending_prefix, pending_is_folded
                 if not pending_steps:
                     pending_prefix = None
+                    pending_is_folded = False
                     return
                 group_id = f"{thread_id}:step:{pending_steps[0].id}"
                 group_widget = WorkStepGroupWidget(
@@ -1707,6 +1922,7 @@ class ChatPanelWidget(QWidget):
                     expanded=group_id in self._expanded_groups,
                     expanded_steps=self._expanded_steps,
                     summary_prefix=pending_prefix,
+                    task_completed=pending_is_folded,
                     parent=self._messages_container,
                 )
                 group_widget.expanded_changed.connect(self._on_group_expanded_changed)
@@ -1718,6 +1934,7 @@ class ChatPanelWidget(QWidget):
                     self._item_widgets[step_item.id] = group_widget
                 pending_steps.clear()
                 pending_prefix = None
+                pending_is_folded = False
 
             def _insert_metrics_footer(stats: TurnCompletionStats) -> None:
                 text = _format_turn_metrics_footer(stats)
@@ -1732,8 +1949,10 @@ class ChatPanelWidget(QWidget):
             for item in ordered_items:
                 is_folded = item.id in folded_item_ids
                 if is_folded or _is_work_step_item(item):
-                    if is_folded and pending_prefix is None:
-                        pending_prefix = folded_prefix_by_item.get(item.id)
+                    if is_folded:
+                        pending_is_folded = True
+                        if pending_prefix is None:
+                            pending_prefix = folded_prefix_by_item.get(item.id)
                     pending_steps.append(item)
                 else:
                     _flush_steps(group_is_active=False)
