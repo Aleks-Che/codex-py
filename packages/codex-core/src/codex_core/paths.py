@@ -29,5 +29,9 @@ def get_worktrees_dir(home: Path | None = None) -> Path:
     return (home or get_codex_home()) / "worktrees"
 
 
+def get_workflows_dir(home: Path | None = None) -> Path:
+    return (home or get_codex_home()) / "workflows"
+
+
 def get_state_db_path(home: Path | None = None) -> Path:
     return (home or get_codex_home()) / "state.sqlite"

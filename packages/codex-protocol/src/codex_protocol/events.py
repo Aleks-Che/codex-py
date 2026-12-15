@@ -7,7 +7,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
 
-from codex_protocol.items import Thread, ThreadItem, TokenUsage, TurnStatus
+from codex_protocol.items import Thread, ThreadItem, TokenUsage, TurnStatus, WorkflowState
 from codex_protocol.rpc import ROLLOUT_SCHEMA_VERSION
 from codex_protocol.security import ApprovalDecision, ToolExecutionStatus
 
@@ -123,6 +123,12 @@ class ServerRequestResolvedEvent(BaseEvent):
     decision: ApprovalDecision | None = None
 
 
+class WorkflowStateChangedEvent(BaseEvent):
+    type: Literal["workflow.stateChanged"] = "workflow.stateChanged"
+    thread_id: str
+    state: WorkflowState
+
+
 class ErrorEvent(BaseEvent):
     type: Literal["error"] = "error"
     code: str = "internal_error"
@@ -144,6 +150,7 @@ ProtocolEvent = Annotated[
     | ApprovalRequestedEvent
     | UserInputRequestedEvent
     | ServerRequestResolvedEvent
+    | WorkflowStateChangedEvent
     | ErrorEvent,
     Field(discriminator="type"),
 ]

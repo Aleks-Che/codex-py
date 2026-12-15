@@ -6,7 +6,7 @@ from enum import StrEnum
 
 from pydantic import BaseModel, Field
 
-from codex_protocol.items import ReasoningEffort
+from codex_protocol.items import ModelQueueEntry, ReasoningEffort, WorkflowConfig
 from codex_protocol.security import (
     ApprovalPolicy,
     ApprovalsReviewer,
@@ -210,6 +210,8 @@ class CodexConfig(BaseModel):
         }
     )
 
+    model_failover_queue: list[ModelQueueEntry] = Field(default_factory=list)
+    workflow: WorkflowConfig = Field(default_factory=WorkflowConfig)
     commit: CommitConfig = Field(default_factory=CommitConfig)
     disabled_skills: list[str] = Field(default_factory=lambda: ["auto-commit"])
     projects: dict[str, ProjectConfigEntry] = Field(default_factory=dict)

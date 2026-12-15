@@ -16,6 +16,7 @@ from typing import Any
 
 from codex_core.paths import get_codex_home
 from codex_protocol.config import PROTECTED_PROJECT_CONFIG_KEYS, CodexConfig
+from codex_protocol.items import ModelQueueEntry
 from codex_protocol.security import ProjectTrustLevel
 
 TRUST_FILENAME = "trust.toml"
@@ -268,6 +269,25 @@ def save_project_trust(
     return trust_path
 
 
+def _append_model_queue_toml(
+    lines: list[str],
+    table_header: str,
+    entries: Sequence[ModelQueueEntry],
+) -> None:
+    """Append a TOML array-of-tables section for prioritized model failover queue entries."""
+    for entry in entries:
+        if not entry.provider.strip() or not entry.model.strip():
+            continue
+        lines.append(f"[[{table_header}]]")
+        lines.append(f"provider = {_toml_value(entry.provider)}")
+        lines.append(f"model = {_toml_value(entry.model)}")
+        if entry.reasoning_effort is not None:
+            lines.append(f"reasoning_effort = {_toml_value(entry.reasoning_effort.value)}")
+        lines.append(f"enabled = {_toml_value(entry.enabled)}")
+        lines.append(f"cooldown_seconds = {_toml_value(entry.cooldown_seconds)}")
+        lines.append("")
+
+
 def save_user_config(config: CodexConfig, *, home: Path | None = None) -> Path:
     """Persist user-level settings and provider definitions atomically to ``<home>/config.toml``.
 
@@ -307,6 +327,31 @@ def save_user_config(config: CodexConfig, *, home: Path | None = None) -> Path:
         f"max_diff_chars = {_toml_value(config.commit.max_diff_chars)}",
         "",
     ]
+
+    wf = config.workflow
+    max_retries = _toml_value(wf.max_worker_retries_per_milestone)
+    lines.extend(
+        [
+            "[workflow]",
+            f"context_strategy = {_toml_value(wf.context_strategy.value)}",
+            f"supervisor_fix_policy = {_toml_value(wf.supervisor_fix_policy.value)}",
+            f"require_plan_approval = {_toml_value(wf.require_plan_approval)}",
+            f"use_worktree = {_toml_value(wf.use_worktree)}",
+            f"parallel_worker_worktrees = {_toml_value(wf.parallel_worker_worktrees)}",
+            f"auto_checkpoint = {_toml_value(wf.auto_checkpoint)}",
+            f"enable_visual_qa = {_toml_value(wf.enable_visual_qa)}",
+            f"verify_commands = {_toml_value(wf.verify_commands)}",
+            f"acceptance_criteria = {_toml_value(wf.acceptance_criteria)}",
+            f"max_iterations = {_toml_value(wf.max_iterations)}",
+            f"max_worker_retries_per_milestone = {max_retries}",
+            f"stall_limit = {_toml_value(wf.stall_limit)}",
+            "",
+        ]
+    )
+    _append_model_queue_toml(lines, "workflow.lead_queue", wf.lead_queue)
+    _append_model_queue_toml(lines, "workflow.worker_queue", wf.worker_queue)
+    _append_model_queue_toml(lines, "workflow.evaluator_queue", wf.evaluator_queue)
+    _append_model_queue_toml(lines, "model_failover_queue", config.model_failover_queue)
 
     for provider_id in sorted(config.model_providers):
         provider = config.model_providers[provider_id]

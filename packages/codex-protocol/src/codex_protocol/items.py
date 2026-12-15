@@ -27,6 +27,58 @@ class WorkMode(StrEnum):
     PLAN = "plan"
     GOAL = "goal"
     REVIEW = "review"
+    WORKFLOW = "workflow"
+
+
+class WorkflowContextStrategy(StrEnum):
+    """Context lifecycle strategy across workflow iterations."""
+
+    CONTINUOUS = "continuous"
+    RALPH_LOOP = "ralph_loop"
+    HIERARCHICAL_SUPERVISOR = "hierarchical_supervisor"
+
+
+class SupervisorFixPolicy(StrEnum):
+    """How a supervisor handles milestone failures or review issues."""
+
+    DELEGATE_FRESH_WORKER = "delegate_fresh_worker"
+    SUPERVISOR_FIXES = "supervisor_fixes"
+    HYBRID = "hybrid"
+
+
+class WorkflowPhase(StrEnum):
+    """Lifecycle phase of a long-horizon workflow."""
+
+    IDLE = "idle"
+    PLANNING = "planning"
+    AWAITING_APPROVAL = "awaiting_approval"
+    EXECUTING = "executing"
+    VERIFYING = "verifying"
+    EVALUATING = "evaluating"
+    COMPLETED = "completed"
+    PAUSED = "paused"
+    FAILED = "failed"
+
+
+class WorkflowTerminalStatus(StrEnum):
+    """Terminal or active outcome of a workflow."""
+
+    IN_PROGRESS = "in_progress"
+    ACCEPTED = "accepted"
+    BLOCKED = "blocked"
+    BUDGET_EXCEEDED = "budget_exceeded"
+    STAGNATED = "stagnated"
+    CANCELLED = "cancelled"
+
+
+class MilestoneStatus(StrEnum):
+    """Lifecycle status of an individual workflow milestone."""
+
+    PENDING = "pending"
+    IN_PROGRESS = "in_progress"
+    PASSED = "passed"
+    FAILED = "failed"
+    BLOCKED = "blocked"
 
 
 class ReasoningEffort(StrEnum):
@@ -64,6 +116,123 @@ class ItemStatus(StrEnum):
     @property
     def is_terminal(self) -> bool:
         return self is not ItemStatus.IN_PROGRESS
+
+
+# --- Workflow Models ---
+
+
+class ModelQueueEntry(BaseModel):
+    """Single prioritized provider/model target in a failover queue."""
+
+    provider: str
+    model: str
+    reasoning_effort: ReasoningEffort | None = None
+    enabled: bool = True
+    cooldown_seconds: int = Field(default=300, ge=5, le=86400)
+
+
+class WorkflowMilestone(BaseModel):
+    """Trackable unit of work within a workflow plan."""
+
+    id: str
+    title: str
+    description: str = ""
+    acceptance_criteria: list[str] = Field(default_factory=list)
+    verify_commands: list[str] = Field(default_factory=list)
+    status: MilestoneStatus = MilestoneStatus.PENDING
+    passes: bool = False
+    assigned_role: Literal["supervisor", "worker"] = "worker"
+    attempts: int = 0
+    checkpoint_ref: str | None = None
+    score: float | None = None
+    notes: str = ""
+
+
+class ReviewIssue(BaseModel):
+    """Structured issue raised during workflow evaluation."""
+
+    id: str
+    severity: Literal["critical", "major", "minor"] = "major"
+    criterion: str = ""
+    problem: str
+    expected: str = ""
+    actual: str = ""
+    verification: str = ""
+
+
+class EvaluationVerdict(BaseModel):
+    """Evaluator outcome for a workflow iteration."""
+
+    iteration: int
+    verdict: Literal["PASS", "NEEDS_WORK", "BLOCKED"]
+    score: float = Field(default=0.0, ge=0.0, le=100.0)
+    summary: str = ""
+    issues: list[ReviewIssue] = Field(default_factory=list)
+    evidence_checked: list[str] = Field(default_factory=list)
+    evaluator_provider: str | None = None
+    evaluator_model: str | None = None
+    created_at: datetime = Field(default_factory=_utcnow)
+
+
+class WorkflowCheckpointRecord(BaseModel):
+    """Recorded checkpoint created during workflow execution."""
+
+    checkpoint_id: str
+    iteration: int
+    milestone_id: str | None = None
+    score: float | None = None
+    summary: str = ""
+    created_at: datetime = Field(default_factory=_utcnow)
+
+
+class WorkflowConfig(BaseModel):
+    """Configuration for long-horizon agent workflows and role failover queues."""
+
+    context_strategy: WorkflowContextStrategy = WorkflowContextStrategy.RALPH_LOOP
+    supervisor_fix_policy: SupervisorFixPolicy = SupervisorFixPolicy.HYBRID
+    require_plan_approval: bool = True
+    use_worktree: bool = False
+    parallel_worker_worktrees: bool = False
+    auto_checkpoint: bool = True
+    enable_visual_qa: bool = False
+    verify_commands: list[str] = Field(default_factory=list)
+    acceptance_criteria: list[str] = Field(default_factory=list)
+    max_iterations: int = Field(default=10, ge=1, le=200)
+    max_worker_retries_per_milestone: int = Field(default=2, ge=1, le=20)
+    stall_limit: int = Field(default=3, ge=1, le=20)
+    lead_queue: list[ModelQueueEntry] = Field(default_factory=list)
+    worker_queue: list[ModelQueueEntry] = Field(default_factory=list)
+    evaluator_queue: list[ModelQueueEntry] = Field(default_factory=list)
+
+
+class WorkflowState(BaseModel):
+    """Persistent state snapshot of an active or finished workflow."""
+
+    workflow_id: str = Field(default_factory=lambda: _new_id("wf"))
+    thread_id: str
+    goal: str = ""
+    spec_markdown: str = ""
+    clarification_questions: list[str] = Field(default_factory=list)
+    phase: WorkflowPhase = WorkflowPhase.IDLE
+    terminal_status: WorkflowTerminalStatus = WorkflowTerminalStatus.IN_PROGRESS
+    config: WorkflowConfig = Field(default_factory=WorkflowConfig)
+    milestones: list[WorkflowMilestone] = Field(default_factory=list)
+    current_milestone_id: str | None = None
+    iteration: int = 0
+    stall_count: int = 0
+    reviews: list[EvaluationVerdict] = Field(default_factory=list)
+    checkpoints: list[WorkflowCheckpointRecord] = Field(default_factory=list)
+    best_checkpoint_id: str | None = None
+    best_score: float | None = None
+    active_role: str | None = None
+    active_provider: str | None = None
+    active_model: str | None = None
+    failover_notices: list[str] = Field(default_factory=list)
+    references: list[str] = Field(default_factory=list)
+    artifacts: list[str] = Field(default_factory=list)
+    final_report: str = ""
+    worktree_path: str | None = None
+    updated_at: datetime = Field(default_factory=_utcnow)
 
 
 # --- Turn Inputs ---
@@ -213,6 +382,16 @@ class FunctionCallOutputItem(BaseThreadItem):
     output: str = ""
 
 
+class WorkflowUpdateItem(BaseThreadItem):
+    type: Literal["workflowUpdate"] = "workflowUpdate"
+    workflow_id: str
+    phase: WorkflowPhase
+    terminal_status: WorkflowTerminalStatus = WorkflowTerminalStatus.IN_PROGRESS
+    iteration: int = 0
+    summary: str = ""
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
 ThreadItem = Annotated[
     UserMessageItem
     | AgentMessageItem
@@ -224,7 +403,8 @@ ThreadItem = Annotated[
     | CollabToolCallItem
     | WebSearchItem
     | ContextCompactionItem
-    | FunctionCallOutputItem,
+    | FunctionCallOutputItem
+    | WorkflowUpdateItem,
     Field(discriminator="type"),
 ]
 
@@ -248,6 +428,8 @@ class Turn(BaseModel):
     id: str = Field(default_factory=lambda: _new_id("turn"))
     thread_id: str
     task_id: str | None = None
+    workflow_id: str | None = None
+    phase: str | None = None
     is_continuation: bool = False
     idempotency_key: str | None = None
     mode: WorkMode = WorkMode.DEFAULT
