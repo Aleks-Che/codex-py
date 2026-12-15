@@ -237,6 +237,7 @@ class TokenUsage(BaseModel):
     cached_input_tokens: int = 0
     output_tokens: int = 0
     reasoning_tokens: int = 0
+    context_tokens: int = 0  # Latest single-request context window occupancy (not cumulative sum)
 
     @property
     def total_tokens(self) -> int:

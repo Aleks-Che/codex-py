@@ -63,14 +63,24 @@ class ThreadUiModel:
     changed_files: dict[str, FileChangeEntry] = field(default_factory=dict)
     pending_approvals: dict[str, PendingApprovalState] = field(default_factory=dict)
     usage: TokenUsage = field(default_factory=TokenUsage)
+    context_tokens: int = 0
     context_window: int = 128_000
     activity_text: str = ""
     last_error: str | None = None
 
     @property
+    def active_context_tokens(self) -> int:
+        """Current context window occupancy (latest request size, not cumulative billing sum)."""
+        if self.context_tokens > 0:
+            return self.context_tokens
+        if self.usage.context_tokens > 0:
+            return self.usage.context_tokens
+        return self.usage.input_tokens
+
+    @property
     def context_percent(self) -> float:
         """Estimated context window utilization in the range ``[0.0, 100.0]``."""
-        return min(100.0, (self.usage.input_tokens / max(1, self.context_window)) * 100.0)
+        return min(100.0, (self.active_context_tokens / max(1, self.context_window)) * 100.0)
 
     def upsert_item(self, item: ThreadItem) -> None:
         """Insert or update a timeline item while preserving first-seen ordering."""

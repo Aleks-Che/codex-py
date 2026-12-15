@@ -28,6 +28,7 @@ from codex_protocol import (
     ApprovalRequestedEvent,
     CodexConfig,
     CommandExecutionItem,
+    ContextCompactionItem,
     ErrorEvent,
     FileChangeItem,
     FunctionCallOutputItem,
@@ -44,6 +45,7 @@ from codex_protocol import (
     Thread,
     ThreadItem,
     ThreadStartedEvent,
+    TokenUsage,
     ToolExecutionStatus,
     TurnCompletedEvent,
     TurnFailedEvent,
@@ -99,6 +101,34 @@ def _summarize_prompt_title(text: str, max_len: int = 48) -> str:
     if len(first_line) <= max_len:
         return first_line
     return f"{first_line[: max_len - 1].rstrip()}…"
+
+
+def _estimate_item_tokens(item: ThreadItem) -> int:
+    """Roughly estimate prompt tokens added by a completed item (matching 10k tool cap)."""
+    text = ""
+    is_tool = False
+    if isinstance(item, UserMessageItem):
+        text = " ".join(
+            entry.text for entry in item.content if entry.type == "text"
+        )
+    elif isinstance(item, AgentMessageItem):
+        text = item.text
+    elif isinstance(item, FunctionCallOutputItem):
+        text = item.output
+        is_tool = True
+    elif isinstance(item, CommandExecutionItem):
+        text = f"{item.command}\n{item.stdout}\n{item.stderr}"
+        is_tool = True
+    elif isinstance(item, FileChangeItem):
+        text = "\n".join(c.diff or c.path for c in item.changes)
+        is_tool = True
+    elif isinstance(item, McpToolCallItem):
+        text = item.result
+        is_tool = True
+    if not text:
+        return 0
+    est = max(1, len(text.encode("utf-8")) // 4)
+    return min(est, 10_000) if is_tool else est
 
 
 def _extract_first_user_title(item: UserMessageItem) -> str | None:
@@ -659,13 +689,21 @@ class DesktopBackendController:
             model.items.clear()
             model.item_order.clear()
             model.changed_files.clear()
+            model.usage = TokenUsage()
+            model.context_tokens = 0
             model.last_error = None
+            estimated_ctx = 0
             for ev in events:
                 if ev.seq > model.thread.last_seq:
                     model.thread.last_seq = ev.seq
                 if isinstance(ev, (ItemStartedEvent, ItemCompletedEvent)):
                     item_copy = ev.item.model_copy(deep=True)
                     model.upsert_item(item_copy)
+                    if isinstance(ev, ItemCompletedEvent):
+                        if isinstance(item_copy, ContextCompactionItem):
+                            estimated_ctx = item_copy.tokens_after
+                        else:
+                            estimated_ctx += _estimate_item_tokens(item_copy)
                     if (
                         isinstance(item_copy, UserMessageItem)
                         and model.thread.title in {"", "New thread", "New chat"}
@@ -678,12 +716,16 @@ class DesktopBackendController:
                 elif isinstance(ev, ItemStatusChangedEvent):
                     model.update_item_execution_status(ev.item_id, ev.execution_status)
                 elif isinstance(ev, TurnCompletedEvent):
-                    if ev.usage.input_tokens > 0:
-                        model.usage.input_tokens = ev.usage.input_tokens
+                    model.usage.input_tokens += ev.usage.input_tokens
+                    model.usage.cached_input_tokens += ev.usage.cached_input_tokens
                     model.usage.output_tokens += ev.usage.output_tokens
+                    model.usage.reasoning_tokens += ev.usage.reasoning_tokens
+                    if ev.usage.context_tokens > 0:
+                        estimated_ctx = ev.usage.context_tokens
                     model.last_error = None
                 elif isinstance(ev, TurnFailedEvent):
                     model.last_error = ev.error
+            model.context_tokens = estimated_ctx
         self._hydrated_threads.add(thread_id)
         self._notify_state_changed(thread_id)
         return model
@@ -992,7 +1034,12 @@ class DesktopBackendController:
             model = self._threads.get(event.thread_id)
             if model is not None:
                 model.thread.last_seq = max(model.thread.last_seq, event.seq)
-                model.upsert_item(event.item.model_copy(deep=True))
+                completed_copy = event.item.model_copy(deep=True)
+                model.upsert_item(completed_copy)
+                if isinstance(completed_copy, ContextCompactionItem):
+                    model.context_tokens = completed_copy.tokens_after
+                else:
+                    model.context_tokens += _estimate_item_tokens(completed_copy)
                 if model.run_state == "running":
                     model.activity_text = (
                         f"Thinking ({model.thread.provider} / {model.thread.model})..."
@@ -1011,12 +1058,13 @@ class DesktopBackendController:
             model = self._threads.get(event.thread_id)
             if model is not None:
                 model.thread.last_seq = max(model.thread.last_seq, event.seq)
-                if event.usage.input_tokens > 0:
-                    model.usage.input_tokens = event.usage.input_tokens
-                if event.usage.cached_input_tokens > 0:
-                    model.usage.cached_input_tokens = event.usage.cached_input_tokens
+                model.usage.input_tokens += event.usage.input_tokens
+                model.usage.cached_input_tokens += event.usage.cached_input_tokens
                 model.usage.output_tokens += event.usage.output_tokens
                 model.usage.reasoning_tokens += event.usage.reasoning_tokens
+                if event.usage.context_tokens > 0:
+                    model.usage.context_tokens = event.usage.context_tokens
+                    model.context_tokens = event.usage.context_tokens
 
                 if event.status == TurnStatus.FAILED:
                     model.run_state = "error"

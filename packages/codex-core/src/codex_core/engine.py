@@ -1826,6 +1826,7 @@ class CodexEngine:
                 )
                 messages[:] = compacted_messages
                 self._thread_last_usage.pop(thread.id, None)
+                total_usage.context_tokens = compaction_item.tokens_after
                 await self._emit(
                     thread,
                     ItemStartedEvent(
@@ -1983,6 +1984,9 @@ class CodexEngine:
                                 total_usage.output_tokens += chunk.usage.output_tokens
                                 total_usage.reasoning_tokens += chunk.usage.reasoning_tokens
                                 if chunk.usage.input_tokens > 0:
+                                    total_usage.context_tokens = (
+                                        chunk.usage.input_tokens + chunk.usage.output_tokens
+                                    )
                                     self._thread_last_usage[thread.id] = (
                                         chunk.usage.input_tokens,
                                         len(messages),

@@ -21,6 +21,7 @@ from codex_protocol import (
     FunctionCallOutputItem,
     ProviderCapabilities,
     TextInput,
+    TokenUsage,
 )
 
 
@@ -242,3 +243,50 @@ async def test_engine_caps_tool_output_in_history_and_recovers_from_context_over
     assert len(compactions) == 1
     final_msgs = [it for it in turn.items if isinstance(it, AgentMessageItem)]
     assert final_msgs[-1].text == "Recovered cleanly after auto-compaction!"
+
+
+async def test_context_tokens_tracks_latest_request_not_cumulative_sum(tmp_path: Path) -> None:
+    """Multi-step turn tracks cumulative billed usage separately from current context occupancy."""
+    step = 0
+
+    class _MultiStepUsageProvider(ModelProvider):
+        name = "usage-mock"
+        capabilities = ProviderCapabilities()
+
+        async def stream(
+            self,
+            *,
+            model: str,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]] | None = None,
+            reasoning_effort: str | None = None,
+        ) -> AsyncIterator[ModelChunk]:
+            nonlocal step
+            step += 1
+            if step <= 2:
+                yield ModelChunk(
+                    tool_calls=[
+                        {"id": f"call_u_{step}", "name": "list_dir", "arguments": {"path": "."}}
+                    ],
+                    usage=TokenUsage(input_tokens=10_000 * step, output_tokens=200),
+                    finish_reason="tool_calls",
+                )
+            else:
+                yield ModelChunk(
+                    text_delta="Done!",
+                    usage=TokenUsage(input_tokens=25_000, output_tokens=500),
+                    finish_reason="stop",
+                )
+
+    engine = CodexEngine(
+        provider=_MultiStepUsageProvider(),
+        store=JsonlRolloutStore(sessions_dir=tmp_path / "sessions"),
+        config=CodexConfig(model_context_window=128_000),
+    )
+    thread = await engine.start_thread(cwd=str(tmp_path), provider="custom", model="m1")
+    turn = await engine.run_turn(thread_id=thread.id, inputs=[TextInput(text="Multi-step")])
+
+    # Cumulative billed input tokens = 10k + 20k + 25k = 55k
+    assert turn.usage.input_tokens == 55_000
+    # Actual context window occupancy = latest call's 25k + 500 = 25,500 (NOT 55,900!)
+    assert turn.usage.context_tokens == 25_500

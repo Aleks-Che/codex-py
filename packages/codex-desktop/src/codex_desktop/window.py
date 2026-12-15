@@ -946,9 +946,21 @@ class CodexMainWindow(QMainWindow):
     def _update_context_status(self, model: ThreadUiModel) -> None:
         pct = round(model.context_percent)
         self._context_progress.setValue(max(0, min(100, pct)))
-        used = model.usage.total_tokens
+        used = model.active_context_tokens
         window = model.context_window
         self._token_label.setText(f"{used:,} / {window:,} tokens")
+        compact_ratio = self._controller.config.compact_threshold_ratio
+        compact_pct = round(compact_ratio * 100)
+        compact_tokens = int(window * compact_ratio)
+        tooltip = (
+            f"Current context window: {used:,} / {window:,} tokens ({pct}%)\n"
+            f"Auto-compact triggers at: {compact_pct}% ({compact_tokens:,} tokens)\n"
+            f"Session total billed: {model.usage.input_tokens:,} in / "
+            f"{model.usage.output_tokens:,} out\n"
+            "Click to configure Context Window & Auto-compact"
+        )
+        self._token_label.setToolTip(tooltip)
+        self._context_progress.setToolTip(tooltip)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._controller.is_started:
