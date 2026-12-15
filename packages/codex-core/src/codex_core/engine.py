@@ -1144,6 +1144,8 @@ class CodexEngine:
         thread_id: str,
         inputs: list[InputItem],
         mode: WorkMode = WorkMode.DEFAULT,
+        provider: str | None = None,
+        model: str | None = None,
         idempotency_key: str | None = None,
         output_schema: dict[str, Any] | None = None,
         goal_verify_command: str | None = None,
@@ -1168,6 +1170,19 @@ class CodexEngine:
 
         if self._has_active_turn_for_thread(thread_id):
             raise RuntimeError(f"Thread '{thread_id}' already has an active turn")
+
+        thread_updated = False
+        if provider is not None and provider != thread.provider:
+            thread.provider = provider
+            self._thread_providers.pop(thread_id, None)
+            thread_updated = True
+        if model is not None and model != thread.model:
+            thread.model = model
+            thread_updated = True
+        if thread_updated:
+            await self._store.save_thread(thread)
+            if not thread.ephemeral:
+                await self._sync_index(thread)
 
         turn = Turn(
             thread_id=thread_id,
@@ -1202,6 +1217,8 @@ class CodexEngine:
         thread_id: str,
         inputs: list[InputItem],
         mode: WorkMode = WorkMode.DEFAULT,
+        provider: str | None = None,
+        model: str | None = None,
         idempotency_key: str | None = None,
         output_schema: dict[str, Any] | None = None,
         goal_verify_command: str | None = None,
@@ -1213,6 +1230,8 @@ class CodexEngine:
             thread_id=thread_id,
             inputs=inputs,
             mode=mode,
+            provider=provider,
+            model=model,
             idempotency_key=idempotency_key,
             output_schema=output_schema,
             goal_verify_command=goal_verify_command,

@@ -362,6 +362,8 @@ class DesktopBackendController:
         text: str,
         *,
         mode: WorkMode = WorkMode.DEFAULT,
+        provider: str | None = None,
+        model: str | None = None,
         attachments: list[InputItem] | None = None,
     ) -> TurnHandle:
         """Start a turn on ``thread_id`` concurrently without blocking other threads."""
@@ -372,20 +374,32 @@ class DesktopBackendController:
         if attachments:
             inputs.extend(attachments)
 
-        model = self._threads.get(thread_id)
-        if model is not None:
-            model.run_state = "running"
-            model.last_error = None
-            model.activity_text = f"Thinking ({model.thread.provider} / {model.thread.model})..."
+        ui_model = self._threads.get(thread_id)
+        if ui_model is not None:
+            if provider is not None:
+                ui_model.thread.provider = provider
+            if model is not None:
+                ui_model.thread.model = model
+            ui_model.run_state = "running"
+            ui_model.last_error = None
+            ui_model.activity_text = (
+                f"Thinking ({ui_model.thread.provider} / {ui_model.thread.model})..."
+            )
             self._notify_state_changed(thread_id)
 
         try:
-            handle = await client.turn_start(thread_id, inputs, mode=mode)
+            handle = await client.turn_start(
+                thread_id,
+                inputs,
+                mode=mode,
+                provider=provider,
+                model=model,
+            )
         except BaseException as exc:
-            if model is not None:
-                model.run_state = "error"
-                model.last_error = str(exc)
-                model.activity_text = ""
+            if ui_model is not None:
+                ui_model.run_state = "error"
+                ui_model.last_error = str(exc)
+                ui_model.activity_text = ""
                 self._notify_state_changed(thread_id)
             raise
 

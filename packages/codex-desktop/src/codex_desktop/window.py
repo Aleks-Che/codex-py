@@ -644,6 +644,8 @@ class CodexMainWindow(QMainWindow):
                 thread_id,
                 text,
                 mode=self.selected_mode(),
+                provider=self.selected_provider(),
+                model=self.selected_model(),
                 attachments=attachments or None,
             )
             self._status_message.setText(f"Running turn on {thread_id}...")

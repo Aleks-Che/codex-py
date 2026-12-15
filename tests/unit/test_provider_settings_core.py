@@ -436,3 +436,87 @@ def test_engine_config_property_falls_back_to_load_config(
     engine = CodexEngine(store=store)
     assert engine.config.model == "custom-disk-model"
     assert engine.config.model_provider == "lmstudio"
+
+
+def test_resolve_api_key_checks_keyring_even_when_require_api_key_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_core import resolve_api_key
+
+    cfg = ModelProviderConfig(
+        name="MiniMax",
+        base_url="https://api.minimax.io/v1",
+        wire_api=WireApi.RESPONSES,
+        api_key_env="MINIMAX_API_KEY",
+        require_api_key=False,
+    )
+    monkeypatch.delenv("MINIMAX_API_KEY", raising=False)
+    monkeypatch.setattr(
+        "codex_core.providers.keyring.get_password",
+        lambda service, user: "sk-minimax-keyring" if user == "MiniMax" else None,
+    )
+    assert resolve_api_key(cfg) == "sk-minimax-keyring"
+
+
+@pytest.mark.asyncio
+async def test_turn_start_overrides_provider_and_model_on_existing_thread(
+    tmp_path: Path,
+) -> None:
+    seen_calls: list[tuple[str, str]] = []
+
+    class _TrackingProvider(FakeModelProvider):
+        def __init__(self, provider_name: str) -> None:
+            super().__init__()
+            self.name = provider_name
+
+        async def stream(
+            self,
+            *,
+            model: str,
+            messages: list[dict[str, object]],
+            tools: list[dict[str, object]] | None = None,
+            reasoning_effort: str | None = None,
+        ) -> Any:
+            seen_calls.append((self.name, model))
+            async for chunk in super().stream(
+                model=model,
+                messages=messages,
+                tools=tools,
+                reasoning_effort=reasoning_effort,
+            ):
+                yield chunk
+
+    cfg = CodexConfig()
+    cfg.model_providers["MiniMax"] = ModelProviderConfig(
+        name="MiniMax",
+        base_url="https://api.minimax.io/v1",
+        wire_api=WireApi.RESPONSES,
+        require_api_key=False,
+    )
+    store = JsonlRolloutStore(sessions_dir=tmp_path / "sessions")
+    engine = CodexEngine(
+        store=store,
+        config=cfg,
+        provider_factory=lambda provider_name, _c: _TrackingProvider(provider_name),
+    )
+
+    # Thread originally created on old ollama provider
+    thread = await engine.start_thread(
+        cwd=str(tmp_path),
+        provider="ollama",
+        model="qwen3-coder:30b",
+    )
+
+    # User switches to MiniMax and sends a prompt on the SAME thread
+    turn = await engine.run_turn(
+        thread_id=thread.id,
+        inputs=[TextInput(text="hello minimax")],
+        provider="MiniMax",
+        model="MiniMax-M3.1-Flash",
+    )
+    assert turn.status == TurnStatus.COMPLETED
+    assert seen_calls == [("MiniMax", "MiniMax-M3.1-Flash")]
+    updated = await engine.get_thread(thread.id)
+    assert updated is not None
+    assert updated.provider == "MiniMax"
+    assert updated.model == "MiniMax-M3.1-Flash"

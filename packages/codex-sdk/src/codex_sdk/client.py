@@ -383,6 +383,8 @@ class AsyncCodex:
         inputs: list[InputItem] | str,
         *,
         mode: WorkMode = WorkMode.DEFAULT,
+        provider: str | None = None,
+        model: str | None = None,
         idempotency_key: str | None = None,
         output_schema: dict[str, Any] | None = None,
     ) -> TurnHandle:
@@ -393,6 +395,8 @@ class AsyncCodex:
             thread_id=thread_id,
             input=normalized_inputs,
             mode=mode,
+            provider=provider,
+            model=model,
             idempotency_key=idempotency_key,
             output_schema=output_schema,
         )
@@ -431,6 +435,8 @@ class AsyncCodex:
         inputs: list[InputItem] | str,
         *,
         mode: WorkMode = WorkMode.DEFAULT,
+        provider: str | None = None,
+        model: str | None = None,
         idempotency_key: str | None = None,
         output_schema: dict[str, Any] | None = None,
     ) -> TurnCompletedEvent:
@@ -438,6 +444,8 @@ class AsyncCodex:
             thread_id,
             inputs,
             mode=mode,
+            provider=provider,
+            model=model,
             idempotency_key=idempotency_key,
             output_schema=output_schema,
         )

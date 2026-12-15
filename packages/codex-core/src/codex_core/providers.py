@@ -63,9 +63,6 @@ def resolve_api_key(provider_cfg: ModelProviderConfig) -> str | None:
     if env_key:
         return env_key
 
-    if not provider_cfg.require_api_key:
-        return None
-
     try:
         stored_key = keyring.get_password(_KEYRING_SERVICE, provider_cfg.name)
     except KeyringError:
@@ -73,6 +70,9 @@ def resolve_api_key(provider_cfg: ModelProviderConfig) -> str | None:
 
     if stored_key:
         return stored_key
+
+    if not provider_cfg.require_api_key:
+        return None
 
     raise ProviderError(
         f"Missing API key for provider '{provider_cfg.name}' (env: {provider_cfg.api_key_env})"

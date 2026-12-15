@@ -138,6 +138,8 @@ class TurnStartParams(BaseModel):
     thread_id: str
     input: list[InputItem]
     mode: WorkMode = WorkMode.DEFAULT
+    provider: str | None = None
+    model: str | None = None
     idempotency_key: str | None = None
     output_schema: dict[str, Any] | None = None
 
