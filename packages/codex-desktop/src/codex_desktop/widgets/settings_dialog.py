@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
+from typing import Any
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QCloseEvent
@@ -42,6 +43,14 @@ from codex_core import (
     load_skill_body,
     save_user_skill,
     test_provider_connection,
+)
+from codex_desktop.i18n import (
+    SUPPORTED_LANGUAGES,
+    Language,
+    get_language,
+    normalize_language,
+    set_language,
+    tr,
 )
 from codex_protocol import (
     ApprovalPolicy,
@@ -132,40 +141,53 @@ PROVIDER_PRESETS: dict[str, ModelProviderConfig] = {
 }
 
 _WIRE_API_OPTIONS: tuple[tuple[str, WireApi], ...] = (
-    ("chat_completions (OpenAI-compatible)", WireApi.CHAT_COMPLETIONS),
-    ("responses (OpenAI Responses API)", WireApi.RESPONSES),
+    ("policy.wire_api.chat_completions", WireApi.CHAT_COMPLETIONS),
+    ("policy.wire_api.responses", WireApi.RESPONSES),
 )
 
 _APPROVAL_POLICY_OPTIONS: tuple[tuple[str, ApprovalPolicy], ...] = (
-    ("on-request (Ask before mutating actions)", ApprovalPolicy.ON_REQUEST),
-    ("never (Run without approval prompts)", ApprovalPolicy.NEVER),
+    ("policy.approval.on_request", ApprovalPolicy.ON_REQUEST),
+    ("policy.approval.never", ApprovalPolicy.NEVER),
 )
 
 _REASONING_EFFORT_OPTIONS: tuple[tuple[str, ReasoningEffort], ...] = (
-    ("low", ReasoningEffort.LOW),
-    ("medium", ReasoningEffort.MEDIUM),
-    ("high", ReasoningEffort.HIGH),
-    ("extra_high", ReasoningEffort.EXTRA_HIGH),
+    ("reasoning.low_code", ReasoningEffort.LOW),
+    ("reasoning.medium_code", ReasoningEffort.MEDIUM),
+    ("reasoning.high_code", ReasoningEffort.HIGH),
+    ("reasoning.extra_high_code", ReasoningEffort.EXTRA_HIGH),
 )
 
+_REASONING_EFFORT_CODE_KEYS: dict[ReasoningEffort, str] = {
+    ReasoningEffort.LOW: "reasoning.low_code",
+    ReasoningEffort.MEDIUM: "reasoning.medium_code",
+    ReasoningEffort.HIGH: "reasoning.high_code",
+    ReasoningEffort.EXTRA_HIGH: "reasoning.extra_high_code",
+}
+
 _WORKFLOW_STRATEGY_OPTIONS: tuple[tuple[str, WorkflowContextStrategy], ...] = (
-    ("Continuous (Compaction)", WorkflowContextStrategy.CONTINUOUS),
-    ("Fresh Context per Iteration (Ralph Loop)", WorkflowContextStrategy.RALPH_LOOP),
-    ("Supervisor + Ralph Workers", WorkflowContextStrategy.HIERARCHICAL_SUPERVISOR),
+    ("workflow.strategy.continuous", WorkflowContextStrategy.CONTINUOUS),
+    ("workflow.strategy.ralph_loop_long", WorkflowContextStrategy.RALPH_LOOP),
+    (
+        "workflow.strategy.hierarchical_supervisor",
+        WorkflowContextStrategy.HIERARCHICAL_SUPERVISOR,
+    ),
 )
 
 _SUPERVISOR_FIX_POLICY_OPTIONS: tuple[tuple[str, SupervisorFixPolicy], ...] = (
-    ("Delegate to fresh Worker", SupervisorFixPolicy.DELEGATE_FRESH_WORKER),
-    ("Supervisor fixes directly", SupervisorFixPolicy.SUPERVISOR_FIXES),
-    ("Hybrid (Worker retries, then Supervisor fixes)", SupervisorFixPolicy.HYBRID),
+    (
+        "workflow.fix_policy.delegate_fresh_worker_long",
+        SupervisorFixPolicy.DELEGATE_FRESH_WORKER,
+    ),
+    ("workflow.fix_policy.supervisor_fixes_long", SupervisorFixPolicy.SUPERVISOR_FIXES),
+    ("workflow.fix_policy.hybrid_long", SupervisorFixPolicy.HYBRID),
 )
 
 _QUEUE_EFFORT_OPTIONS: tuple[tuple[str, ReasoningEffort | None], ...] = (
-    ("Default", None),
-    ("low", ReasoningEffort.LOW),
-    ("medium", ReasoningEffort.MEDIUM),
-    ("high", ReasoningEffort.HIGH),
-    ("extra_high", ReasoningEffort.EXTRA_HIGH),
+    ("common.default", None),
+    ("reasoning.low_code", ReasoningEffort.LOW),
+    ("reasoning.medium_code", ReasoningEffort.MEDIUM),
+    ("reasoning.high_code", ReasoningEffort.HIGH),
+    ("reasoning.extra_high_code", ReasoningEffort.EXTRA_HIGH),
 )
 
 
@@ -194,19 +216,19 @@ class _ModelQueueEditorWidget(QWidget):
         btn_col = QVBoxLayout()
         btn_col.setSpacing(4)
 
-        self.up_button = QPushButton("▲ Up", self)
+        self.up_button = QPushButton(tr("settings.queue.up_btn"), self)
         self.up_button.setObjectName("queueMoveUpButton")
         btn_col.addWidget(self.up_button)
 
-        self.down_button = QPushButton("▼ Down", self)
+        self.down_button = QPushButton(tr("settings.queue.down_btn"), self)
         self.down_button.setObjectName("queueMoveDownButton")
         btn_col.addWidget(self.down_button)
 
-        self.toggle_button = QPushButton("Toggle On/Off", self)
+        self.toggle_button = QPushButton(tr("settings.queue.toggle_btn"), self)
         self.toggle_button.setObjectName("queueToggleButton")
         btn_col.addWidget(self.toggle_button)
 
-        self.remove_button = QPushButton("Remove", self)
+        self.remove_button = QPushButton(tr("settings.queue.remove_btn"), self)
         self.remove_button.setObjectName("queueRemoveButton")
         self.remove_button.setProperty("role", "danger")
         btn_col.addWidget(self.remove_button)
@@ -225,7 +247,7 @@ class _ModelQueueEditorWidget(QWidget):
         self.provider_combo.setMinimumWidth(115)
         provider_edit = self.provider_combo.lineEdit()
         if provider_edit is not None:
-            provider_edit.setPlaceholderText("Provider ID")
+            provider_edit.setPlaceholderText(tr("settings.queue.provider_placeholder"))
         add_row.addWidget(self.provider_combo, stretch=2)
 
         self.model_combo = QComboBox(self)
@@ -234,14 +256,14 @@ class _ModelQueueEditorWidget(QWidget):
         self.model_combo.setMinimumWidth(150)
         model_edit = self.model_combo.lineEdit()
         if model_edit is not None:
-            model_edit.setPlaceholderText("Model ID")
+            model_edit.setPlaceholderText(tr("settings.queue.model_placeholder"))
         add_row.addWidget(self.model_combo, stretch=3)
 
         self.effort_combo = QComboBox(self)
         self.effort_combo.setObjectName("queueEffortCombo")
-        for label, effort in _QUEUE_EFFORT_OPTIONS:
-            self.effort_combo.addItem(label, effort.value if effort is not None else None)
-        self.effort_combo.setToolTip("Optional reasoning effort override for this target")
+        for key, effort in _QUEUE_EFFORT_OPTIONS:
+            self.effort_combo.addItem(tr(key), effort.value if effort is not None else None)
+        self.effort_combo.setToolTip(tr("settings.queue.effort_tooltip"))
         add_row.addWidget(self.effort_combo, stretch=1)
 
         self.cooldown_spin = QSpinBox(self)
@@ -249,13 +271,11 @@ class _ModelQueueEditorWidget(QWidget):
         self.cooldown_spin.setRange(5, 86_400)
         self.cooldown_spin.setSingleStep(30)
         self.cooldown_spin.setValue(300)
-        self.cooldown_spin.setSuffix(" s")
-        self.cooldown_spin.setToolTip(
-            "Cooldown seconds after rate-limit / quota exhaustion before retrying this target"
-        )
+        self.cooldown_spin.setSuffix(tr("settings.providers.seconds_suffix"))
+        self.cooldown_spin.setToolTip(tr("settings.queue.cooldown_tooltip"))
         add_row.addWidget(self.cooldown_spin)
 
-        self.add_button = QPushButton("+ Add", self)
+        self.add_button = QPushButton(tr("settings.queue.add_btn"), self)
         self.add_button.setObjectName("queueAddButton")
         add_row.addWidget(self.add_button)
 
@@ -271,15 +291,53 @@ class _ModelQueueEditorWidget(QWidget):
 
         self._update_button_states(-1)
 
+    def retranslate_ui(self) -> None:
+        """Refresh all visible strings in this queue editor for the active UI language."""
+        self.up_button.setText(tr("settings.queue.up_btn"))
+        self.down_button.setText(tr("settings.queue.down_btn"))
+        self.toggle_button.setText(tr("settings.queue.toggle_btn"))
+        self.remove_button.setText(tr("settings.queue.remove_btn"))
+        self.add_button.setText(tr("settings.queue.add_btn"))
+
+        provider_edit = self.provider_combo.lineEdit()
+        if provider_edit is not None:
+            provider_edit.setPlaceholderText(tr("settings.queue.provider_placeholder"))
+        model_edit = self.model_combo.lineEdit()
+        if model_edit is not None:
+            model_edit.setPlaceholderText(tr("settings.queue.model_placeholder"))
+
+        self.effort_combo.blockSignals(True)
+        try:
+            for idx, (key, _effort) in enumerate(_QUEUE_EFFORT_OPTIONS):
+                if idx < self.effort_combo.count():
+                    self.effort_combo.setItemText(idx, tr(key))
+        finally:
+            self.effort_combo.blockSignals(False)
+        self.effort_combo.setToolTip(tr("settings.queue.effort_tooltip"))
+
+        self.cooldown_spin.setSuffix(tr("settings.providers.seconds_suffix"))
+        self.cooldown_spin.setToolTip(tr("settings.queue.cooldown_tooltip"))
+
+        self._rebuild_list(select_row=self.list_widget.currentRow())
+
     @staticmethod
     def _format_entry(index: int, entry: ModelQueueEntry) -> str:
-        status = "ON" if entry.enabled else "OFF"
-        effort_label = (
-            entry.reasoning_effort.value if entry.reasoning_effort is not None else "default"
+        status = (
+            tr("settings.queue.status_on") if entry.enabled else tr("settings.queue.status_off")
         )
-        return (
-            f"[{status}] #{index + 1} {entry.provider} / {entry.model} "
-            f"[{effort_label}] (cooldown {entry.cooldown_seconds}s)"
+        effort_label = (
+            tr(_REASONING_EFFORT_CODE_KEYS[entry.reasoning_effort])
+            if entry.reasoning_effort is not None
+            else tr("settings.queue.effort_default")
+        )
+        return tr(
+            "settings.queue.entry_format",
+            status=status,
+            num=index + 1,
+            provider=entry.provider,
+            model=entry.model,
+            effort=effort_label,
+            cooldown=entry.cooldown_seconds,
         )
 
     def set_entries(self, entries: list[ModelQueueEntry]) -> None:
@@ -481,10 +539,11 @@ class SettingsDialog(QDialog):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Settings — API Providers, Skills & Defaults")
+        self.setWindowTitle(tr("settings.title"))
         self.resize(880, 640)
         self.setMinimumSize(740, 520)
 
+        self._initial_language: Language = get_language()
         self._original_config = config.model_copy(deep=True)
         self._probe_fn: ProbeFn = probe_fn if probe_fn is not None else _default_probe_provider
         self._skills_cwd: Path = Path(cwd).expanduser() if cwd is not None else Path.cwd()
@@ -511,6 +570,13 @@ class SettingsDialog(QDialog):
         self._all_discovered_models: list[str] = []
         self._probe_task: asyncio.Task[ProviderProbeResult] | None = None
 
+        self._translatable_labels: list[tuple[QLabel, str]] = []
+        self._probe_status_key: str = "settings.providers.probe_not_tested"
+        self._probe_status_kwargs: dict[str, Any] = {}
+        self._probe_status_unreachable: bool = False
+        self._skill_status_key: str | None = None
+        self._skill_status_kwargs: dict[str, Any] = {}
+
         self._build_ui()
         self._wire_signals()
 
@@ -535,6 +601,11 @@ class SettingsDialog(QDialog):
     # UI Construction
     # ------------------------------------------------------------------
 
+    def _make_label(self, key: str, parent: QWidget) -> QLabel:
+        label = QLabel(tr(key), parent)
+        self._translatable_labels.append((label, key))
+        return label
+
     def _build_ui(self) -> None:
         root_layout = QVBoxLayout(self)
         root_layout.setContentsMargins(12, 12, 12, 12)
@@ -548,10 +619,10 @@ class SettingsDialog(QDialog):
         self._general_tab = self._build_general_tab()
         self._skills_tab = self._build_skills_tab()
         self._workflow_tab = self._build_workflow_tab()
-        self.tabs.addTab(self._providers_tab, "API Providers")
-        self.tabs.addTab(self._general_tab, "General Defaults")
-        self.tabs.addTab(self._skills_tab, "Skills")
-        self.tabs.addTab(self._workflow_tab, "Workflow & Failover")
+        self.tabs.addTab(self._providers_tab, tr("settings.tab.providers"))
+        self.tabs.addTab(self._general_tab, tr("settings.tab.general"))
+        self.tabs.addTab(self._skills_tab, tr("settings.tab.skills"))
+        self.tabs.addTab(self._workflow_tab, tr("settings.tab.workflow"))
 
         self.button_box = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel,
@@ -559,7 +630,11 @@ class SettingsDialog(QDialog):
         )
         save_btn = self.button_box.button(QDialogButtonBox.StandardButton.Save)
         if save_btn is not None:
+            save_btn.setText(tr("common.save"))
             save_btn.setProperty("role", "primary")
+        cancel_btn = self.button_box.button(QDialogButtonBox.StandardButton.Cancel)
+        if cancel_btn is not None:
+            cancel_btn.setText(tr("common.cancel"))
         root_layout.addWidget(self.button_box)
 
     def _build_providers_tab(self) -> QWidget:
@@ -576,7 +651,7 @@ class SettingsDialog(QDialog):
         left_layout.setContentsMargins(0, 0, 6, 0)
         left_layout.setSpacing(8)
 
-        list_header = QLabel("Configured Providers", left_pane)
+        list_header = self._make_label("settings.providers.list_header", left_pane)
         list_header.setProperty("secondary", True)
         left_layout.addWidget(list_header)
 
@@ -593,18 +668,18 @@ class SettingsDialog(QDialog):
             self.preset_combo.addItem(f"{preset_cfg.name} ({key})", key)
         preset_row.addWidget(self.preset_combo, stretch=1)
 
-        self.add_preset_button = QPushButton("+ Add Preset", left_pane)
+        self.add_preset_button = QPushButton(tr("settings.providers.add_preset"), left_pane)
         self.add_preset_button.setObjectName("addPresetButton")
         preset_row.addWidget(self.add_preset_button)
         left_layout.addLayout(preset_row)
 
         action_row = QHBoxLayout()
         action_row.setSpacing(6)
-        self.add_custom_button = QPushButton("+ Add Custom", left_pane)
+        self.add_custom_button = QPushButton(tr("settings.providers.add_custom"), left_pane)
         self.add_custom_button.setObjectName("addCustomButton")
         action_row.addWidget(self.add_custom_button, stretch=1)
 
-        self.delete_provider_button = QPushButton("Delete", left_pane)
+        self.delete_provider_button = QPushButton(tr("settings.providers.delete"), left_pane)
         self.delete_provider_button.setObjectName("deleteProviderButton")
         self.delete_provider_button.setProperty("role", "danger")
         action_row.addWidget(self.delete_provider_button)
@@ -624,24 +699,36 @@ class SettingsDialog(QDialog):
 
         self.provider_id_edit = QLineEdit(self._editor_container)
         self.provider_id_edit.setObjectName("providerIdEdit")
-        self.provider_id_edit.setPlaceholderText("e.g. openrouter, llama-cpp, my-server")
-        form.addRow("Provider ID:", self.provider_id_edit)
+        self.provider_id_edit.setPlaceholderText(tr("settings.providers.id_placeholder"))
+        form.addRow(
+            self._make_label("settings.providers.id_label", self._editor_container),
+            self.provider_id_edit,
+        )
 
         self.name_edit = QLineEdit(self._editor_container)
         self.name_edit.setObjectName("providerNameEdit")
-        self.name_edit.setPlaceholderText("Display name")
-        form.addRow("Display Name:", self.name_edit)
+        self.name_edit.setPlaceholderText(tr("settings.providers.name_placeholder"))
+        form.addRow(
+            self._make_label("settings.providers.name_label", self._editor_container),
+            self.name_edit,
+        )
 
         self.base_url_edit = QLineEdit(self._editor_container)
         self.base_url_edit.setObjectName("providerBaseUrlEdit")
         self.base_url_edit.setPlaceholderText("http://127.0.0.1:11434/v1")
-        form.addRow("Base URL:", self.base_url_edit)
+        form.addRow(
+            self._make_label("settings.providers.base_url_label", self._editor_container),
+            self.base_url_edit,
+        )
 
         self.wire_api_combo = QComboBox(self._editor_container)
         self.wire_api_combo.setObjectName("providerWireApiCombo")
-        for label, api in _WIRE_API_OPTIONS:
-            self.wire_api_combo.addItem(label, api.value)
-        form.addRow("Wire API:", self.wire_api_combo)
+        for key, api in _WIRE_API_OPTIONS:
+            self.wire_api_combo.addItem(tr(key), api.value)
+        form.addRow(
+            self._make_label("settings.providers.wire_api_label", self._editor_container),
+            self.wire_api_combo,
+        )
 
         # API Key input + Show toggle
         key_input_row = QHBoxLayout()
@@ -649,23 +736,32 @@ class SettingsDialog(QDialog):
         self.api_key_edit = QLineEdit(self._editor_container)
         self.api_key_edit.setObjectName("providerApiKeyEdit")
         self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.api_key_edit.setPlaceholderText("Stored securely in OS keyring (never config.toml)")
+        self.api_key_edit.setPlaceholderText(tr("settings.providers.api_key_placeholder"))
         key_input_row.addWidget(self.api_key_edit, stretch=1)
 
-        self.show_key_checkbox = QCheckBox("Show", self._editor_container)
+        self.show_key_checkbox = QCheckBox(
+            tr("settings.providers.show_key"), self._editor_container
+        )
         self.show_key_checkbox.setObjectName("showApiKeyCheckbox")
         key_input_row.addWidget(self.show_key_checkbox)
-        form.addRow("API Key:", key_input_row)
+        form.addRow(
+            self._make_label("settings.providers.api_key_label", self._editor_container),
+            key_input_row,
+        )
 
         # Key status + Clear Saved Key
         key_status_row = QHBoxLayout()
         key_status_row.setSpacing(8)
-        self.key_status_label = QLabel("Key status: not set", self._editor_container)
+        self.key_status_label = QLabel(
+            tr("settings.providers.key_status.not_set"), self._editor_container
+        )
         self.key_status_label.setObjectName("keyStatusLabel")
         self.key_status_label.setProperty("muted", True)
         key_status_row.addWidget(self.key_status_label, stretch=1)
 
-        self.clear_key_button = QPushButton("Clear Saved Key", self._editor_container)
+        self.clear_key_button = QPushButton(
+            tr("settings.providers.clear_key"), self._editor_container
+        )
         self.clear_key_button.setObjectName("clearKeyButton")
         key_status_row.addWidget(self.clear_key_button)
         form.addRow("", key_status_row)
@@ -673,10 +769,13 @@ class SettingsDialog(QDialog):
         self.api_key_env_edit = QLineEdit(self._editor_container)
         self.api_key_env_edit.setObjectName("providerApiKeyEnvEdit")
         self.api_key_env_edit.setPlaceholderText("OPENAI_API_KEY")
-        form.addRow("API Key Env Var:", self.api_key_env_edit)
+        form.addRow(
+            self._make_label("settings.providers.api_key_env_label", self._editor_container),
+            self.api_key_env_edit,
+        )
 
         self.require_api_key_checkbox = QCheckBox(
-            "Require API key before sending requests",
+            tr("settings.providers.require_api_key"),
             self._editor_container,
         )
         self.require_api_key_checkbox.setObjectName("requireApiKeyCheckbox")
@@ -687,43 +786,58 @@ class SettingsDialog(QDialog):
         self.timeout_spin.setRange(1.0, 3600.0)
         self.timeout_spin.setDecimals(1)
         self.timeout_spin.setSingleStep(5.0)
-        self.timeout_spin.setSuffix(" s")
-        form.addRow("Timeout:", self.timeout_spin)
+        self.timeout_spin.setSuffix(tr("settings.providers.seconds_suffix"))
+        form.addRow(
+            self._make_label("settings.providers.timeout_label", self._editor_container),
+            self.timeout_spin,
+        )
 
         self.stream_idle_timeout_spin = QDoubleSpinBox(self._editor_container)
         self.stream_idle_timeout_spin.setObjectName("providerStreamIdleTimeoutSpin")
         self.stream_idle_timeout_spin.setRange(5.0, 3600.0)
         self.stream_idle_timeout_spin.setDecimals(1)
         self.stream_idle_timeout_spin.setSingleStep(10.0)
-        self.stream_idle_timeout_spin.setSuffix(" s")
+        self.stream_idle_timeout_spin.setSuffix(tr("settings.providers.seconds_suffix"))
         self.stream_idle_timeout_spin.setToolTip(
-            "Per-chunk SSE hang watchdog timeout (Codex stream_idle_timeout): "
-            "if no tokens/events arrive for this duration, the stalled stream is aborted "
-            "and automatically retried."
+            tr("settings.providers.stream_idle_timeout_tooltip")
         )
-        form.addRow("Stream Idle Timeout:", self.stream_idle_timeout_spin)
+        form.addRow(
+            self._make_label(
+                "settings.providers.stream_idle_timeout_label", self._editor_container
+            ),
+            self.stream_idle_timeout_spin,
+        )
 
         self.stream_max_retries_spin = QSpinBox(self._editor_container)
         self.stream_max_retries_spin.setObjectName("providerStreamMaxRetriesSpin")
         self.stream_max_retries_spin.setRange(0, 10)
         self.stream_max_retries_spin.setSingleStep(1)
-        self.stream_max_retries_spin.setSuffix(" retries")
+        self.stream_max_retries_spin.setSuffix(tr("settings.providers.retries_suffix"))
         self.stream_max_retries_spin.setToolTip(
-            "Maximum automatic reconnect attempts with exponential backoff when a model "
-            "stream stalls or disconnects (0 disables retries)."
+            tr("settings.providers.stream_max_retries_tooltip")
         )
-        form.addRow("Stream Max Retries:", self.stream_max_retries_spin)
+        form.addRow(
+            self._make_label(
+                "settings.providers.stream_max_retries_label", self._editor_container
+            ),
+            self.stream_max_retries_spin,
+        )
 
         self.provider_context_window_spin = QSpinBox(self._editor_container)
         self.provider_context_window_spin.setObjectName("providerContextWindowSpin")
         self.provider_context_window_spin.setRange(0, 2_000_000)
         self.provider_context_window_spin.setSingleStep(8_192)
-        self.provider_context_window_spin.setSuffix(" tokens")
-        self.provider_context_window_spin.setSpecialValueText("Default (General Defaults)")
-        self.provider_context_window_spin.setToolTip(
-            "Override the context window for this provider (0 = use General Defaults)"
+        self.provider_context_window_spin.setSuffix(tr("settings.providers.tokens_suffix"))
+        self.provider_context_window_spin.setSpecialValueText(
+            tr("settings.providers.context_window_default_text")
         )
-        form.addRow("Context Window:", self.provider_context_window_spin)
+        self.provider_context_window_spin.setToolTip(
+            tr("settings.providers.context_window_tooltip")
+        )
+        form.addRow(
+            self._make_label("settings.providers.context_window_label", self._editor_container),
+            self.provider_context_window_spin,
+        )
 
         sessions_row = QHBoxLayout()
         sessions_row.setSpacing(8)
@@ -731,10 +845,9 @@ class SettingsDialog(QDialog):
         self.provider_max_sessions_spin.setObjectName("providerMaxSessionsSpin")
         self.provider_max_sessions_spin.setRange(1, 64)
         self.provider_max_sessions_spin.setSingleStep(1)
-        self.provider_max_sessions_spin.setSuffix(" sessions")
+        self.provider_max_sessions_spin.setSuffix(tr("settings.providers.sessions_suffix"))
         self.provider_max_sessions_spin.setToolTip(
-            "Total concurrent LLM sessions allowed by this provider (1 main session + "
-            "up to N-1 concurrent subagents)."
+            tr("settings.providers.max_sessions_tooltip")
         )
         sessions_row.addWidget(self.provider_max_sessions_spin)
 
@@ -742,21 +855,26 @@ class SettingsDialog(QDialog):
         self.provider_subagent_slots_label.setObjectName("providerSubagentSlotsLabel")
         self.provider_subagent_slots_label.setProperty("muted", True)
         sessions_row.addWidget(self.provider_subagent_slots_label, stretch=1)
-        form.addRow("Max Concurrent Sessions:", sessions_row)
+        form.addRow(
+            self._make_label("settings.providers.max_sessions_label", self._editor_container),
+            sessions_row,
+        )
 
         editor_layout.addLayout(form)
 
         # Capabilities group
-        caps_group = QGroupBox("Capabilities", self._editor_container)
-        caps_grid = QGridLayout(caps_group)
+        self._caps_group = QGroupBox(
+            tr("settings.providers.capabilities_group"), self._editor_container
+        )
+        caps_grid = QGridLayout(self._caps_group)
         caps_grid.setSpacing(6)
 
-        self.cap_streaming_tools = QCheckBox("streaming_tools", caps_group)
-        self.cap_images = QCheckBox("images", caps_group)
-        self.cap_structured_outputs = QCheckBox("structured_outputs", caps_group)
-        self.cap_reasoning = QCheckBox("reasoning", caps_group)
-        self.cap_usage = QCheckBox("usage", caps_group)
-        self.cap_cache_usage = QCheckBox("cache_usage", caps_group)
+        self.cap_streaming_tools = QCheckBox("streaming_tools", self._caps_group)
+        self.cap_images = QCheckBox("images", self._caps_group)
+        self.cap_structured_outputs = QCheckBox("structured_outputs", self._caps_group)
+        self.cap_reasoning = QCheckBox("reasoning", self._caps_group)
+        self.cap_usage = QCheckBox("usage", self._caps_group)
+        self.cap_cache_usage = QCheckBox("cache_usage", self._caps_group)
 
         caps_grid.addWidget(self.cap_streaming_tools, 0, 0)
         caps_grid.addWidget(self.cap_images, 0, 1)
@@ -764,30 +882,34 @@ class SettingsDialog(QDialog):
         caps_grid.addWidget(self.cap_reasoning, 1, 1)
         caps_grid.addWidget(self.cap_usage, 2, 0)
         caps_grid.addWidget(self.cap_cache_usage, 2, 1)
-        editor_layout.addWidget(caps_group)
+        editor_layout.addWidget(self._caps_group)
 
         # Configured Models group (per-model context window & reasoning modes)
-        models_group = QGroupBox(
-            "Configured Models (Per-Model Context & Reasoning)",
+        self._models_group = QGroupBox(
+            tr("settings.providers.models_group"),
             self._editor_container,
         )
-        models_group_layout = QVBoxLayout(models_group)
+        models_group_layout = QVBoxLayout(self._models_group)
         models_group_layout.setSpacing(8)
 
         models_list_row = QHBoxLayout()
         models_list_row.setSpacing(8)
-        self.provider_models_list = QListWidget(models_group)
+        self.provider_models_list = QListWidget(self._models_group)
         self.provider_models_list.setObjectName("providerModelsList")
         self.provider_models_list.setMaximumHeight(110)
         models_list_row.addWidget(self.provider_models_list, stretch=1)
 
         models_btn_col = QVBoxLayout()
         models_btn_col.setSpacing(6)
-        self.add_provider_model_button = QPushButton("+ Add Model", models_group)
+        self.add_provider_model_button = QPushButton(
+            tr("settings.providers.add_model"), self._models_group
+        )
         self.add_provider_model_button.setObjectName("addProviderModelButton")
         models_btn_col.addWidget(self.add_provider_model_button)
 
-        self.remove_provider_model_button = QPushButton("Remove", models_group)
+        self.remove_provider_model_button = QPushButton(
+            tr("common.remove"), self._models_group
+        )
         self.remove_provider_model_button.setObjectName("removeProviderModelButton")
         self.remove_provider_model_button.setProperty("role", "danger")
         self.remove_provider_model_button.setEnabled(False)
@@ -796,7 +918,7 @@ class SettingsDialog(QDialog):
         models_list_row.addLayout(models_btn_col)
         models_group_layout.addLayout(models_list_row)
 
-        self._model_editor_widget = QWidget(models_group)
+        self._model_editor_widget = QWidget(self._models_group)
         model_form = QFormLayout(self._model_editor_widget)
         model_form.setContentsMargins(0, 2, 0, 0)
         model_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
@@ -804,48 +926,74 @@ class SettingsDialog(QDialog):
 
         self.model_id_edit = QLineEdit(self._model_editor_widget)
         self.model_id_edit.setObjectName("providerModelIdEdit")
-        self.model_id_edit.setPlaceholderText("e.g. MiniMax-M3.1-Flash, gpt-5.3-codex")
-        model_form.addRow("Model ID:", self.model_id_edit)
+        self.model_id_edit.setPlaceholderText(tr("settings.providers.model_id_placeholder"))
+        model_form.addRow(
+            self._make_label("settings.providers.model_id_label", self._model_editor_widget),
+            self.model_id_edit,
+        )
 
         self.model_display_name_edit = QLineEdit(self._model_editor_widget)
         self.model_display_name_edit.setObjectName("providerModelDisplayNameEdit")
-        self.model_display_name_edit.setPlaceholderText("Optional friendly display name")
-        model_form.addRow("Display Name:", self.model_display_name_edit)
+        self.model_display_name_edit.setPlaceholderText(
+            tr("settings.providers.model_display_name_placeholder")
+        )
+        model_form.addRow(
+            self._make_label(
+                "settings.providers.model_display_name_label", self._model_editor_widget
+            ),
+            self.model_display_name_edit,
+        )
 
         self.model_context_window_spin = QSpinBox(self._model_editor_widget)
         self.model_context_window_spin.setObjectName("providerModelContextWindowSpin")
         self.model_context_window_spin.setRange(0, 2_000_000)
         self.model_context_window_spin.setSingleStep(8_192)
-        self.model_context_window_spin.setSuffix(" tokens")
-        self.model_context_window_spin.setSpecialValueText("Inherit provider/default")
-        self.model_context_window_spin.setToolTip(
-            "Override the context window for this model (0 = inherit provider/default)"
+        self.model_context_window_spin.setSuffix(tr("settings.providers.tokens_suffix"))
+        self.model_context_window_spin.setSpecialValueText(
+            tr("settings.providers.model_context_window_inherit")
         )
-        model_form.addRow("Model Context Window:", self.model_context_window_spin)
+        self.model_context_window_spin.setToolTip(
+            tr("settings.providers.model_context_window_tooltip")
+        )
+        model_form.addRow(
+            self._make_label(
+                "settings.providers.model_context_window_label", self._model_editor_widget
+            ),
+            self.model_context_window_spin,
+        )
 
         reasoning_row = QHBoxLayout()
         reasoning_row.setSpacing(10)
         self.model_reasoning_supported_checkbox = QCheckBox(
-            "Supports reasoning",
+            tr("settings.providers.model_supports_reasoning"),
             self._model_editor_widget,
         )
         self.model_reasoning_supported_checkbox.setObjectName("providerModelReasoningCheckbox")
         reasoning_row.addWidget(self.model_reasoning_supported_checkbox)
 
-        reasoning_row.addWidget(QLabel("Default:", self._model_editor_widget))
+        reasoning_row.addWidget(
+            self._make_label("settings.providers.model_default_label", self._model_editor_widget)
+        )
         self.model_default_reasoning_combo = QComboBox(self._model_editor_widget)
         self.model_default_reasoning_combo.setObjectName("providerModelDefaultReasoningCombo")
-        for label, effort in _REASONING_EFFORT_OPTIONS:
-            self.model_default_reasoning_combo.addItem(label, effort.value)
+        for key, effort in _REASONING_EFFORT_OPTIONS:
+            self.model_default_reasoning_combo.addItem(tr(key), effort.value)
         reasoning_row.addWidget(self.model_default_reasoning_combo, stretch=1)
-        model_form.addRow("Reasoning:", reasoning_row)
+        model_form.addRow(
+            self._make_label(
+                "settings.providers.model_reasoning_label", self._model_editor_widget
+            ),
+            reasoning_row,
+        )
 
         efforts_row = QHBoxLayout()
         efforts_row.setSpacing(10)
-        self.model_effort_low_cb = QCheckBox("Low", self._model_editor_widget)
-        self.model_effort_medium_cb = QCheckBox("Medium", self._model_editor_widget)
-        self.model_effort_high_cb = QCheckBox("High", self._model_editor_widget)
-        self.model_effort_extra_high_cb = QCheckBox("Extra High", self._model_editor_widget)
+        self.model_effort_low_cb = QCheckBox(tr("reasoning.low"), self._model_editor_widget)
+        self.model_effort_medium_cb = QCheckBox(tr("reasoning.medium"), self._model_editor_widget)
+        self.model_effort_high_cb = QCheckBox(tr("reasoning.high"), self._model_editor_widget)
+        self.model_effort_extra_high_cb = QCheckBox(
+            tr("reasoning.extra_high"), self._model_editor_widget
+        )
         self._model_effort_cbs: dict[ReasoningEffort, QCheckBox] = {
             ReasoningEffort.LOW: self.model_effort_low_cb,
             ReasoningEffort.MEDIUM: self.model_effort_medium_cb,
@@ -856,24 +1004,35 @@ class SettingsDialog(QDialog):
             cb.setChecked(True)
             efforts_row.addWidget(cb)
         efforts_row.addStretch(1)
-        model_form.addRow("Allowed Modes:", efforts_row)
+        model_form.addRow(
+            self._make_label(
+                "settings.providers.model_allowed_modes_label", self._model_editor_widget
+            ),
+            efforts_row,
+        )
 
         self._model_editor_widget.setEnabled(False)
         models_group_layout.addWidget(self._model_editor_widget)
-        editor_layout.addWidget(models_group)
+        editor_layout.addWidget(self._models_group)
 
         # Connection test & model discovery group
-        probe_group = QGroupBox("Connection Test & Model Discovery", self._editor_container)
-        probe_layout = QVBoxLayout(probe_group)
+        self._probe_group = QGroupBox(
+            tr("settings.providers.probe_group"), self._editor_container
+        )
+        probe_layout = QVBoxLayout(self._probe_group)
         probe_layout.setSpacing(8)
 
         probe_btn_row = QHBoxLayout()
         probe_btn_row.setSpacing(8)
-        self.test_connection_button = QPushButton("Test Connection & Fetch Models", probe_group)
+        self.test_connection_button = QPushButton(
+            tr("settings.providers.test_connection_btn"), self._probe_group
+        )
         self.test_connection_button.setObjectName("testConnectionButton")
         probe_btn_row.addWidget(self.test_connection_button)
 
-        self.probe_status_label = QLabel("Not tested yet", probe_group)
+        self.probe_status_label = QLabel(
+            tr("settings.providers.probe_not_tested"), self._probe_group
+        )
         self.probe_status_label.setObjectName("probeStatusLabel")
         self.probe_status_label.setWordWrap(True)
         self.probe_status_label.setProperty("muted", True)
@@ -882,23 +1041,29 @@ class SettingsDialog(QDialog):
 
         models_row = QHBoxLayout()
         models_row.setSpacing(8)
-        self.discovered_models_combo = QComboBox(probe_group)
+        self.discovered_models_combo = QComboBox(self._probe_group)
         self.discovered_models_combo.setObjectName("discoveredModelsCombo")
-        self.discovered_models_combo.setPlaceholderText("No models fetched yet")
+        self.discovered_models_combo.setPlaceholderText(
+            tr("settings.providers.discovered_placeholder")
+        )
         models_row.addWidget(self.discovered_models_combo, stretch=1)
 
-        self.add_discovered_model_button = QPushButton("+ Add to Provider", probe_group)
+        self.add_discovered_model_button = QPushButton(
+            tr("settings.providers.add_discovered_btn"), self._probe_group
+        )
         self.add_discovered_model_button.setObjectName("addDiscoveredModelButton")
         self.add_discovered_model_button.setEnabled(False)
         models_row.addWidget(self.add_discovered_model_button)
 
-        self.use_default_model_button = QPushButton("Use as Default Model", probe_group)
+        self.use_default_model_button = QPushButton(
+            tr("settings.providers.use_default_model_btn"), self._probe_group
+        )
         self.use_default_model_button.setObjectName("useDefaultModelButton")
         self.use_default_model_button.setEnabled(False)
         models_row.addWidget(self.use_default_model_button)
         probe_layout.addLayout(models_row)
 
-        editor_layout.addWidget(probe_group)
+        editor_layout.addWidget(self._probe_group)
         editor_layout.addStretch(1)
 
         right_scroll.setWidget(self._editor_container)
@@ -922,26 +1087,48 @@ class SettingsDialog(QDialog):
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         form.setSpacing(10)
 
+        self._language_combo = QComboBox(tab)
+        self._language_combo.setObjectName("uiLanguageCombo")
+        for display_name, lang_code in SUPPORTED_LANGUAGES:
+            self._language_combo.addItem(display_name, lang_code)
+        self._language_combo.setToolTip(tr("common.language_tooltip"))
+        form.addRow(
+            self._make_label("settings.general.ui_language_label", tab),
+            self._language_combo,
+        )
+
         self.default_provider_combo = QComboBox(tab)
         self.default_provider_combo.setObjectName("defaultProviderCombo")
-        form.addRow("Default Provider:", self.default_provider_combo)
+        form.addRow(
+            self._make_label("settings.general.default_provider_label", tab),
+            self.default_provider_combo,
+        )
 
         self.default_model_combo = QComboBox(tab)
         self.default_model_combo.setObjectName("defaultModelCombo")
         self.default_model_combo.setEditable(True)
-        form.addRow("Default Model:", self.default_model_combo)
+        form.addRow(
+            self._make_label("settings.general.default_model_label", tab),
+            self.default_model_combo,
+        )
 
         self.approval_policy_combo = QComboBox(tab)
         self.approval_policy_combo.setObjectName("approvalPolicyCombo")
-        for label, policy in _APPROVAL_POLICY_OPTIONS:
-            self.approval_policy_combo.addItem(label, policy.value)
-        form.addRow("Default Approval Policy:", self.approval_policy_combo)
+        for key, policy in _APPROVAL_POLICY_OPTIONS:
+            self.approval_policy_combo.addItem(tr(key), policy.value)
+        form.addRow(
+            self._make_label("settings.general.approval_policy_label", tab),
+            self.approval_policy_combo,
+        )
 
         self.reasoning_effort_combo = QComboBox(tab)
         self.reasoning_effort_combo.setObjectName("reasoningEffortCombo")
-        for label, effort in _REASONING_EFFORT_OPTIONS:
-            self.reasoning_effort_combo.addItem(label, effort.value)
-        form.addRow("Default Reasoning Effort:", self.reasoning_effort_combo)
+        for key, effort in _REASONING_EFFORT_OPTIONS:
+            self.reasoning_effort_combo.addItem(tr(key), effort.value)
+        form.addRow(
+            self._make_label("settings.general.reasoning_effort_label", tab),
+            self.reasoning_effort_combo,
+        )
 
         ctx_row = QHBoxLayout()
         ctx_row.setSpacing(6)
@@ -949,7 +1136,7 @@ class SettingsDialog(QDialog):
         self.context_window_spin.setObjectName("contextWindowSpin")
         self.context_window_spin.setRange(1_024, 2_000_000)
         self.context_window_spin.setSingleStep(8_192)
-        self.context_window_spin.setSuffix(" tokens")
+        self.context_window_spin.setSuffix(tr("settings.providers.tokens_suffix"))
         ctx_row.addWidget(self.context_window_spin, stretch=1)
 
         for preset_label, preset_tokens in (
@@ -967,17 +1154,21 @@ class SettingsDialog(QDialog):
                 )
             )
             ctx_row.addWidget(preset_btn)
-        form.addRow("Context Window:", ctx_row)
+        form.addRow(
+            self._make_label("settings.general.context_window_label", tab),
+            ctx_row,
+        )
 
         self.compact_threshold_spin = QSpinBox(tab)
         self.compact_threshold_spin.setObjectName("compactThresholdSpin")
         self.compact_threshold_spin.setRange(30, 95)
         self.compact_threshold_spin.setSingleStep(5)
         self.compact_threshold_spin.setSuffix(" %")
-        self.compact_threshold_spin.setToolTip(
-            "Automatically compact conversation history when token usage reaches this percentage"
+        self.compact_threshold_spin.setToolTip(tr("settings.general.auto_compact_tooltip"))
+        form.addRow(
+            self._make_label("settings.general.auto_compact_label", tab),
+            self.compact_threshold_spin,
         )
-        form.addRow("Auto-compact at:", self.compact_threshold_spin)
 
         limit_row = QHBoxLayout()
         limit_row.setSpacing(10)
@@ -985,25 +1176,31 @@ class SettingsDialog(QDialog):
         self.max_turn_iterations_spin.setObjectName("maxTurnIterationsSpin")
         self.max_turn_iterations_spin.setRange(1, 10_000)
         self.max_turn_iterations_spin.setSingleStep(10)
-        self.max_turn_iterations_spin.setSuffix(" steps")
+        self.max_turn_iterations_spin.setSuffix(tr("settings.general.steps_suffix"))
         limit_row.addWidget(self.max_turn_iterations_spin, stretch=1)
 
-        self.unlimited_iterations_checkbox = QCheckBox("Unlimited (без лимита)", tab)
+        self.unlimited_iterations_checkbox = QCheckBox(
+            tr("settings.general.unlimited_iterations"), tab
+        )
         self.unlimited_iterations_checkbox.setObjectName("unlimitedIterationsCheckbox")
         self.unlimited_iterations_checkbox.setToolTip(
-            "Allow the agent to run as many tool-call steps as needed until finished or stopped"
+            tr("settings.general.unlimited_iterations_tooltip")
         )
         limit_row.addWidget(self.unlimited_iterations_checkbox)
-        form.addRow("Turn Step Limit:", limit_row)
+        form.addRow(
+            self._make_label("settings.general.turn_step_limit_label", tab),
+            limit_row,
+        )
 
         self.debug_logging_checkbox = QCheckBox(
-            "Enable debug log file (~/.codex-py/desktop.log)", tab
+            tr("settings.general.debug_logging"), tab
         )
         self.debug_logging_checkbox.setObjectName("debugLoggingCheckbox")
-        self.debug_logging_checkbox.setToolTip(
-            "Write application diagnostics and uncaught exceptions to desktop.log (off by default)"
+        self.debug_logging_checkbox.setToolTip(tr("settings.general.debug_logging_tooltip"))
+        form.addRow(
+            self._make_label("settings.general.diagnostics_label", tab),
+            self.debug_logging_checkbox,
         )
-        form.addRow("Diagnostics:", self.debug_logging_checkbox)
 
         outer.addLayout(form)
         outer.addStretch(1)
@@ -1023,7 +1220,7 @@ class SettingsDialog(QDialog):
         left_layout.setContentsMargins(0, 0, 6, 0)
         left_layout.setSpacing(8)
 
-        list_header = QLabel("Skills (check to enable)", left_pane)
+        list_header = self._make_label("settings.skills.list_header", left_pane)
         list_header.setProperty("secondary", True)
         left_layout.addWidget(list_header)
 
@@ -1034,11 +1231,11 @@ class SettingsDialog(QDialog):
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(6)
-        self.add_skill_button = QPushButton("+ New Skill", left_pane)
+        self.add_skill_button = QPushButton(tr("settings.skills.new_btn"), left_pane)
         self.add_skill_button.setObjectName("addSkillButton")
         btn_row.addWidget(self.add_skill_button, stretch=1)
 
-        self.delete_skill_button = QPushButton("Delete", left_pane)
+        self.delete_skill_button = QPushButton(tr("common.delete"), left_pane)
         self.delete_skill_button.setObjectName("deleteSkillButton")
         self.delete_skill_button.setProperty("role", "danger")
         btn_row.addWidget(self.delete_skill_button)
@@ -1056,43 +1253,50 @@ class SettingsDialog(QDialog):
 
         self.skill_name_edit = QLineEdit(right_pane)
         self.skill_name_edit.setObjectName("skillNameEdit")
-        self.skill_name_edit.setPlaceholderText("e.g. my-deploy-skill (lowercase kebab-case)")
-        form.addRow("Skill Name:", self.skill_name_edit)
+        self.skill_name_edit.setPlaceholderText(tr("settings.skills.name_placeholder"))
+        form.addRow(
+            self._make_label("settings.skills.name_label", right_pane),
+            self.skill_name_edit,
+        )
 
         self.skill_scope_label = QLabel("", right_pane)
         self.skill_scope_label.setObjectName("skillScopeLabel")
         self.skill_scope_label.setProperty("muted", True)
-        form.addRow("Source:", self.skill_scope_label)
+        form.addRow(
+            self._make_label("settings.skills.source_label", right_pane),
+            self.skill_scope_label,
+        )
 
         self.skill_description_edit = QLineEdit(right_pane)
         self.skill_description_edit.setObjectName("skillDescriptionEdit")
         self.skill_description_edit.setPlaceholderText(
-            "Short summary shown to the agent in the skills index"
+            tr("settings.skills.description_placeholder")
         )
-        form.addRow("Description:", self.skill_description_edit)
+        form.addRow(
+            self._make_label("settings.skills.description_label", right_pane),
+            self.skill_description_edit,
+        )
 
         self.skill_always_apply_checkbox = QCheckBox(
-            "Always active when enabled (inject automatically without /skill)",
+            tr("settings.skills.always_apply"),
             right_pane,
         )
         self.skill_always_apply_checkbox.setObjectName("skillAlwaysApplyCheckbox")
         form.addRow("", self.skill_always_apply_checkbox)
         right_layout.addLayout(form)
 
-        body_label = QLabel("Instructions (SKILL.md body):", right_pane)
+        body_label = self._make_label("settings.skills.body_label", right_pane)
         body_label.setProperty("secondary", True)
         right_layout.addWidget(body_label)
 
         self.skill_body_edit = QPlainTextEdit(right_pane)
         self.skill_body_edit.setObjectName("skillBodyEdit")
-        self.skill_body_edit.setPlaceholderText(
-            "Markdown instructions executed by the agent when this skill is active."
-        )
+        self.skill_body_edit.setPlaceholderText(tr("settings.skills.body_placeholder"))
         right_layout.addWidget(self.skill_body_edit, stretch=1)
 
         save_row = QHBoxLayout()
         save_row.setSpacing(8)
-        self.save_skill_button = QPushButton("Save Skill", right_pane)
+        self.save_skill_button = QPushButton(tr("settings.skills.save_btn"), right_pane)
         self.save_skill_button.setObjectName("saveSkillButton")
         save_row.addWidget(self.save_skill_button)
 
@@ -1127,109 +1331,128 @@ class SettingsDialog(QDialog):
         content_layout.setSpacing(12)
 
         # Section 1: Long-Horizon Workflow Defaults
-        defaults_group = QGroupBox("Long-Horizon Workflow Defaults", content)
-        defaults_layout = QVBoxLayout(defaults_group)
+        self._wf_defaults_group = QGroupBox(tr("settings.workflow.defaults_group"), content)
+        defaults_layout = QVBoxLayout(self._wf_defaults_group)
         defaults_layout.setSpacing(8)
 
         form = QFormLayout()
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         form.setSpacing(8)
 
-        self._wf_strategy_combo = QComboBox(defaults_group)
+        self._wf_strategy_combo = QComboBox(self._wf_defaults_group)
         self._wf_strategy_combo.setObjectName("workflowStrategyCombo")
-        for label, strategy in _WORKFLOW_STRATEGY_OPTIONS:
-            self._wf_strategy_combo.addItem(label, strategy.value)
-        form.addRow("Context Strategy:", self._wf_strategy_combo)
+        for key, strategy in _WORKFLOW_STRATEGY_OPTIONS:
+            self._wf_strategy_combo.addItem(tr(key), strategy.value)
+        form.addRow(
+            self._make_label(
+                "settings.workflow.context_strategy_label", self._wf_defaults_group
+            ),
+            self._wf_strategy_combo,
+        )
 
-        self._wf_fix_policy_combo = QComboBox(defaults_group)
+        self._wf_fix_policy_combo = QComboBox(self._wf_defaults_group)
         self._wf_fix_policy_combo.setObjectName("workflowFixPolicyCombo")
-        for label, policy in _SUPERVISOR_FIX_POLICY_OPTIONS:
-            self._wf_fix_policy_combo.addItem(label, policy.value)
-        form.addRow("Supervisor Remediation Policy:", self._wf_fix_policy_combo)
+        for key, policy in _SUPERVISOR_FIX_POLICY_OPTIONS:
+            self._wf_fix_policy_combo.addItem(tr(key), policy.value)
+        form.addRow(
+            self._make_label("settings.workflow.fix_policy_label", self._wf_defaults_group),
+            self._wf_fix_policy_combo,
+        )
 
         self._wf_require_approval_cb = QCheckBox(
-            "Require human Plan & Spec approval before coding",
-            defaults_group,
+            tr("settings.workflow.require_approval"),
+            self._wf_defaults_group,
         )
         self._wf_require_approval_cb.setObjectName("workflowRequireApprovalCb")
         form.addRow("", self._wf_require_approval_cb)
 
         self._wf_use_worktree_cb = QCheckBox(
-            "Run workflow in isolated Git worktree",
-            defaults_group,
+            tr("settings.workflow.use_worktree"),
+            self._wf_defaults_group,
         )
         self._wf_use_worktree_cb.setObjectName("workflowUseWorktreeCb")
         form.addRow("", self._wf_use_worktree_cb)
 
         self._wf_parallel_worktrees_cb = QCheckBox(
-            "Isolate Ralph Workers in per-worker worktrees",
-            defaults_group,
+            tr("settings.workflow.parallel_worktrees"),
+            self._wf_defaults_group,
         )
         self._wf_parallel_worktrees_cb.setObjectName("workflowParallelWorktreesCb")
         form.addRow("", self._wf_parallel_worktrees_cb)
 
         self._wf_auto_checkpoint_cb = QCheckBox(
-            "Auto-checkpoint before each iteration (Best-of-N rollback)",
-            defaults_group,
+            tr("settings.workflow.auto_checkpoint"),
+            self._wf_defaults_group,
         )
         self._wf_auto_checkpoint_cb.setObjectName("workflowAutoCheckpointCb")
         form.addRow("", self._wf_auto_checkpoint_cb)
 
         self._wf_visual_qa_cb = QCheckBox(
-            "Enable Visual / E2E QA checks",
-            defaults_group,
+            tr("settings.workflow.visual_qa"),
+            self._wf_defaults_group,
         )
         self._wf_visual_qa_cb.setObjectName("workflowVisualQaCb")
         form.addRow("", self._wf_visual_qa_cb)
 
-        self._wf_max_iterations_spin = QSpinBox(defaults_group)
+        self._wf_max_iterations_spin = QSpinBox(self._wf_defaults_group)
         self._wf_max_iterations_spin.setObjectName("workflowMaxIterationsSpin")
         self._wf_max_iterations_spin.setRange(1, 200)
         self._wf_max_iterations_spin.setSingleStep(1)
-        form.addRow("Max Iterations:", self._wf_max_iterations_spin)
+        form.addRow(
+            self._make_label(
+                "settings.workflow.max_iterations_label", self._wf_defaults_group
+            ),
+            self._wf_max_iterations_spin,
+        )
 
-        self._wf_max_retries_spin = QSpinBox(defaults_group)
+        self._wf_max_retries_spin = QSpinBox(self._wf_defaults_group)
         self._wf_max_retries_spin.setObjectName("workflowMaxRetriesSpin")
         self._wf_max_retries_spin.setRange(1, 20)
         self._wf_max_retries_spin.setSingleStep(1)
-        form.addRow("Max Worker Retries / Milestone:", self._wf_max_retries_spin)
+        form.addRow(
+            self._make_label("settings.workflow.max_retries_label", self._wf_defaults_group),
+            self._wf_max_retries_spin,
+        )
 
-        self._wf_stall_limit_spin = QSpinBox(defaults_group)
+        self._wf_stall_limit_spin = QSpinBox(self._wf_defaults_group)
         self._wf_stall_limit_spin.setObjectName("workflowStallLimitSpin")
         self._wf_stall_limit_spin.setRange(1, 20)
         self._wf_stall_limit_spin.setSingleStep(1)
-        form.addRow("Stall Limit (stop if no progress):", self._wf_stall_limit_spin)
+        form.addRow(
+            self._make_label("settings.workflow.stall_limit_label", self._wf_defaults_group),
+            self._wf_stall_limit_spin,
+        )
 
-        self._wf_verify_commands_edit = QPlainTextEdit(defaults_group)
+        self._wf_verify_commands_edit = QPlainTextEdit(self._wf_defaults_group)
         self._wf_verify_commands_edit.setObjectName("workflowVerifyCommandsEdit")
         self._wf_verify_commands_edit.setMaximumHeight(72)
-        self._wf_verify_commands_edit.setPlaceholderText("One command per line (e.g. pytest -q)")
+        self._wf_verify_commands_edit.setPlaceholderText(
+            tr("settings.workflow.verify_commands_placeholder")
+        )
         form.addRow(
-            "Default Verification Commands (one per line):",
+            self._make_label(
+                "settings.workflow.verify_commands_label", self._wf_defaults_group
+            ),
             self._wf_verify_commands_edit,
         )
 
         defaults_layout.addLayout(form)
-        content_layout.addWidget(defaults_group)
+        content_layout.addWidget(self._wf_defaults_group)
 
         # Section 2: Priority Failover Queues
-        queues_group = QGroupBox(
-            "Priority Failover Queues (Quota / Subscription / Rate-Limit Protection)",
+        self._wf_queues_group = QGroupBox(
+            tr("settings.workflow.queues_group"),
             content,
         )
-        queues_layout = QVBoxLayout(queues_group)
+        queues_layout = QVBoxLayout(self._wf_queues_group)
         queues_layout.setSpacing(8)
 
-        queues_hint = QLabel(
-            "Targets are attempted in priority order (#1 first). Rate-limited or quota-exhausted "
-            "targets enter cooldown and automatically fail over to the next enabled target.",
-            queues_group,
-        )
+        queues_hint = self._make_label("settings.workflow.queues_hint", self._wf_queues_group)
         queues_hint.setWordWrap(True)
         queues_hint.setProperty("muted", True)
         queues_layout.addWidget(queues_hint)
 
-        self._queue_tabs = QTabWidget(queues_group)
+        self._queue_tabs = QTabWidget(self._wf_queues_group)
         self._queue_tabs.setObjectName("workflowQueueTabs")
 
         self._general_failover_editor = _ModelQueueEditorWidget(self._queue_tabs)
@@ -1237,16 +1460,25 @@ class SettingsDialog(QDialog):
         self._worker_queue_editor = _ModelQueueEditorWidget(self._queue_tabs)
         self._evaluator_queue_editor = _ModelQueueEditorWidget(self._queue_tabs)
 
-        self._queue_tabs.addTab(self._general_failover_editor, "General Failover")
+        self._queue_tabs.addTab(
+            self._general_failover_editor,
+            tr("settings.workflow.queue_tab.general"),
+        )
         self._queue_tabs.addTab(
             self._lead_queue_editor,
-            "Lead / Strong (Planner & Supervisor)",
+            tr("settings.workflow.queue_tab.lead"),
         )
-        self._queue_tabs.addTab(self._worker_queue_editor, "Worker (Ralph)")
-        self._queue_tabs.addTab(self._evaluator_queue_editor, "Evaluator (QA)")
+        self._queue_tabs.addTab(
+            self._worker_queue_editor,
+            tr("settings.workflow.queue_tab.worker"),
+        )
+        self._queue_tabs.addTab(
+            self._evaluator_queue_editor,
+            tr("settings.workflow.queue_tab.evaluator"),
+        )
         queues_layout.addWidget(self._queue_tabs)
 
-        content_layout.addWidget(queues_group)
+        content_layout.addWidget(self._wf_queues_group)
         content_layout.addStretch(1)
 
         scroll.setWidget(content)
@@ -1255,6 +1487,7 @@ class SettingsDialog(QDialog):
 
     def _wire_signals(self) -> None:
         self.tabs.currentChanged.connect(self._on_tab_changed)
+        self._language_combo.currentIndexChanged.connect(self._on_language_changed)
         self.provider_list.currentItemChanged.connect(self._on_provider_list_changed)
         self.add_preset_button.clicked.connect(self._on_add_preset_clicked)
         self.add_custom_button.clicked.connect(self._on_add_custom_clicked)
@@ -1320,6 +1553,11 @@ class SettingsDialog(QDialog):
         return self._probe_task
 
     @property
+    def language_combo(self) -> QComboBox:
+        """Return the interface language selector combo box."""
+        return self._language_combo
+
+    @property
     def workflow_strategy_combo(self) -> QComboBox:
         """Return the workflow context strategy combo box."""
         return self._wf_strategy_combo
@@ -1348,6 +1586,213 @@ class SettingsDialog(QDialog):
     def evaluator_queue_editor(self) -> _ModelQueueEditorWidget:
         """Return the Evaluator (QA) role failover queue editor widget."""
         return self._evaluator_queue_editor
+
+    def _selected_language(self) -> Language:
+        raw = self._language_combo.currentData()
+        return normalize_language(raw if isinstance(raw, str) else None)
+
+    @staticmethod
+    def _retranslate_combo_items(
+        combo: QComboBox,
+        options: tuple[tuple[str, object], ...],
+    ) -> None:
+        combo.blockSignals(True)
+        try:
+            for idx, (key, _value) in enumerate(options):
+                if idx < combo.count():
+                    combo.setItemText(idx, tr(key))
+        finally:
+            combo.blockSignals(False)
+
+    def _set_probe_status(
+        self,
+        key: str,
+        *,
+        unreachable: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        self._probe_status_key = key
+        self._probe_status_unreachable = unreachable
+        self._probe_status_kwargs = dict(kwargs)
+        self._render_probe_status()
+
+    def _render_probe_status(self) -> None:
+        kwargs: dict[str, Any] = dict(self._probe_status_kwargs)
+        if self._probe_status_unreachable:
+            kwargs["detail"] = tr("settings.providers.probe_unreachable")
+        text = tr(self._probe_status_key, **kwargs)
+        if self._probe_status_key == "settings.providers.default_set_status":
+            text = text.strip()
+        self.probe_status_label.setText(text)
+
+    def _set_skill_status(self, key: str | None, **kwargs: Any) -> None:
+        self._skill_status_key = key
+        self._skill_status_kwargs = dict(kwargs)
+        self._render_skill_status()
+
+    def _render_skill_status(self) -> None:
+        if self._skill_status_key is None:
+            self.skill_status_label.setText("")
+        else:
+            self.skill_status_label.setText(
+                tr(self._skill_status_key, **self._skill_status_kwargs)
+            )
+
+    def retranslate_ui(self) -> None:
+        """Refresh all visible strings across all 4 tabs for the active UI language."""
+        self.setWindowTitle(tr("settings.title"))
+
+        self.tabs.setTabText(0, tr("settings.tab.providers"))
+        self.tabs.setTabText(1, tr("settings.tab.general"))
+        self.tabs.setTabText(2, tr("settings.tab.skills"))
+        self.tabs.setTabText(3, tr("settings.tab.workflow"))
+
+        save_btn = self.button_box.button(QDialogButtonBox.StandardButton.Save)
+        if save_btn is not None:
+            save_btn.setText(tr("common.save"))
+        cancel_btn = self.button_box.button(QDialogButtonBox.StandardButton.Cancel)
+        if cancel_btn is not None:
+            cancel_btn.setText(tr("common.cancel"))
+
+        for label, key in self._translatable_labels:
+            label.setText(tr(key))
+
+        # Tab 0: API Providers
+        self.add_preset_button.setText(tr("settings.providers.add_preset"))
+        self.add_custom_button.setText(tr("settings.providers.add_custom"))
+        self.delete_provider_button.setText(tr("settings.providers.delete"))
+
+        self.provider_id_edit.setPlaceholderText(tr("settings.providers.id_placeholder"))
+        self.name_edit.setPlaceholderText(tr("settings.providers.name_placeholder"))
+        self._retranslate_combo_items(self.wire_api_combo, _WIRE_API_OPTIONS)
+        self.api_key_edit.setPlaceholderText(tr("settings.providers.api_key_placeholder"))
+        self.show_key_checkbox.setText(tr("settings.providers.show_key"))
+        self.clear_key_button.setText(tr("settings.providers.clear_key"))
+        self.require_api_key_checkbox.setText(tr("settings.providers.require_api_key"))
+
+        self.timeout_spin.setSuffix(tr("settings.providers.seconds_suffix"))
+        self.stream_idle_timeout_spin.setSuffix(tr("settings.providers.seconds_suffix"))
+        self.stream_idle_timeout_spin.setToolTip(
+            tr("settings.providers.stream_idle_timeout_tooltip")
+        )
+        self.stream_max_retries_spin.setSuffix(tr("settings.providers.retries_suffix"))
+        self.stream_max_retries_spin.setToolTip(
+            tr("settings.providers.stream_max_retries_tooltip")
+        )
+        self.provider_context_window_spin.setSuffix(tr("settings.providers.tokens_suffix"))
+        self.provider_context_window_spin.setSpecialValueText(
+            tr("settings.providers.context_window_default_text")
+        )
+        self.provider_context_window_spin.setToolTip(
+            tr("settings.providers.context_window_tooltip")
+        )
+        self.provider_max_sessions_spin.setSuffix(tr("settings.providers.sessions_suffix"))
+        self.provider_max_sessions_spin.setToolTip(
+            tr("settings.providers.max_sessions_tooltip")
+        )
+        self._refresh_subagent_slots_label(int(self.provider_max_sessions_spin.value()))
+
+        self._caps_group.setTitle(tr("settings.providers.capabilities_group"))
+        self._models_group.setTitle(tr("settings.providers.models_group"))
+        self.add_provider_model_button.setText(tr("settings.providers.add_model"))
+        self.remove_provider_model_button.setText(tr("common.remove"))
+        self.model_id_edit.setPlaceholderText(tr("settings.providers.model_id_placeholder"))
+        self.model_display_name_edit.setPlaceholderText(
+            tr("settings.providers.model_display_name_placeholder")
+        )
+        self.model_context_window_spin.setSuffix(tr("settings.providers.tokens_suffix"))
+        self.model_context_window_spin.setSpecialValueText(
+            tr("settings.providers.model_context_window_inherit")
+        )
+        self.model_context_window_spin.setToolTip(
+            tr("settings.providers.model_context_window_tooltip")
+        )
+        self.model_reasoning_supported_checkbox.setText(
+            tr("settings.providers.model_supports_reasoning")
+        )
+        self._retranslate_combo_items(
+            self.model_default_reasoning_combo, _REASONING_EFFORT_OPTIONS
+        )
+        self.model_effort_low_cb.setText(tr("reasoning.low"))
+        self.model_effort_medium_cb.setText(tr("reasoning.medium"))
+        self.model_effort_high_cb.setText(tr("reasoning.high"))
+        self.model_effort_extra_high_cb.setText(tr("reasoning.extra_high"))
+
+        self._probe_group.setTitle(tr("settings.providers.probe_group"))
+        self.test_connection_button.setText(tr("settings.providers.test_connection_btn"))
+        self.discovered_models_combo.setPlaceholderText(
+            tr("settings.providers.discovered_placeholder")
+        )
+        self.add_discovered_model_button.setText(tr("settings.providers.add_discovered_btn"))
+        self.use_default_model_button.setText(tr("settings.providers.use_default_model_btn"))
+        self._render_probe_status()
+
+        pid = self._current_provider_id
+        if pid is not None and pid in self._providers:
+            cfg = self._providers[pid]
+            self._refresh_key_status_label(pid, cfg)
+            for idx, model_cfg in enumerate(cfg.models):
+                item = self.provider_models_list.item(idx)
+                if item is not None:
+                    item.setText(self._format_provider_model_label(model_cfg))
+        else:
+            self.key_status_label.setText(tr("settings.providers.key_status.not_set"))
+
+        # Tab 1: General Defaults
+        self._language_combo.setToolTip(tr("common.language_tooltip"))
+        self._retranslate_combo_items(self.approval_policy_combo, _APPROVAL_POLICY_OPTIONS)
+        self._retranslate_combo_items(self.reasoning_effort_combo, _REASONING_EFFORT_OPTIONS)
+        self.context_window_spin.setSuffix(tr("settings.providers.tokens_suffix"))
+        self.compact_threshold_spin.setToolTip(tr("settings.general.auto_compact_tooltip"))
+        self.max_turn_iterations_spin.setSuffix(tr("settings.general.steps_suffix"))
+        self.unlimited_iterations_checkbox.setText(
+            tr("settings.general.unlimited_iterations")
+        )
+        self.unlimited_iterations_checkbox.setToolTip(
+            tr("settings.general.unlimited_iterations_tooltip")
+        )
+        self.debug_logging_checkbox.setText(tr("settings.general.debug_logging"))
+        self.debug_logging_checkbox.setToolTip(tr("settings.general.debug_logging_tooltip"))
+
+        # Tab 2: Skills
+        self.add_skill_button.setText(tr("settings.skills.new_btn"))
+        self.skill_name_edit.setPlaceholderText(tr("settings.skills.name_placeholder"))
+        self.skill_description_edit.setPlaceholderText(
+            tr("settings.skills.description_placeholder")
+        )
+        self.skill_always_apply_checkbox.setText(tr("settings.skills.always_apply"))
+        self.skill_body_edit.setPlaceholderText(tr("settings.skills.body_placeholder"))
+        self._retranslate_skills_list_items()
+        self._update_skill_header_labels()
+        self._render_skill_status()
+
+        # Tab 3: Workflow & Failover
+        self._wf_defaults_group.setTitle(tr("settings.workflow.defaults_group"))
+        self._retranslate_combo_items(self._wf_strategy_combo, _WORKFLOW_STRATEGY_OPTIONS)
+        self._retranslate_combo_items(
+            self._wf_fix_policy_combo, _SUPERVISOR_FIX_POLICY_OPTIONS
+        )
+        self._wf_require_approval_cb.setText(tr("settings.workflow.require_approval"))
+        self._wf_use_worktree_cb.setText(tr("settings.workflow.use_worktree"))
+        self._wf_parallel_worktrees_cb.setText(tr("settings.workflow.parallel_worktrees"))
+        self._wf_auto_checkpoint_cb.setText(tr("settings.workflow.auto_checkpoint"))
+        self._wf_visual_qa_cb.setText(tr("settings.workflow.visual_qa"))
+        self._wf_verify_commands_edit.setPlaceholderText(
+            tr("settings.workflow.verify_commands_placeholder")
+        )
+
+        self._wf_queues_group.setTitle(tr("settings.workflow.queues_group"))
+        self._queue_tabs.setTabText(0, tr("settings.workflow.queue_tab.general"))
+        self._queue_tabs.setTabText(1, tr("settings.workflow.queue_tab.lead"))
+        self._queue_tabs.setTabText(2, tr("settings.workflow.queue_tab.worker"))
+        self._queue_tabs.setTabText(3, tr("settings.workflow.queue_tab.evaluator"))
+        for editor in (
+            self._general_failover_editor,
+            self._lead_queue_editor,
+            self._worker_queue_editor,
+            self._evaluator_queue_editor,
+        ):
+            editor.retranslate_ui()
 
     def select_provider(self, provider_id: str) -> bool:
         """Select ``provider_id`` in the provider list and load it into the editor form."""
@@ -1402,7 +1847,9 @@ class SettingsDialog(QDialog):
         self._commit_current_provider()
         pid = self._current_provider_id
         if pid is None or pid not in self._providers:
-            result = ProviderProbeResult(ok=False, error="No provider selected")
+            result = ProviderProbeResult(
+                ok=False, error=tr("settings.providers.probe_no_provider")
+            )
             self.apply_probe_result(result)
             return result
 
@@ -1415,7 +1862,7 @@ class SettingsDialog(QDialog):
             override_key = None
 
         self.test_connection_button.setEnabled(False)
-        self.probe_status_label.setText(f"Testing {provider_cfg.base_url} ...")
+        self._set_probe_status("settings.providers.probe_testing", url=provider_cfg.base_url)
         try:
             result = await self._probe_fn(provider_cfg, override_key)
         except Exception as exc:
@@ -1450,16 +1897,27 @@ class SettingsDialog(QDialog):
 
         if result.ok:
             if models:
-                self.probe_status_label.setText(
-                    f"Connected — {len(models)} model(s) found ({result.latency_ms:.0f} ms)"
+                self._set_probe_status(
+                    "settings.providers.probe_connected_models",
+                    count=len(models),
+                    ms=result.latency_ms,
                 )
             else:
-                self.probe_status_label.setText(
-                    f"Connected — no models reported ({result.latency_ms:.0f} ms)"
+                self._set_probe_status(
+                    "settings.providers.probe_connected_empty",
+                    ms=result.latency_ms,
                 )
         else:
-            detail = result.error or "Unable to reach endpoint"
-            self.probe_status_label.setText(f"Connection failed: {detail}")
+            if result.error:
+                self._set_probe_status(
+                    "settings.providers.probe_failed",
+                    detail=result.error,
+                )
+            else:
+                self._set_probe_status(
+                    "settings.providers.probe_failed",
+                    unreachable=True,
+                )
 
     def result_config(self) -> CodexConfig:
         """Return the resulting ``CodexConfig`` reflecting all edits in the dialog."""
@@ -1468,6 +1926,8 @@ class SettingsDialog(QDialog):
         updated.model_providers = {
             pid: cfg.model_copy(deep=True) for pid, cfg in self._providers.items()
         }
+
+        updated.ui_language = self._selected_language()
 
         raw_provider = self.default_provider_combo.currentData()
         selected_provider = (
@@ -1636,6 +2096,15 @@ class SettingsDialog(QDialog):
         self._refresh_queue_editor_providers()
 
     def _load_general_defaults(self) -> None:
+        lang = normalize_language(self._original_config.ui_language)
+        self._language_combo.blockSignals(True)
+        try:
+            lang_idx = self._language_combo.findData(lang)
+            if lang_idx >= 0:
+                self._language_combo.setCurrentIndex(lang_idx)
+        finally:
+            self._language_combo.blockSignals(False)
+
         self._refresh_default_model_combo_options(initial_model=self._original_config.model)
 
         policy_idx = self.approval_policy_combo.findData(
@@ -1659,6 +2128,12 @@ class SettingsDialog(QDialog):
         self.unlimited_iterations_checkbox.setChecked(unlimited)
         self.max_turn_iterations_spin.setEnabled(not unlimited)
         self.debug_logging_checkbox.setChecked(bool(self._original_config.debug_logging))
+
+    def _on_language_changed(self, _index: int) -> None:
+        if self._loading_form:
+            return
+        set_language(self._selected_language())
+        self.retranslate_ui()
 
     def _on_unlimited_iterations_toggled(self, checked: bool) -> None:
         self.max_turn_iterations_spin.setEnabled(not checked)
@@ -1723,6 +2198,58 @@ class SettingsDialog(QDialog):
     # Skills Management
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _skill_scope_tag(skill: SkillMetadata) -> str:
+        if skill.scope == "user" and skill.name in BUILTIN_SKILLS:
+            return tr("settings.skills.scope.user_override")
+        return skill.scope
+
+    def _retranslate_skills_list_items(self) -> None:
+        self.skills_list.blockSignals(True)
+        try:
+            for idx in range(self.skills_list.count()):
+                item = self.skills_list.item(idx)
+                if item is None:
+                    continue
+                raw_name = item.data(Qt.ItemDataRole.UserRole)
+                if isinstance(raw_name, str) and raw_name in self._skills_by_name:
+                    skill = self._skills_by_name[raw_name]
+                    scope_tag = self._skill_scope_tag(skill)
+                    item.setText(f"{skill.name}  [{scope_tag}]")
+        finally:
+            self.skills_list.blockSignals(False)
+
+    def _update_skill_header_labels(self) -> None:
+        if self._creating_new_skill:
+            self.skill_scope_label.setText(tr("settings.skills.scope.new_user"))
+            self.save_skill_button.setText(tr("settings.skills.create_btn"))
+            self.delete_skill_button.setText(tr("common.delete"))
+            return
+        name = self._current_skill_name
+        skill = self._skills_by_name.get(name) if name is not None else None
+        if skill is None:
+            self.save_skill_button.setText(tr("settings.skills.save_btn"))
+            self.delete_skill_button.setText(tr("common.delete"))
+            return
+        if skill.scope == "builtin":
+            self.skill_scope_label.setText(tr("settings.skills.scope.builtin"))
+            self.save_skill_button.setText(tr("settings.skills.customize_btn"))
+            self.delete_skill_button.setText(tr("common.delete"))
+        elif skill.scope == "user":
+            self.skill_scope_label.setText(tr("settings.skills.scope.user", path=skill.path))
+            self.save_skill_button.setText(tr("settings.skills.save_btn"))
+            self.delete_skill_button.setText(
+                tr("settings.skills.reset_builtin_btn")
+                if skill.name in BUILTIN_SKILLS
+                else tr("common.delete")
+            )
+        else:
+            self.skill_scope_label.setText(
+                tr("settings.skills.scope.other", scope=skill.scope.title(), path=skill.path)
+            )
+            self.save_skill_button.setText(tr("settings.skills.copy_to_user_btn"))
+            self.delete_skill_button.setText(tr("common.delete"))
+
     def _refresh_skills_list(self, *, select_name: str | None = None) -> None:
         try:
             all_skills = discover_skills(
@@ -1743,11 +2270,7 @@ class SettingsDialog(QDialog):
             self.skills_list.clear()
             selected_row = -1
             for row_idx, skill in enumerate(all_skills):
-                scope_tag = (
-                    "user override"
-                    if skill.scope == "user" and skill.name in BUILTIN_SKILLS
-                    else skill.scope
-                )
+                scope_tag = self._skill_scope_tag(skill)
                 item = QListWidgetItem(f"{skill.name}  [{scope_tag}]")
                 item.setData(Qt.ItemDataRole.UserRole, skill.name)
                 item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
@@ -1810,29 +2333,14 @@ class SettingsDialog(QDialog):
                 loaded = load_skill_body(skill)
                 self.skill_body_edit.setPlainText(loaded.body)
             except OSError as exc:
-                self.skill_body_edit.setPlainText(f"(failed to read skill body: {exc})")
-
-            if skill.scope == "builtin":
-                self.skill_scope_label.setText("Built-in (bundled with codex-py)")
-                self.save_skill_button.setText("Customize as User Skill")
-                self.save_skill_button.setEnabled(True)
-                self.delete_skill_button.setEnabled(False)
-                self.delete_skill_button.setText("Delete")
-            elif skill.scope == "user":
-                self.skill_scope_label.setText(f"User ({skill.path})")
-                self.save_skill_button.setText("Save Skill")
-                self.save_skill_button.setEnabled(True)
-                self.delete_skill_button.setEnabled(True)
-                self.delete_skill_button.setText(
-                    "Reset to Built-in" if skill.name in BUILTIN_SKILLS else "Delete"
+                self.skill_body_edit.setPlainText(
+                    tr("settings.skills.read_error", error=exc)
                 )
-            else:
-                self.skill_scope_label.setText(f"{skill.scope.title()} ({skill.path})")
-                self.save_skill_button.setText("Copy to User Skill")
-                self.save_skill_button.setEnabled(True)
-                self.delete_skill_button.setEnabled(False)
-                self.delete_skill_button.setText("Delete")
-            self.skill_status_label.setText("")
+
+            self.save_skill_button.setEnabled(True)
+            self.delete_skill_button.setEnabled(skill.scope == "user")
+            self._update_skill_header_labels()
+            self._set_skill_status(None)
         finally:
             self._loading_skill_form = False
 
@@ -1865,17 +2373,13 @@ class SettingsDialog(QDialog):
             self.skill_name_edit.setReadOnly(False)
             self.skill_name_edit.setText("")
             self.skill_name_edit.setFocus()
-            self.skill_scope_label.setText("New user skill (~/.codex-py/skills/<name>/SKILL.md)")
             self.skill_description_edit.setText("")
             self.skill_always_apply_checkbox.setChecked(False)
             self.skill_body_edit.setPlainText("")
-            self.save_skill_button.setText("Create Skill")
             self.save_skill_button.setEnabled(True)
             self.delete_skill_button.setEnabled(False)
-            self.delete_skill_button.setText("Delete")
-            self.skill_status_label.setText(
-                "Fill in name, description, and instructions, then click Create Skill."
-            )
+            self._update_skill_header_labels()
+            self._set_skill_status("settings.skills.create_hint")
         finally:
             self._loading_skill_form = False
 
@@ -1894,14 +2398,14 @@ class SettingsDialog(QDialog):
                 home=self._skills_home,
             )
         except (ValueError, OSError) as exc:
-            self.skill_status_label.setText(f"Error: {exc}")
+            self._set_skill_status("common.error_detail", error=exc)
             return
 
         if self._creating_new_skill:
             self._disabled_skills.discard(name)
         self._creating_new_skill = False
         self._refresh_skills_list(select_name=name)
-        self.skill_status_label.setText(f"Saved: {saved_path}")
+        self._set_skill_status("settings.skills.saved_status", path=saved_path)
 
     def _on_delete_skill_clicked(self) -> None:
         name = self._current_skill_name
@@ -1918,9 +2422,9 @@ class SettingsDialog(QDialog):
             self._current_skill_name = None
         self._refresh_skills_list(select_name=name if name in BUILTIN_SKILLS else None)
         if name in BUILTIN_SKILLS:
-            self.skill_status_label.setText(f"Reset '{name}' to built-in definition.")
+            self._set_skill_status("settings.skills.reset_status", name=name)
         else:
-            self.skill_status_label.setText(f"Deleted skill '{name}'.")
+            self._set_skill_status("settings.skills.deleted_status", name=name)
 
     def _refresh_default_model_combo_options(self, *, initial_model: str | None = None) -> None:
         current_text = (
@@ -1962,17 +2466,18 @@ class SettingsDialog(QDialog):
             f"{model_cfg.display_name} ({model_cfg.id})"
             if model_cfg.display_name.strip()
             and model_cfg.display_name.strip() != model_cfg.id.strip()
-            else (model_cfg.id.strip() or "(unnamed model)")
+            else (model_cfg.id.strip() or tr("settings.providers.model_unnamed"))
         )
         ctx_tag = (
-            f"{model_cfg.context_window // 1000}k ctx"
+            tr("settings.providers.model_ctx_k", k=model_cfg.context_window // 1000)
             if model_cfg.context_window is not None
-            else "inherit ctx"
+            else tr("settings.providers.model_ctx_inherit")
         )
         if model_cfg.reasoning_supported:
-            reasoning_tag = f"reasoning: {model_cfg.default_reasoning_effort.value}"
+            effort_label = tr(_REASONING_EFFORT_CODE_KEYS[model_cfg.default_reasoning_effort])
+            reasoning_tag = tr("settings.providers.model_reasoning_tag", effort=effort_label)
         else:
-            reasoning_tag = "no reasoning"
+            reasoning_tag = tr("reasoning.no_reasoning")
         return f"{title}  ·  {ctx_tag}  ·  {reasoning_tag}"
 
     def add_provider_model(self, model_cfg: ProviderModelConfig | None = None) -> int:
@@ -2239,28 +2744,33 @@ class SettingsDialog(QDialog):
             self.add_discovered_model_button.setEnabled(bool(models))
             self.use_default_model_button.setEnabled(bool(models))
             if models:
-                self.probe_status_label.setText(f"{len(models)} discovered model(s)")
+                self._set_probe_status(
+                    "settings.providers.probe_discovered_count",
+                    count=len(models),
+                )
             else:
-                self.probe_status_label.setText("Not tested yet")
+                self._set_probe_status("settings.providers.probe_not_tested")
         finally:
             self._loading_form = False
 
     def _refresh_key_status_label(self, provider_id: str, cfg: ModelProviderConfig) -> None:
         if self._pending_keys.get(provider_id):
-            self.key_status_label.setText("Key status: pending save (will store in keyring)")
+            self.key_status_label.setText(tr("settings.providers.key_status.pending"))
             return
         if provider_id in self._cleared_keys:
-            self.key_status_label.setText("Key status: cleared (will remove from keyring)")
+            self.key_status_label.setText(tr("settings.providers.key_status.cleared"))
             return
 
         available, source = has_api_key(cfg)
         if available and source == "keyring":
-            self.key_status_label.setText("Key status: saved in keyring")
+            self.key_status_label.setText(tr("settings.providers.key_status.keyring"))
         elif available and source == "env":
             env_name = cfg.api_key_env or "env"
-            self.key_status_label.setText(f"Key status: env ({env_name})")
+            self.key_status_label.setText(
+                tr("settings.providers.key_status.env", env_name=env_name)
+            )
         else:
-            self.key_status_label.setText("Key status: not set")
+            self.key_status_label.setText(tr("settings.providers.key_status.not_set"))
 
     def _commit_current_provider(self) -> None:
         if self._loading_form or self._current_provider_id is None:
@@ -2388,12 +2898,16 @@ class SettingsDialog(QDialog):
     def _refresh_subagent_slots_label(self, sessions: int) -> None:
         max_subagents = max(0, sessions - 1)
         if max_subagents == 0:
-            self.provider_subagent_slots_label.setText("-> 0 subagents (single session)")
+            self.provider_subagent_slots_label.setText(
+                tr("settings.providers.subagent_slots_zero")
+            )
         elif max_subagents == 1:
-            self.provider_subagent_slots_label.setText("-> up to 1 concurrent subagent")
+            self.provider_subagent_slots_label.setText(
+                tr("settings.providers.subagent_slots_one")
+            )
         else:
             self.provider_subagent_slots_label.setText(
-                f"-> up to {max_subagents} concurrent subagents"
+                tr("settings.providers.subagent_slots_many", count=max_subagents)
             )
 
     def _on_provider_max_sessions_changed(self, value: int) -> None:
@@ -2471,10 +2985,15 @@ class SettingsDialog(QDialog):
         if selected_model not in self._all_discovered_models:
             self._all_discovered_models.append(selected_model)
         self._refresh_default_model_combo_options(initial_model=selected_model)
-        self.probe_status_label.setText(f"Default set to {pid or ''} / {selected_model}".strip())
+        self._set_probe_status(
+            "settings.providers.default_set_status",
+            provider=pid or "",
+            model=selected_model,
+        )
 
     def _on_save_clicked(self) -> None:
         self._commit_current_provider()
+        set_language(self._selected_language())
         self.accept()
 
     def _cancel_probe_task(self) -> None:
@@ -2484,8 +3003,11 @@ class SettingsDialog(QDialog):
 
     def reject(self) -> None:
         self._cancel_probe_task()
+        set_language(self._initial_language)
         super().reject()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._cancel_probe_task()
+        if self.result() != int(QDialog.DialogCode.Accepted):
+            set_language(self._initial_language)
         super().closeEvent(event)

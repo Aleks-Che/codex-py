@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -137,6 +138,7 @@ class CodexConfig(BaseModel):
     max_turn_iterations: int = Field(default=64, ge=1)
     unlimited_turn_iterations: bool = False
     debug_logging: bool = False
+    ui_language: Literal["en", "ru"] = "en"
 
     execution_trust_mode: ExecutionTrustMode = ExecutionTrustMode.TRUSTED_LOCAL_DEV
     approval_policy: ApprovalPolicy = ApprovalPolicy.ON_REQUEST

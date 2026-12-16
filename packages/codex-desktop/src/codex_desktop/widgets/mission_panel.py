@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from codex_desktop.i18n import tr
 from codex_desktop.theme import THEME_PALETTES, ThemeName, ThemePalette
 from codex_protocol import (
     EvaluationVerdict,
@@ -26,11 +27,6 @@ from codex_protocol import (
     WorkflowPhase,
     WorkflowState,
     WorkflowTerminalStatus,
-)
-
-_EMPTY_STATE_TEXT = (
-    "No active Long-Horizon workflow on this chat.\n"
-    "Switch mode to 'Long-Horizon' and send a goal to start."
 )
 
 _MILESTONE_ICONS: dict[MilestoneStatus, str] = {
@@ -122,17 +118,24 @@ def _format_active_model(state: WorkflowState) -> str:
         target = provider
 
     if role and target:
-        return f"Active: {role} · {target}"
+        return tr("mission.active_role_target", role=role, target=target)
     if role:
-        return f"Active: {role}"
+        return tr("mission.active_single", value=role)
     if target:
-        return f"Active: {target}"
-    return "Active: —"
+        return tr("mission.active_single", value=target)
+    return tr("mission.active_none")
 
 
 def _format_milestone_text(ms: WorkflowMilestone) -> str:
     icon = _MILESTONE_ICONS.get(ms.status, "○")
-    text = f"{icon} [{ms.id}] {ms.title} ({ms.assigned_role}, attempts: {ms.attempts})"
+    text = tr(
+        "mission.milestone_entry",
+        icon=icon,
+        id=ms.id,
+        title=ms.title,
+        role=ms.assigned_role,
+        attempts=ms.attempts,
+    )
     if ms.score is not None:
         return f"{text} · {_format_score(ms.score)}/100"
     return text
@@ -144,12 +147,12 @@ def _format_milestone_tooltip(ms: WorkflowMilestone) -> str:
         parts.append(ms.description)
     if ms.acceptance_criteria:
         criteria = "\n".join(f"• {item}" for item in ms.acceptance_criteria)
-        parts.append(f"Acceptance criteria:\n{criteria}")
+        parts.append(f"{tr('mission.milestone.acceptance_criteria')}\n{criteria}")
     if ms.verify_commands:
         commands = "\n".join(f"$ {cmd}" for cmd in ms.verify_commands)
-        parts.append(f"Verify commands:\n{commands}")
+        parts.append(f"{tr('mission.milestone.verify_commands')}\n{commands}")
     if ms.notes:
-        parts.append(f"Notes: {ms.notes}")
+        parts.append(tr("mission.milestone.notes", notes=ms.notes))
     return "\n\n".join(parts)
 
 
@@ -177,43 +180,54 @@ def _format_issue_text(issue: ReviewIssue) -> str:
 def _format_issue_tooltip(issue: ReviewIssue) -> str:
     parts: list[str] = [f"[{issue.severity.upper()}] {issue.id}: {issue.problem}"]
     if issue.criterion:
-        parts.append(f"Criterion: {issue.criterion}")
+        parts.append(tr("mission.issue.criterion", value=issue.criterion))
     if issue.expected:
-        parts.append(f"Expected: {issue.expected}")
+        parts.append(tr("mission.issue.expected", value=issue.expected))
     if issue.actual:
-        parts.append(f"Actual: {issue.actual}")
+        parts.append(tr("mission.issue.actual", value=issue.actual))
     if issue.verification:
-        parts.append(f"Verification: {issue.verification}")
+        parts.append(tr("mission.issue.verification", value=issue.verification))
     return "\n".join(parts)
 
 
 def _format_checkpoint_text(cp: WorkflowCheckpointRecord, best_checkpoint_id: str | None) -> str:
     is_best = best_checkpoint_id is not None and cp.checkpoint_id == best_checkpoint_id
-    prefix = "★ BEST " if is_best else ""
-    milestone = cp.milestone_id or "global"
+    prefix = tr("mission.checkpoint.best_prefix") if is_best else ""
+    milestone = cp.milestone_id or tr("mission.checkpoint.global")
     score_text = _format_score(cp.score) if cp.score is not None else "—"
-    return f"{prefix}iter {cp.iteration} · {milestone} · score {score_text}"
+    return tr(
+        "mission.checkpoint.entry",
+        prefix=prefix,
+        iteration=cp.iteration,
+        milestone=milestone,
+        score=score_text,
+    )
 
 
 def _format_checkpoint_tooltip(cp: WorkflowCheckpointRecord, best_checkpoint_id: str | None) -> str:
-    parts: list[str] = [f"Checkpoint: {cp.checkpoint_id}"]
+    parts: list[str] = [tr("mission.checkpoint.id", id=cp.checkpoint_id)]
     if best_checkpoint_id is not None and cp.checkpoint_id == best_checkpoint_id:
-        parts.append("Status: Best-of-N checkpoint")
-    parts.append(f"Iteration: {cp.iteration}")
-    parts.append(f"Milestone: {cp.milestone_id or 'global'}")
+        parts.append(tr("mission.checkpoint.best_status"))
+    parts.append(tr("mission.checkpoint.iteration", iteration=cp.iteration))
+    milestone_label = cp.milestone_id or tr("mission.checkpoint.global")
+    parts.append(tr("mission.checkpoint.milestone", milestone=milestone_label))
     if cp.score is not None:
-        parts.append(f"Score: {_format_score(cp.score)}/100")
+        parts.append(tr("mission.checkpoint.score", score=_format_score(cp.score)))
     if cp.summary:
-        parts.append(f"Summary: {cp.summary}")
+        parts.append(tr("mission.checkpoint.summary", summary=cp.summary))
     return "\n".join(parts)
 
 
 def _format_refs_artifacts(references: list[str], artifacts: list[str]) -> str:
-    ref_summary = ", ".join(_basename(path) for path in references) if references else "none"
-    art_summary = ", ".join(_basename(path) for path in artifacts) if artifacts else "none"
-    return (
-        f"References ({len(references)}): {ref_summary}\n"
-        f"Artifacts ({len(artifacts)}): {art_summary}"
+    none_text = tr("common.none")
+    ref_summary = ", ".join(_basename(path) for path in references) if references else none_text
+    art_summary = ", ".join(_basename(path) for path in artifacts) if artifacts else none_text
+    return tr(
+        "mission.refs_artifacts_body",
+        ref_count=len(references),
+        refs=ref_summary,
+        art_count=len(artifacts),
+        arts=art_summary,
     )
 
 
@@ -431,7 +445,7 @@ class MissionInspectorWidget(QWidget):
         root_layout.setSpacing(0)
 
         # 1. Empty State Label
-        self._empty_label = QLabel(_EMPTY_STATE_TEXT, self)
+        self._empty_label = QLabel(tr("mission.empty_state"), self)
         self._empty_label.setObjectName("missionEmptyState")
         self._empty_label.setWordWrap(True)
         self._empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -510,30 +524,30 @@ class MissionInspectorWidget(QWidget):
         controls_row.setContentsMargins(0, 2, 0, 0)
         controls_row.setSpacing(6)
 
-        self._pause_btn = QPushButton("Pause", self._header_card)
+        self._pause_btn = QPushButton(tr("mission.pause_btn"), self._header_card)
         self._pause_btn.setObjectName("missionPauseButton")
-        self._pause_btn.setToolTip("Pause the active workflow after the current step")
+        self._pause_btn.setToolTip(tr("mission.pause_tooltip"))
         self._pause_btn.clicked.connect(self.pause_requested.emit)
         controls_row.addWidget(self._pause_btn)
 
-        self._resume_btn = QPushButton("Resume", self._header_card)
+        self._resume_btn = QPushButton(tr("mission.resume_btn"), self._header_card)
         self._resume_btn.setObjectName("missionResumeButton")
-        self._resume_btn.setToolTip("Resume a paused workflow")
+        self._resume_btn.setToolTip(tr("mission.resume_tooltip"))
         self._resume_btn.clicked.connect(self.resume_requested.emit)
         controls_row.addWidget(self._resume_btn)
 
-        self._cancel_btn = QPushButton("Stop", self._header_card)
+        self._cancel_btn = QPushButton(tr("mission.stop_btn"), self._header_card)
         self._cancel_btn.setObjectName("missionCancelButton")
         self._cancel_btn.setProperty("role", "danger")
-        self._cancel_btn.setToolTip("Cancel and stop the workflow")
+        self._cancel_btn.setToolTip(tr("mission.stop_tooltip"))
         self._cancel_btn.clicked.connect(self.cancel_requested.emit)
         controls_row.addWidget(self._cancel_btn)
 
         controls_row.addStretch(1)
 
-        self._attach_ref_btn = QPushButton("+ Reference", self._header_card)
+        self._attach_ref_btn = QPushButton(tr("mission.attach_ref_btn"), self._header_card)
         self._attach_ref_btn.setObjectName("missionAttachRefButton")
-        self._attach_ref_btn.setToolTip("Attach a reference file or document to this workflow")
+        self._attach_ref_btn.setToolTip(tr("mission.attach_ref_tooltip"))
         self._attach_ref_btn.clicked.connect(self.attach_reference_requested.emit)
         controls_row.addWidget(self._attach_ref_btn)
 
@@ -548,9 +562,11 @@ class MissionInspectorWidget(QWidget):
         milestones_layout.setContentsMargins(10, 8, 10, 10)
         milestones_layout.setSpacing(6)
 
-        self._milestones_header_label = QLabel("Milestones: 0 / 0 passed", milestones_card)
+        self._milestones_header_label = QLabel(
+            tr("mission.milestones_header", passed=0, total=0), milestones_card
+        )
         self._milestones_header_label.setObjectName("missionSectionTitle")
-        self._milestones_header_label.setToolTip("Milestone progress from PLAN.json")
+        self._milestones_header_label.setToolTip(tr("mission.milestones_tooltip"))
         milestones_layout.addWidget(self._milestones_header_label)
 
         self._milestones_list = QListWidget(milestones_card)
@@ -570,11 +586,11 @@ class MissionInspectorWidget(QWidget):
         review_layout.setContentsMargins(10, 8, 10, 10)
         review_layout.setSpacing(6)
 
-        review_title = QLabel("Evaluator Verdicts (REVIEW.json)", review_card)
-        review_title.setObjectName("missionSectionTitle")
-        review_layout.addWidget(review_title)
+        self._review_title_label = QLabel(tr("mission.reviews_title"), review_card)
+        self._review_title_label.setObjectName("missionSectionTitle")
+        review_layout.addWidget(self._review_title_label)
 
-        self._review_summary_label = QLabel("No evaluator verdicts yet.", review_card)
+        self._review_summary_label = QLabel(tr("mission.reviews_empty"), review_card)
         self._review_summary_label.setObjectName("missionReviewSummary")
         self._review_summary_label.setWordWrap(True)
         review_layout.addWidget(self._review_summary_label)
@@ -600,9 +616,9 @@ class MissionInspectorWidget(QWidget):
         cp_header.setContentsMargins(0, 0, 0, 0)
         cp_header.setSpacing(6)
 
-        cp_title = QLabel("Checkpoints (Best-of-N Rollback)", checkpoints_card)
-        cp_title.setObjectName("missionSectionTitle")
-        cp_header.addWidget(cp_title)
+        self._checkpoints_title_label = QLabel(tr("mission.checkpoints_title"), checkpoints_card)
+        self._checkpoints_title_label.setObjectName("missionSectionTitle")
+        cp_header.addWidget(self._checkpoints_title_label)
         cp_header.addStretch(1)
         checkpoints_layout.addLayout(cp_header)
 
@@ -620,10 +636,10 @@ class MissionInspectorWidget(QWidget):
         cp_actions.setContentsMargins(0, 0, 0, 0)
         cp_actions.addStretch(1)
 
-        self._rollback_btn = QPushButton("Rollback to Selected", checkpoints_card)
+        self._rollback_btn = QPushButton(tr("mission.rollback_btn"), checkpoints_card)
         self._rollback_btn.setObjectName("missionRollbackButton")
         self._rollback_btn.setEnabled(False)
-        self._rollback_btn.setToolTip("Restore the workspace to the selected checkpoint")
+        self._rollback_btn.setToolTip(tr("mission.rollback_tooltip"))
         self._rollback_btn.clicked.connect(self._on_rollback_clicked)
         cp_actions.addWidget(self._rollback_btn)
         checkpoints_layout.addLayout(cp_actions)
@@ -637,9 +653,9 @@ class MissionInspectorWidget(QWidget):
         refs_layout.setContentsMargins(10, 8, 10, 10)
         refs_layout.setSpacing(4)
 
-        refs_title = QLabel("References & Artifacts", refs_card)
-        refs_title.setObjectName("missionSectionTitle")
-        refs_layout.addWidget(refs_title)
+        self._refs_title_label = QLabel(tr("mission.refs_artifacts_title"), refs_card)
+        self._refs_title_label.setObjectName("missionSectionTitle")
+        refs_layout.addWidget(self._refs_title_label)
 
         self._refs_artifacts_label = QLabel("", refs_card)
         self._refs_artifacts_label.setObjectName("missionRefsArtifactsLabel")
@@ -748,6 +764,25 @@ class MissionInspectorWidget(QWidget):
 
     # --- Public Methods ---
 
+    def retranslate_ui(self) -> None:
+        """Refresh all user-facing strings for the active desktop UI language."""
+        self._empty_label.setText(tr("mission.empty_state"))
+        self._pause_btn.setText(tr("mission.pause_btn"))
+        self._pause_btn.setToolTip(tr("mission.pause_tooltip"))
+        self._resume_btn.setText(tr("mission.resume_btn"))
+        self._resume_btn.setToolTip(tr("mission.resume_tooltip"))
+        self._cancel_btn.setText(tr("mission.stop_btn"))
+        self._cancel_btn.setToolTip(tr("mission.stop_tooltip"))
+        self._attach_ref_btn.setText(tr("mission.attach_ref_btn"))
+        self._attach_ref_btn.setToolTip(tr("mission.attach_ref_tooltip"))
+        self._milestones_header_label.setToolTip(tr("mission.milestones_tooltip"))
+        self._review_title_label.setText(tr("mission.reviews_title"))
+        self._checkpoints_title_label.setText(tr("mission.checkpoints_title"))
+        self._rollback_btn.setText(tr("mission.rollback_btn"))
+        self._rollback_btn.setToolTip(tr("mission.rollback_tooltip"))
+        self._refs_title_label.setText(tr("mission.refs_artifacts_title"))
+        self.set_workflow_state(self._state)
+
     def set_theme_mode(self, theme: ThemeName) -> None:
         """Apply dark or light palette colors cleanly across cards, banners, and list items."""
         palette = THEME_PALETTES.get(theme)
@@ -801,9 +836,9 @@ class MissionInspectorWidget(QWidget):
         self._failover_label.setToolTip("")
         self._failover_label.hide()
 
-        self._milestones_header_label.setText("Milestones: 0 / 0 passed")
+        self._milestones_header_label.setText(tr("mission.milestones_header", passed=0, total=0))
         self._milestones_list.clear()
-        self._review_summary_label.setText("No evaluator verdicts yet.")
+        self._review_summary_label.setText(tr("mission.reviews_empty"))
         self._issues_list.clear()
         self._checkpoints_list.clear()
         self._refs_artifacts_label.setText("")
@@ -816,7 +851,7 @@ class MissionInspectorWidget(QWidget):
         self._rollback_btn.setEnabled(False)
 
     def _render_header(self, state: WorkflowState) -> None:
-        goal_text = state.goal.strip() or "(Untitled workflow goal)"
+        goal_text = state.goal.strip() or tr("mission.untitled_goal")
         self._goal_label.setText(goal_text)
 
         phase_label = state.phase.value.replace("_", " ").upper()
@@ -829,17 +864,24 @@ class MissionInspectorWidget(QWidget):
         self._status_badge.setProperty("status", _terminal_status_token(state.terminal_status))
         _repolish(self._status_badge)
 
-        self._iteration_label.setText(f"Iter {state.iteration} / {state.config.max_iterations}")
+        self._iteration_label.setText(
+            tr("mission.iteration", current=state.iteration, max=state.config.max_iterations)
+        )
         self._strategy_label.setText(
-            f"Strategy: {state.config.context_strategy.value} · "
-            f"Fix policy: {state.config.supervisor_fix_policy.value}"
+            tr(
+                "mission.strategy_line",
+                strategy=state.config.context_strategy.value,
+                policy=state.config.supervisor_fix_policy.value,
+            )
         )
         self._active_model_label.setText(_format_active_model(state))
 
         if state.failover_notices:
             latest = state.failover_notices[-1]
             count = len(state.failover_notices)
-            self._failover_label.setText(f"⚠ Failover ({count}): {latest}")
+            self._failover_label.setText(
+                tr("mission.failover_banner", count=count, latest=latest)
+            )
             self._failover_label.setToolTip("\n".join(state.failover_notices))
             self._failover_label.show()
         else:
@@ -858,7 +900,9 @@ class MissionInspectorWidget(QWidget):
         passed = sum(
             1 for ms in state.milestones if ms.status is MilestoneStatus.PASSED or ms.passes
         )
-        self._milestones_header_label.setText(f"Milestones: {passed} / {total} passed")
+        self._milestones_header_label.setText(
+            tr("mission.milestones_header", passed=passed, total=total)
+        )
 
         self._milestones_list.clear()
         for ms in state.milestones:
@@ -872,7 +916,7 @@ class MissionInspectorWidget(QWidget):
     def _render_reviews(self, state: WorkflowState, palette: ThemePalette) -> None:
         self._issues_list.clear()
         if not state.reviews:
-            self._review_summary_label.setText("No evaluator verdicts yet.")
+            self._review_summary_label.setText(tr("mission.reviews_empty"))
             return
 
         latest = state.reviews[-1]
@@ -917,9 +961,13 @@ class MissionInspectorWidget(QWidget):
         )
         tooltip_parts: list[str] = []
         if state.references:
-            tooltip_parts.append("References:\n" + "\n".join(state.references))
+            tooltip_parts.append(
+                f"{tr('mission.tooltip.references')}\n" + "\n".join(state.references)
+            )
         if state.artifacts:
-            tooltip_parts.append("Artifacts:\n" + "\n".join(state.artifacts))
+            tooltip_parts.append(
+                f"{tr('mission.tooltip.artifacts')}\n" + "\n".join(state.artifacts)
+            )
         self._refs_artifacts_label.setToolTip("\n\n".join(tooltip_parts))
 
     def _apply_list_item_colors(self, palette: ThemePalette) -> None:

@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from codex_desktop.i18n import get_language, tr
 from codex_desktop.state import ThreadRunState, ThreadUiModel, TurnCompletionStats
 from codex_desktop.theme import ThemeName
 from codex_protocol import (
@@ -318,6 +319,7 @@ class ActivityIndicatorWidget(QWidget):
 
         self._state: ThreadRunState = "idle"
         self._status_text: str = ""
+        self._custom_message: str = ""
         self._frame_idx = 0
         self._started_at: float | None = None
         self._last_activity_at: float | None = None
@@ -366,6 +368,7 @@ class ActivityIndicatorWidget(QWidget):
         """Update inline spinner/timer state cleanly without a separate banner box."""
         prev_state = self._state
         self._state = state
+        self._custom_message = message
         self.setProperty("state", state)
         self.style().unpolish(self)
         self.style().polish(self)
@@ -375,6 +378,7 @@ class ActivityIndicatorWidget(QWidget):
             self._started_at = None
             self._last_activity_at = None
             self._status_text = ""
+            self._custom_message = ""
             self._timer_label.clear()
             self.setToolTip("")
             self.setVisible(False)
@@ -384,9 +388,9 @@ class ActivityIndicatorWidget(QWidget):
             self._timer.stop()
             self._started_at = None
             self._last_activity_at = None
-            self._status_text = message or "Agent turn failed"
+            self._status_text = message or tr("chat.activity.turn_failed")
             self._spinner_label.setText("✖")
-            self._timer_label.setText("Error")
+            self._timer_label.setText(tr("chat.activity.error_short"))
             self.setToolTip(self._status_text)
             self.setVisible(True)
             return
@@ -411,19 +415,37 @@ class ActivityIndicatorWidget(QWidget):
 
         if state == "needs_approval":
             self._spinner_label.setText("⚠")
-            self._status_text = message or "Waiting for your approval..."
+            self._status_text = message or tr("chat.activity.waiting_approval")
         elif message.startswith("Reconnecting"):
             self._spinner_label.setText("⟳")
             self._status_text = message
         else:
             self._spinner_label.setText(_SPINNER_FRAMES[self._frame_idx])
-            self._status_text = message or "Agent is working..."
+            self._status_text = message or tr("chat.activity.working")
 
         self.setToolTip(self._status_text)
         self._update_elapsed_label()
         if not self._timer.isActive():
             self._timer.start()
         self.setVisible(True)
+
+    def retranslate_ui(self) -> None:
+        """Refresh localized activity status, timer suffixes, and tooltips."""
+        if self._state == "idle":
+            return
+        if self._state == "error":
+            self._status_text = self._custom_message or tr("chat.activity.turn_failed")
+            self._timer_label.setText(tr("chat.activity.error_short"))
+            self.setToolTip(self._status_text)
+            return
+        if self._state == "needs_approval":
+            self._status_text = self._custom_message or tr("chat.activity.waiting_approval")
+        elif self._custom_message.startswith("Reconnecting"):
+            self._status_text = self._custom_message
+        else:
+            self._status_text = self._custom_message or tr("chat.activity.working")
+        self.setToolTip(self._status_text)
+        self._update_elapsed_label()
 
     def _on_tick(self) -> None:
         if self._state == "running":
@@ -443,16 +465,21 @@ class ActivityIndicatorWidget(QWidget):
         mins, secs = divmod(elapsed, 60)
         base = f"{mins:02d}:{secs:02d}"
         if self._state == "running" and self._status_text.startswith("Reconnecting"):
-            self._timer_label.setText(f"{base} · retry")
+            self._timer_label.setText(tr("chat.activity.retry", elapsed=base))
             self.setToolTip(self._status_text)
             return
         if self._state == "running" and self._last_activity_at is not None:
             silent_secs = max(0, int(now - self._last_activity_at))
             if silent_secs >= 45:
-                self._timer_label.setText(f"{base} · idle {silent_secs}s")
+                self._timer_label.setText(
+                    tr("chat.activity.idle", elapsed=base, secs=silent_secs)
+                )
                 self.setToolTip(
-                    f"{self._status_text} (no output for {silent_secs}s — "
-                    "stream watchdog active)"
+                    tr(
+                        "chat.activity.idle_tooltip",
+                        status=self._status_text,
+                        secs=silent_secs,
+                    )
                 )
                 return
         self._timer_label.setText(base)
@@ -587,25 +614,60 @@ def _describe_work_group(items: list[ThreadItem]) -> str:
 
     parts: list[str] = []
     if explored:
-        parts.append(f"Explored {explored} {'file' if explored == 1 else 'files'}")
+        parts.append(
+            tr(
+                "chat.work.explored_one" if explored == 1 else "chat.work.explored_many",
+                n=explored,
+            )
+        )
     if edited:
-        parts.append(f"Edited {edited} {'file' if edited == 1 else 'files'}")
+        parts.append(
+            tr(
+                "chat.work.edited_one" if edited == 1 else "chat.work.edited_many",
+                n=edited,
+            )
+        )
     if commands:
-        parts.append(f"Ran {commands} {'command' if commands == 1 else 'commands'}")
+        parts.append(
+            tr(
+                "chat.work.ran_one" if commands == 1 else "chat.work.ran_many",
+                n=commands,
+            )
+        )
     if subagents:
-        parts.append(f"{subagents} {'subagent' if subagents == 1 else 'subagents'}")
+        parts.append(
+            tr(
+                "chat.work.subagent_one" if subagents == 1 else "chat.work.subagent_many",
+                n=subagents,
+            )
+        )
     if workflow_updates:
-        noun = "workflow update" if workflow_updates == 1 else "workflow updates"
-        parts.append(f"{workflow_updates} {noun}")
+        parts.append(
+            tr(
+                "chat.work.workflow_update_one"
+                if workflow_updates == 1
+                else "chat.work.workflow_update_many",
+                n=workflow_updates,
+            )
+        )
     if other_tools:
-        parts.append(f"{other_tools} {'tool call' if other_tools == 1 else 'tool calls'}")
+        parts.append(
+            tr(
+                "chat.work.tool_call_one" if other_tools == 1 else "chat.work.tool_call_many",
+                n=other_tools,
+            )
+        )
 
     if parts:
         return " · ".join(parts)
     if reasoning:
-        return "Thought" if reasoning == 1 else f"Thought ({reasoning} steps)"
+        return (
+            tr("chat.work.thought_one")
+            if reasoning == 1
+            else tr("chat.work.thought_many", n=reasoning)
+        )
     n = len(items)
-    return f"Completed {n} {'step' if n == 1 else 'steps'}"
+    return tr("chat.work.completed_one" if n == 1 else "chat.work.completed_many", n=n)
 
 
 def _format_elapsed_duration(seconds: float | None) -> str:
@@ -822,9 +884,9 @@ def _format_turn_metrics_footer(stats: TurnCompletionStats) -> str:
     if stats.duration_seconds is not None:
         parts.append(f"⏱ {_format_elapsed_duration(stats.duration_seconds)}")
     if stats.tokens_per_second is not None and stats.tokens_per_second > 0.0:
-        parts.append(f"~{stats.tokens_per_second:.1f} tok/s")
+        parts.append(tr("chat.metrics.tok_per_sec", tps=stats.tokens_per_second))
     if stats.interrupted:
-        parts.append("interrupted")
+        parts.append(tr("chat.metrics.interrupted"))
     return "  ·  ".join(parts)
 
 
@@ -832,45 +894,65 @@ def _summarize_step(item: ThreadItem) -> tuple[str, str, bool]:
     """Return ``(short_title, detail_body, is_monospace)`` for a single work step."""
     if isinstance(item, ReasoningItem):
         body = (item.summary or item.raw or "").strip()
-        first_line = body.splitlines()[0][:64] if body else "Thinking..."
-        return (f"Reasoning · {first_line}", body, False)
+        first_line = body.splitlines()[0][:64] if body else tr("chat.step.thinking")
+        return (tr("chat.step.reasoning", summary=first_line), body, False)
     if isinstance(item, CommandExecutionItem):
         cmd = item.command.strip()
         preview = cmd if len(cmd) <= 58 else f"{cmd[:55]}..."
-        exit_part = f" (exit {item.exit_code})" if item.exit_code is not None else ""
+        exit_part = (
+            tr("chat.step.exit_code", code=item.exit_code)
+            if item.exit_code is not None
+            else ""
+        )
         return (f"$ {preview}{exit_part}", _format_command_body(item), True)
     if isinstance(item, FileChangeItem):
-        paths = ", ".join(c.path for c in item.changes) or "files"
+        paths = ", ".join(c.path for c in item.changes) or tr("chat.step.files_fallback")
         body = "\n\n".join(c.diff or f"[{c.kind}] {c.path}" for c in item.changes)
-        return (f"Edited {paths}", body, True)
+        return (tr("chat.step.edited", paths=paths), body, True)
     if isinstance(item, FunctionCallOutputItem):
-        return (f"Tool: {item.tool_name}", item.output.strip(), True)
+        return (tr("chat.step.tool", name=item.tool_name), item.output.strip(), True)
     if isinstance(item, McpToolCallItem):
         body = f"args: {json.dumps(item.arguments, indent=2)}\n\n{item.result}".strip()
-        return (f"MCP: {item.server}.{item.tool}", body, True)
+        return (tr("chat.step.mcp", server=item.server, tool=item.tool), body, True)
     if isinstance(item, CollabToolCallItem):
         body = f"prompt:\n{item.prompt}\n\nresult:\n{item.result}".strip()
-        return (f"Subagent: {item.agent_role}", body, False)
+        return (tr("chat.step.subagent", role=item.agent_role), body, False)
     if isinstance(item, WebSearchItem):
-        return (f"Search: {item.query}", json.dumps(item.results, indent=2), True)
+        return (
+            tr("chat.step.search", query=item.query),
+            json.dumps(item.results, indent=2),
+            True,
+        )
     if isinstance(item, ContextCompactionItem):
         return (
-            f"Compacted context ({item.tokens_before} -> {item.tokens_after} tokens)",
+            tr(
+                "chat.step.compacted",
+                before=item.tokens_before,
+                after=item.tokens_after,
+            ),
             item.summary,
             False,
         )
     if isinstance(item, WorkflowUpdateItem):
-        return (f"Workflow [{item.phase.value}] · {item.summary[:56]}", item.summary, False)
+        return (
+            tr(
+                "chat.step.workflow",
+                phase=item.phase.value,
+                summary=item.summary[:56],
+            ),
+            item.summary,
+            False,
+        )
     if isinstance(item, AgentMessageItem):
         text = item.text.strip()
-        first = text.splitlines()[0][:64] if text else "Commentary"
+        first = text.splitlines()[0][:64] if text else tr("chat.step.commentary")
         return (first, text, False)
     if isinstance(item, UserMessageItem):
         text = _format_user_item_text(item).strip()
-        first = text.splitlines()[0][:64] if text else "Follow-up"
-        label = "Continue" if _is_continuation_text(text) else "Steer"
+        first = text.splitlines()[0][:64] if text else tr("chat.step.followup")
+        label = tr("chat.step.continue") if _is_continuation_text(text) else tr("chat.step.steer")
         return (f"{label} · {first}", text, False)
-    return ("Step", str(item), False)
+    return (tr("chat.step.generic"), str(item), False)
 
 
 class WorkStepGroupWidget(QWidget):
@@ -1028,7 +1110,7 @@ class WorkStepGroupWidget(QWidget):
         btn = self._step_buttons.get(item_id)
         if btn is None:
             return
-        title = self._step_titles.get(item_id, "Step")
+        title = self._step_titles.get(item_id, tr("chat.step.generic"))
         has_detail = self._step_has_detail.get(item_id, False)
         if not has_detail:
             btn.setText(f"• {title}")
@@ -1080,7 +1162,7 @@ class WorkStepGroupWidget(QWidget):
             lines = detail_edit.toPlainText().strip().splitlines()
             if lines:
                 first_line = lines[0][:64]
-                self._latest_summary = f"Reasoning · {first_line}"
+                self._latest_summary = tr("chat.step.reasoning", summary=first_line)
                 self._step_titles[item_id] = self._latest_summary
                 self._refresh_step_button(item_id)
                 self._refresh_header()
@@ -1100,16 +1182,23 @@ class WorkStepGroupWidget(QWidget):
 
     def _refresh_header(self) -> None:
         chevron = "▾" if self._expanded else "▸"
-        noun = "step" if self._item_count == 1 else "steps"
         if self._active:
             icon = _SPINNER_FRAMES[self._frame_idx]
-            prefix = f"{icon} Working ({self._item_count} {noun})"
+            key = "chat.work.working_one" if self._item_count == 1 else "chat.work.working_many"
+            prefix = tr(key, icon=icon, n=self._item_count)
             summary = f" · {self._latest_summary}" if self._latest_summary else ""
             self._header_btn.setText(f"{prefix}{summary}  {chevron}")
             return
         icon = "✖" if self._has_failure else "✓"
+        key = "chat.work.done_one" if self._item_count == 1 else "chat.work.done_many"
         self._header_btn.setText(
-            f"{icon} {self._group_summary} ({self._item_count} {noun})  {chevron}"
+            tr(
+                key,
+                icon=icon,
+                summary=self._group_summary,
+                n=self._item_count,
+                chevron=chevron,
+            )
         )
 
 
@@ -1230,13 +1319,13 @@ class MessageCardWidget(QFrame):
             edit_btns.setSpacing(6)
             edit_btns.addStretch(1)
 
-            cancel_btn = QPushButton("Cancel", edit_box)
+            cancel_btn = QPushButton(tr("common.cancel"), edit_box)
             cancel_btn.setObjectName("secondaryButton")
             cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             cancel_btn.clicked.connect(self.cancel_editing)
             edit_btns.addWidget(cancel_btn)
 
-            save_btn = QPushButton("Save & Run", edit_box)
+            save_btn = QPushButton(tr("chat.msg.save_and_run"), edit_box)
             save_btn.setObjectName("approveButton")
             save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             save_btn.clicked.connect(self.submit_editing)
@@ -1289,23 +1378,29 @@ class MessageCardWidget(QFrame):
                 return btn
 
             if show_regenerate_on_hover:
-                self._copy_btn = _make_action_btn("Copy message", self._on_copy_clicked)
+                self._copy_btn = _make_action_btn(
+                    tr("chat.msg.copy_message"),
+                    self._on_copy_clicked,
+                )
                 self._edit_btn = _make_action_btn(
-                    "Edit message (discards everything below)",
+                    tr("chat.msg.edit_message"),
                     self.start_editing,
                 )
                 self._regenerate_btn = _make_action_btn(
-                    "Regenerate response",
+                    tr("chat.msg.regenerate"),
                     self._on_regenerate_clicked,
                 )
             elif show_agent_actions_on_hover:
-                self._copy_btn = _make_action_btn("Copy response", self._on_copy_clicked)
+                self._copy_btn = _make_action_btn(
+                    tr("chat.msg.copy_response"),
+                    self._on_copy_clicked,
+                )
                 self._copy_session_btn = _make_action_btn(
-                    "Copy session up to here (prompts & final answers)",
+                    tr("chat.msg.copy_session"),
                     self._on_copy_session_clicked,
                 )
                 self._fork_btn = _make_action_btn(
-                    "Fork session from this response",
+                    tr("chat.msg.fork_from_response"),
                     self._on_fork_clicked,
                 )
 
@@ -1371,6 +1466,31 @@ class MessageCardWidget(QFrame):
     def set_theme_mode(self, theme: ThemeName) -> None:
         self._theme_mode = theme
         self._refresh_action_icons()
+
+    def retranslate_ui(self) -> None:
+        """Refresh localized tooltips, inline editor buttons, and card headers."""
+        if self._card_kind == "error":
+            self._header.setText(tr("chat.role.error"))
+        elif self._card_kind == "plan":
+            self._header.setText(tr("chat.role.plan"))
+        if self._edit_cancel_btn is not None:
+            self._edit_cancel_btn.setText(tr("common.cancel"))
+        if self._edit_save_btn is not None:
+            self._edit_save_btn.setText(tr("chat.msg.save_and_run"))
+        if self._show_regenerate_on_hover:
+            if self._copy_btn is not None:
+                self._copy_btn.setToolTip(tr("chat.msg.copy_message"))
+            if self._edit_btn is not None:
+                self._edit_btn.setToolTip(tr("chat.msg.edit_message"))
+            if self._regenerate_btn is not None:
+                self._regenerate_btn.setToolTip(tr("chat.msg.regenerate"))
+        elif self._show_agent_actions_on_hover:
+            if self._copy_btn is not None:
+                self._copy_btn.setToolTip(tr("chat.msg.copy_response"))
+            if self._copy_session_btn is not None:
+                self._copy_session_btn.setToolTip(tr("chat.msg.copy_session"))
+            if self._fork_btn is not None:
+                self._fork_btn.setToolTip(tr("chat.msg.fork_from_response"))
 
     def set_regenerate_enabled(self, enabled: bool) -> None:
         self._regenerate_enabled = enabled
@@ -1545,12 +1665,13 @@ class ApprovalCardWidget(QFrame):
         self.setVisible(False)
 
         self._request_id: str | None = None
+        self._request_kind: str | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(6)
 
-        self._title_label = QLabel("Approval Required", self)
+        self._title_label = QLabel(tr("chat.approval.title"), self)
         self._title_label.setObjectName("approvalTitle")
         layout.addWidget(self._title_label)
 
@@ -1571,12 +1692,10 @@ class ApprovalCardWidget(QFrame):
 
         self._redirect_input = QLineEdit(self)
         self._redirect_input.setObjectName("approvalRedirectInput")
-        self._redirect_input.setPlaceholderText(
-            "Optional redirect hint (e.g. alternative command)..."
-        )
+        self._redirect_input.setPlaceholderText(tr("chat.approval.redirect_placeholder"))
         redirect_row.addWidget(self._redirect_input, stretch=1)
 
-        self._redirect_btn = QPushButton("Redirect", self)
+        self._redirect_btn = QPushButton(tr("chat.approval.redirect_btn"), self)
         self._redirect_btn.setObjectName("secondaryButton")
         self._redirect_btn.clicked.connect(
             lambda: self._emit_decision(ApprovalDecision.REDIRECT.value)
@@ -1588,25 +1707,25 @@ class ApprovalCardWidget(QFrame):
         btn_row.setContentsMargins(0, 0, 0, 0)
         btn_row.setSpacing(6)
 
-        self._accept_btn = QPushButton("Allow once", self)
+        self._accept_btn = QPushButton(tr("chat.approval.allow_once"), self)
         self._accept_btn.setObjectName("approveButton")
         self._accept_btn.clicked.connect(
             lambda: self._emit_decision(ApprovalDecision.ACCEPT.value)
         )
 
-        self._accept_session_btn = QPushButton("Allow for session", self)
+        self._accept_session_btn = QPushButton(tr("chat.approval.allow_session"), self)
         self._accept_session_btn.setObjectName("approveSessionButton")
         self._accept_session_btn.clicked.connect(
             lambda: self._emit_decision(ApprovalDecision.ACCEPT_FOR_SESSION.value)
         )
 
-        self._decline_btn = QPushButton("Decline", self)
+        self._decline_btn = QPushButton(tr("chat.approval.decline"), self)
         self._decline_btn.setObjectName("declineButton")
         self._decline_btn.clicked.connect(
             lambda: self._emit_decision(ApprovalDecision.DECLINE.value)
         )
 
-        self._cancel_btn = QPushButton("Cancel", self)
+        self._cancel_btn = QPushButton(tr("chat.approval.cancel"), self)
         self._cancel_btn.setProperty("role", "danger")
         self._cancel_btn.clicked.connect(
             lambda: self._emit_decision(ApprovalDecision.CANCEL.value)
@@ -1652,7 +1771,8 @@ class ApprovalCardWidget(QFrame):
 
     def show_request(self, event: ApprovalRequestedEvent) -> None:
         self._request_id = event.request_id
-        self._title_label.setText(f"⚠ Approval Required — {event.kind}")
+        self._request_kind = event.kind
+        self._title_label.setText(tr("chat.approval.title_kind", kind=event.kind))
         self._summary_label.setText(event.summary)
         self._redirect_input.clear()
 
@@ -1670,11 +1790,26 @@ class ApprovalCardWidget(QFrame):
         if request_id is not None and self._request_id != request_id:
             return
         self._request_id = None
+        self._request_kind = None
+        self._title_label.setText(tr("chat.approval.title"))
         self._summary_label.clear()
         self._details_label.clear()
         self._details_label.setVisible(False)
         self._redirect_input.clear()
         self.setVisible(False)
+
+    def retranslate_ui(self) -> None:
+        """Refresh localized labels, buttons, and placeholders on language change."""
+        if self._request_id is not None and self._request_kind is not None:
+            self._title_label.setText(tr("chat.approval.title_kind", kind=self._request_kind))
+        else:
+            self._title_label.setText(tr("chat.approval.title"))
+        self._redirect_input.setPlaceholderText(tr("chat.approval.redirect_placeholder"))
+        self._redirect_btn.setText(tr("chat.approval.redirect_btn"))
+        self._accept_btn.setText(tr("chat.approval.allow_once"))
+        self._accept_session_btn.setText(tr("chat.approval.allow_session"))
+        self._decline_btn.setText(tr("chat.approval.decline"))
+        self._cancel_btn.setText(tr("chat.approval.cancel"))
 
     def _emit_decision(self, decision_value: str) -> None:
         if self._request_id is None:
@@ -1697,15 +1832,13 @@ class PlanApprovalCardWidget(QFrame):
         self.setVisible(False)
 
         self._workflow_id: str | None = None
+        self._last_state: WorkflowState | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(6)
 
-        self._title_label = QLabel(
-            "📋 Review & Approve Plan Before Autonomous Execution",
-            self,
-        )
+        self._title_label = QLabel(tr("chat.plan_gate.title"), self)
         self._title_label.setObjectName("planApprovalTitle")
         self._title_label.setWordWrap(True)
         layout.addWidget(self._title_label)
@@ -1723,26 +1856,24 @@ class PlanApprovalCardWidget(QFrame):
 
         self._feedback_input = QLineEdit(self)
         self._feedback_input.setObjectName("planFeedbackInput")
-        self._feedback_input.setPlaceholderText(
-            "Optional clarifications or requested plan edits..."
-        )
+        self._feedback_input.setPlaceholderText(tr("chat.plan_gate.feedback_placeholder"))
         layout.addWidget(self._feedback_input)
 
         btn_row = QHBoxLayout()
         btn_row.setContentsMargins(0, 0, 0, 0)
         btn_row.setSpacing(6)
 
-        self._approve_btn = QPushButton("Approve & Start", self)
+        self._approve_btn = QPushButton(tr("chat.plan_gate.approve_btn"), self)
         self._approve_btn.setObjectName("approveButton")
         self._approve_btn.clicked.connect(self._on_approve_clicked)
         btn_row.addWidget(self._approve_btn)
 
-        self._revise_btn = QPushButton("Revise Plan", self)
+        self._revise_btn = QPushButton(tr("chat.plan_gate.revise_btn"), self)
         self._revise_btn.setObjectName("secondaryButton")
         self._revise_btn.clicked.connect(self._on_revise_clicked)
         btn_row.addWidget(self._revise_btn)
 
-        self._cancel_btn = QPushButton("Cancel", self)
+        self._cancel_btn = QPushButton(tr("chat.plan_gate.cancel_btn"), self)
         self._cancel_btn.setProperty("role", "danger")
         self._cancel_btn.clicked.connect(self._on_cancel_clicked)
         btn_row.addWidget(self._cancel_btn)
@@ -1780,6 +1911,7 @@ class PlanApprovalCardWidget(QFrame):
 
     def set_workflow_state(self, state: WorkflowState | None) -> None:
         """Show card only while workflow awaits user plan approval; hide otherwise."""
+        self._last_state = state
         if state is None or state.phase != WorkflowPhase.AWAITING_APPROVAL:
             self._workflow_id = None
             self.setVisible(False)
@@ -1789,15 +1921,20 @@ class PlanApprovalCardWidget(QFrame):
             self._feedback_input.clear()
             self._workflow_id = state.workflow_id
 
-        summary = (
-            f"{len(state.milestones)} milestone(s) · "
-            f"Strategy: {state.config.context_strategy.value}"
+        self._apply_workflow_texts(state)
+        self.setVisible(True)
+
+    def _apply_workflow_texts(self, state: WorkflowState) -> None:
+        summary = tr(
+            "chat.plan_gate.summary",
+            count=len(state.milestones),
+            strategy=state.config.context_strategy.value,
         )
         self._summary_label.setText(summary)
 
         questions = [q.strip() for q in state.clarification_questions if q.strip()]
         if questions:
-            formatted = "Clarification questions:\n" + "\n".join(
+            formatted = tr("chat.plan_gate.questions_header") + "\n" + "\n".join(
                 f"• {q}" for q in questions
             )
             self._questions_label.setText(formatted)
@@ -1806,7 +1943,18 @@ class PlanApprovalCardWidget(QFrame):
             self._questions_label.clear()
             self._questions_label.setVisible(False)
 
-        self.setVisible(True)
+    def retranslate_ui(self) -> None:
+        """Refresh localized plan approval card labels, buttons, and dynamic summary."""
+        self._title_label.setText(tr("chat.plan_gate.title"))
+        self._feedback_input.setPlaceholderText(tr("chat.plan_gate.feedback_placeholder"))
+        self._approve_btn.setText(tr("chat.plan_gate.approve_btn"))
+        self._revise_btn.setText(tr("chat.plan_gate.revise_btn"))
+        self._cancel_btn.setText(tr("chat.plan_gate.cancel_btn"))
+        if (
+            self._last_state is not None
+            and self._last_state.phase == WorkflowPhase.AWAITING_APPROVAL
+        ):
+            self._apply_workflow_texts(self._last_state)
 
     def _on_approve_clicked(self) -> None:
         feedback = self._feedback_input.text().strip()
@@ -1829,9 +1977,9 @@ def _format_user_item_text(item: UserMessageItem) -> str:
         if entry.type == "text":
             parts.append(entry.text)
         elif entry.type == "localImage":
-            parts.append(f"[Image: {entry.path}]")
+            parts.append(tr("chat.item.image", path=entry.path))
         elif entry.type == "image":
-            parts.append(f"[Image URL: {entry.url}]")
+            parts.append(tr("chat.item.image_url", url=entry.url))
         elif entry.type == "mention":
             parts.append(f"@{entry.target}")
         elif entry.type == "skill":
@@ -1863,6 +2011,18 @@ def _extract_pending_approval_event(model: ThreadUiModel) -> ApprovalRequestedEv
 
 
 _AUTO_SCROLL_BOTTOM_THRESHOLD_PX = 24
+
+_REASONING_CODE_KEYS: dict[str, str] = {
+    "low": "reasoning.low_code",
+    "medium": "reasoning.medium_code",
+    "high": "reasoning.high_code",
+    "extra_high": "reasoning.extra_high_code",
+}
+
+
+def _translate_reasoning_code(value: str) -> str:
+    key = _REASONING_CODE_KEYS.get(value)
+    return tr(key) if key is not None else value
 
 
 def _item_render_signature(item: ThreadItem) -> tuple[object, ...]:
@@ -1931,6 +2091,7 @@ class ChatPanelWidget(QWidget):
 
         self._active_thread_id: str | None = None
         self._active_parent_thread_id: str | None = None
+        self._active_parent_title: str | None = None
         self._active_worktree_path: str | None = None
         self._workspace_cwd: str | None = None
         self._attachments: list[str] = []
@@ -1949,13 +2110,14 @@ class ChatPanelWidget(QWidget):
         self._programmatic_scroll: bool = False
         self._pending_restore_scroll: int | None = None
         self._last_render_sig: tuple[object, ...] | None = None
+        self._last_model: ThreadUiModel | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 8, 10, 8)
         root.setSpacing(6)
 
         # Header
-        self._thread_header = QLabel("No active chat", self)
+        self._thread_header = QLabel(tr("chat.no_active_chat"), self)
         self._thread_header.setObjectName("panelTitle")
         root.addWidget(self._thread_header)
 
@@ -1977,11 +2139,12 @@ class ChatPanelWidget(QWidget):
         self._worktree_label = QLabel("", self._worktree_bar)
         self._worktree_label.setObjectName("worktreeBannerLabel")
         wt_row.addWidget(self._worktree_label, stretch=1)
-        self._apply_worktree_btn = QPushButton("Apply to Main", self._worktree_bar)
-        self._apply_worktree_btn.setObjectName("projectActionButton")
-        self._apply_worktree_btn.setToolTip(
-            "Apply changes from this isolated worktree back to the main repository"
+        self._apply_worktree_btn = QPushButton(
+            tr("chat.worktree_banner.apply_btn"),
+            self._worktree_bar,
         )
+        self._apply_worktree_btn.setObjectName("projectActionButton")
+        self._apply_worktree_btn.setToolTip(tr("chat.worktree_banner.apply_tooltip"))
         self._apply_worktree_btn.clicked.connect(self._on_apply_worktree_clicked)
         wt_row.addWidget(self._apply_worktree_btn)
         self._worktree_bar.setVisible(False)
@@ -2037,9 +2200,7 @@ class ChatPanelWidget(QWidget):
 
         self._prompt_edit = _PromptTextEdit(composer_frame)
         self._prompt_edit.setObjectName("promptInput")
-        self._prompt_edit.setPlaceholderText(
-            "Ask Codex anything... (Enter to send, Shift+Enter for new line, @file)"
-        )
+        self._prompt_edit.setPlaceholderText(tr("chat.composer.placeholder"))
         self._prompt_edit.setFixedHeight(88)
         self._prompt_edit.submit_requested.connect(self._on_send_clicked)
         composer_layout.addWidget(self._prompt_edit)
@@ -2054,17 +2215,15 @@ class ChatPanelWidget(QWidget):
         self._attach_btn.setObjectName("iconButton")
         self._attach_btn.setFixedSize(36, 36)
         self._attach_btn.setIconSize(QSize(20, 20))
-        self._attach_btn.setToolTip("Attach file or image")
+        self._attach_btn.setToolTip(tr("chat.composer.attach_tooltip"))
         self._attach_btn.clicked.connect(self._on_attach_clicked)
         controls_row.addWidget(self._attach_btn)
 
-        self._yolo_btn = QPushButton("⚡ YOLO: OFF", composer_frame)
+        self._yolo_btn = QPushButton(tr("chat.composer.yolo_off"), composer_frame)
         self._yolo_btn.setObjectName("yoloToggle")
         self._yolo_btn.setCheckable(True)
         self._yolo_btn.setChecked(False)
-        self._yolo_btn.setToolTip(
-            "Auto-approve all tool calls and shell commands without confirmation prompts"
-        )
+        self._yolo_btn.setToolTip(tr("chat.composer.yolo_tooltip"))
         self._yolo_btn.toggled.connect(self._on_yolo_toggled)
         controls_row.addWidget(self._yolo_btn)
 
@@ -2073,7 +2232,10 @@ class ChatPanelWidget(QWidget):
         self._model_controls_layout.setSpacing(6)
         controls_row.addLayout(self._model_controls_layout)
 
-        self._clear_attachments_btn = QPushButton("Clear Attachments", composer_frame)
+        self._clear_attachments_btn = QPushButton(
+            tr("chat.composer.clear_attachments"),
+            composer_frame,
+        )
         self._clear_attachments_btn.setObjectName("secondaryButton")
         self._clear_attachments_btn.setVisible(False)
         self._clear_attachments_btn.clicked.connect(self._clear_attachments)
@@ -2085,9 +2247,9 @@ class ChatPanelWidget(QWidget):
         self._activity_banner = ActivityIndicatorWidget(composer_frame)
         controls_row.addWidget(self._activity_banner)
 
-        self._steer_btn = QPushButton("Steer", composer_frame)
+        self._steer_btn = QPushButton(tr("chat.composer.steer_btn"), composer_frame)
         self._steer_btn.setObjectName("secondaryButton")
-        self._steer_btn.setToolTip("Send mid-turn steering instruction to running agent")
+        self._steer_btn.setToolTip(tr("chat.composer.steer_tooltip"))
         self._steer_btn.setVisible(False)
         self._steer_btn.clicked.connect(self._on_steer_clicked)
         controls_row.addWidget(self._steer_btn)
@@ -2096,7 +2258,7 @@ class ChatPanelWidget(QWidget):
         self._stop_btn.setObjectName("interruptButton")
         self._stop_btn.setFixedSize(34, 34)
         self._stop_btn.setIconSize(QSize(16, 16))
-        self._stop_btn.setToolTip("Stop agent")
+        self._stop_btn.setToolTip(tr("chat.composer.stop_tooltip"))
         self._stop_btn.setEnabled(False)
         self._stop_btn.clicked.connect(self.interrupt_requested.emit)
         controls_row.addWidget(self._stop_btn)
@@ -2105,7 +2267,7 @@ class ChatPanelWidget(QWidget):
         self._send_btn.setObjectName("sendButton")
         self._send_btn.setFixedSize(34, 34)
         self._send_btn.setIconSize(QSize(18, 18))
-        self._send_btn.setToolTip("Send message (Enter)")
+        self._send_btn.setToolTip(tr("chat.composer.send_tooltip"))
         self._send_btn.clicked.connect(self._on_send_clicked)
         controls_row.addWidget(self._send_btn)
 
@@ -2196,9 +2358,68 @@ class ChatPanelWidget(QWidget):
         self._yolo_btn.blockSignals(True)
         try:
             self._yolo_btn.setChecked(enabled)
-            self._yolo_btn.setText("⚡ YOLO: ON" if enabled else "⚡ YOLO: OFF")
+            self._yolo_btn.setText(
+                tr("chat.composer.yolo_on") if enabled else tr("chat.composer.yolo_off")
+            )
         finally:
             self._yolo_btn.blockSignals(False)
+
+    def retranslate_ui(self) -> None:
+        """Refresh all static labels, tooltips, placeholders, banners, and rendered items."""
+        self._prompt_edit.setPlaceholderText(tr("chat.composer.placeholder"))
+        self._attach_btn.setToolTip(tr("chat.composer.attach_tooltip"))
+        self._yolo_btn.setText(
+            tr("chat.composer.yolo_on")
+            if self._yolo_btn.isChecked()
+            else tr("chat.composer.yolo_off")
+        )
+        self._yolo_btn.setToolTip(tr("chat.composer.yolo_tooltip"))
+        self._clear_attachments_btn.setText(tr("chat.composer.clear_attachments"))
+        self._refresh_attachments_bar()
+        self._steer_btn.setText(tr("chat.composer.steer_btn"))
+        self._steer_btn.setToolTip(tr("chat.composer.steer_tooltip"))
+        self._stop_btn.setToolTip(tr("chat.composer.stop_tooltip"))
+        self._send_btn.setToolTip(
+            tr("chat.composer.send_continue_tooltip")
+            if self._has_history
+            else tr("chat.composer.send_tooltip")
+        )
+
+        self._apply_worktree_btn.setText(tr("chat.worktree_banner.apply_btn"))
+        self._apply_worktree_btn.setToolTip(tr("chat.worktree_banner.apply_tooltip"))
+        if self._active_worktree_path:
+            wt_name = Path(self._active_worktree_path).name or self._active_worktree_path
+            self._worktree_label.setText(tr("chat.worktree_banner.label", name=wt_name))
+
+        if self._active_parent_thread_id:
+            if self._active_parent_title and self._active_parent_title.strip():
+                self._fork_banner_btn.setText(
+                    tr(
+                        "chat.fork_banner.with_title",
+                        title=self._active_parent_title.strip(),
+                        parent_id=self._active_parent_thread_id,
+                    )
+                )
+            else:
+                self._fork_banner_btn.setText(
+                    tr("chat.fork_banner.id_only", parent_id=self._active_parent_thread_id)
+                )
+            self._fork_banner_btn.setToolTip(tr("chat.fork_banner.tooltip"))
+
+        if self._last_model is None and self._active_thread_id is None:
+            self._thread_header.setText(tr("chat.no_active_chat"))
+
+        self._activity_banner.retranslate_ui()
+        self._approval_card.retranslate_ui()
+        self._plan_approval_card.retranslate_ui()
+
+        self._last_render_sig = None
+        if self._last_model is not None:
+            self.render_thread(self._last_model, parent_title=self._active_parent_title)
+        else:
+            for widget in self._item_widgets.values():
+                if isinstance(widget, MessageCardWidget):
+                    widget.retranslate_ui()
 
     def set_theme_mode(self, theme: ThemeName) -> None:
         self._theme_mode = theme
@@ -2241,7 +2462,9 @@ class ChatPanelWidget(QWidget):
         self._last_render_sig = None
         if not self._is_rebuilding:
             self._has_history = False
-            self._send_btn.setToolTip("Send message (Enter)")
+            self._last_model = None
+            self._active_parent_title = None
+            self._send_btn.setToolTip(tr("chat.composer.send_tooltip"))
             self._plan_approval_card.set_workflow_state(None)
         while self._messages_layout.count() > 1:
             child = self._messages_layout.takeAt(0)
@@ -2259,13 +2482,15 @@ class ChatPanelWidget(QWidget):
         """Render conversation without fighting user scroll or flashing intermediate frames."""
         thread_id = model.thread.id
         switching_thread = thread_id != self._active_thread_id
-        title = model.thread.title or "New chat"
+        self._last_model = model
+        self._active_parent_title = parent_title
+        title = model.thread.title or tr("sidebar.new_chat_default_title")
         if model.thread.cwd:
             self._workspace_cwd = model.thread.cwd
 
         self._active_thread_id = thread_id
         effort_suffix = (
-            f" · {model.thread.reasoning_effort.value}"
+            f" · {_translate_reasoning_code(model.thread.reasoning_effort.value)}"
             if model.thread.reasoning_effort is not None
             else ""
         )
@@ -2277,13 +2502,17 @@ class ChatPanelWidget(QWidget):
         if self._active_parent_thread_id:
             if parent_title and parent_title.strip():
                 self._fork_banner_btn.setText(
-                    f"⑂ Forked from {parent_title.strip()} ({self._active_parent_thread_id})"
+                    tr(
+                        "chat.fork_banner.with_title",
+                        title=parent_title.strip(),
+                        parent_id=self._active_parent_thread_id,
+                    )
                 )
             else:
                 self._fork_banner_btn.setText(
-                    f"⑂ Forked from {self._active_parent_thread_id}"
+                    tr("chat.fork_banner.id_only", parent_id=self._active_parent_thread_id)
                 )
-            self._fork_banner_btn.setToolTip("Click to jump to parent chat")
+            self._fork_banner_btn.setToolTip(tr("chat.fork_banner.tooltip"))
             self._fork_banner_btn.setVisible(True)
         else:
             self._fork_banner_btn.setVisible(False)
@@ -2291,7 +2520,7 @@ class ChatPanelWidget(QWidget):
         self._active_worktree_path = model.thread.worktree_path
         if self._active_worktree_path:
             wt_name = Path(self._active_worktree_path).name or self._active_worktree_path
-            self._worktree_label.setText(f"⎇ Isolated Git worktree: {wt_name}")
+            self._worktree_label.setText(tr("chat.worktree_banner.label", name=wt_name))
             self._worktree_label.setToolTip(self._active_worktree_path)
             self._worktree_bar.setVisible(True)
         else:
@@ -2302,7 +2531,9 @@ class ChatPanelWidget(QWidget):
         if model.run_state == "error":
             self._activity_banner.set_activity(
                 "error",
-                f"Error: {model.last_error}" if model.last_error else "Agent turn failed",
+                tr("common.error_detail", error=model.last_error)
+                if model.last_error
+                else tr("chat.activity.turn_failed"),
             )
         else:
             self._activity_banner.set_activity(
@@ -2323,9 +2554,9 @@ class ChatPanelWidget(QWidget):
         ordered_items = _extract_model_items(model)
         self._has_history = bool(ordered_items)
         self._send_btn.setToolTip(
-            "Send message — or click/Enter empty to continue session"
+            tr("chat.composer.send_continue_tooltip")
             if self._has_history
-            else "Send message (Enter)"
+            else tr("chat.composer.send_tooltip")
         )
         metrics_sig = tuple(
             (
@@ -2342,6 +2573,7 @@ class ChatPanelWidget(QWidget):
             tuple(sorted(model.failed_turn_ids)),
         )
         render_sig: tuple[object, ...] = (
+            get_language(),
             thread_id,
             is_active,
             model.last_error,
@@ -2405,7 +2637,10 @@ class ChatPanelWidget(QWidget):
                     model.completed_turn_metrics,
                 )
                 worked_label = (
-                    f"Worked for {_format_elapsed_duration(agg_stats.duration_seconds)}"
+                    tr(
+                        "chat.work.worked_for",
+                        duration=_format_elapsed_duration(agg_stats.duration_seconds),
+                    )
                     if agg_stats.duration_seconds is not None
                     else None
                 )
@@ -2501,7 +2736,7 @@ class ChatPanelWidget(QWidget):
 
             if model.last_error:
                 err_widget = MessageCardWidget(
-                    "Error",
+                    tr("chat.role.error"),
                     model.last_error,
                     use_markdown=False,
                     card_kind="error",
@@ -2564,9 +2799,11 @@ class ChatPanelWidget(QWidget):
         self._approval_card.clear_request(request_id)
 
     def insert_inline_comment(self, file_path: str, line_range: str, selected_text: str) -> None:
-        snippet = (
-            f"Regarding `{file_path}` ({line_range}):\n"
-            f"```diff\n{selected_text}\n```\n"
+        snippet = tr(
+            "chat.inline_comment",
+            file_path=file_path,
+            line_range=line_range,
+            selected_text=selected_text,
         )
         existing = self._prompt_edit.toPlainText()
         if existing and not existing.endswith("\n"):
@@ -2585,7 +2822,9 @@ class ChatPanelWidget(QWidget):
     def _create_streaming_widget(self, item_id: str, field: str) -> QWidget:
         if field in {"summary", "stdout", "stderr"}:
             return CollapsibleItemWidget(
-                "Reasoning" if field == "summary" else "Command Output",
+                tr("chat.step.reasoning_plain")
+                if field == "summary"
+                else tr("chat.step.command_output"),
                 "",
                 monospace=(field != "summary"),
                 expanded=False,
@@ -2593,7 +2832,7 @@ class ChatPanelWidget(QWidget):
             )
         if field == "markdown":
             return MessageCardWidget(
-                "Plan",
+                tr("chat.role.plan"),
                 "",
                 item_id=item_id,
                 use_markdown=True,
@@ -2601,7 +2840,7 @@ class ChatPanelWidget(QWidget):
                 parent=self._messages_container,
             )
         return MessageCardWidget(
-            "Codex",
+            tr("chat.role.codex"),
             "",
             item_id=item_id,
             use_markdown=True,
@@ -2616,7 +2855,9 @@ class ChatPanelWidget(QWidget):
         ``target_item_id`` while excluding tool calls, reasoning, commentary, continuations,
         and anything occurring after ``target_item_id``.
         """
-        sections: list[tuple[str, str]] = []
+        user_role = tr("chat.role.transcript_user")
+        assistant_role = tr("chat.role.transcript_assistant")
+        sections: list[tuple[bool, str, str]] = []
         found = False
         for item in self._last_ordered_items:
             is_target = item.id == target_item_id
@@ -2625,17 +2866,17 @@ class ChatPanelWidget(QWidget):
             if isinstance(item, UserMessageItem):
                 text = _format_user_item_text(item).strip()
                 if text:
-                    sections.append(("User", text))
+                    sections.append((True, user_role, text))
             elif isinstance(item, PlanItem):
                 text = item.markdown.strip()
                 if text:
-                    sections.append(("Assistant", text))
+                    sections.append((False, assistant_role, text))
             elif isinstance(item, AgentMessageItem) and (
                 item.phase != "commentary" or is_target
             ):
                 text = item.text.strip()
                 if text:
-                    sections.append(("Assistant", text))
+                    sections.append((False, assistant_role, text))
             if is_target:
                 found = True
                 break
@@ -2643,14 +2884,14 @@ class ChatPanelWidget(QWidget):
         if not found:
             widget = self._item_widgets.get(target_item_id)
             if isinstance(widget, MessageCardWidget) and widget.raw_text.strip():
-                sections.append(("Assistant", widget.raw_text.strip()))
+                sections.append((False, assistant_role, widget.raw_text.strip()))
 
         if not sections:
             return ""
 
         blocks: list[str] = []
-        for idx, (role, text) in enumerate(sections):
-            if idx > 0 and role == "User":
+        for idx, (is_user, role, text) in enumerate(sections):
+            if idx > 0 and is_user:
                 blocks.append("---")
             blocks.append(f"{role}:\n{text}")
         return "\n\n".join(blocks)
@@ -2658,7 +2899,7 @@ class ChatPanelWidget(QWidget):
     def _build_message_widget(self, item: ThreadItem) -> QWidget:
         if isinstance(item, UserMessageItem):
             card = MessageCardWidget(
-                "You",
+                tr("chat.role.you"),
                 _format_user_item_text(item),
                 item_id=item.id,
                 use_markdown=False,
@@ -2676,7 +2917,7 @@ class ChatPanelWidget(QWidget):
             is_commentary = item.phase == "commentary"
             kind = "commentary" if is_commentary else "agent"
             card = MessageCardWidget(
-                "Codex",
+                tr("chat.role.codex"),
                 item.text,
                 item_id=item.id,
                 use_markdown=True,
@@ -2693,7 +2934,7 @@ class ChatPanelWidget(QWidget):
             return card
         if isinstance(item, PlanItem):
             card = MessageCardWidget(
-                "Plan",
+                tr("chat.role.plan"),
                 item.markdown,
                 item_id=item.id,
                 use_markdown=True,
@@ -2708,7 +2949,7 @@ class ChatPanelWidget(QWidget):
             card.fork_requested.connect(self._on_fork_from_item_requested)
             return card
         return MessageCardWidget(
-            "Event",
+            tr("chat.role.event"),
             str(item),
             item_id=item.id,
             use_markdown=False,
@@ -2731,7 +2972,9 @@ class ChatPanelWidget(QWidget):
             self._expanded_steps.discard(item_id)
 
     def _on_yolo_toggled(self, checked: bool) -> None:
-        self._yolo_btn.setText("⚡ YOLO: ON" if checked else "⚡ YOLO: OFF")
+        self._yolo_btn.setText(
+            tr("chat.composer.yolo_on") if checked else tr("chat.composer.yolo_off")
+        )
         self.auto_approve_toggled.emit(checked)
 
     def _set_scroll_value(self, value: int) -> None:
@@ -2780,9 +3023,9 @@ class ChatPanelWidget(QWidget):
         start_dir = self._workspace_cwd or str(Path.cwd())
         file_path, _ = QFileDialog.getOpenFileName(
             self,
-            "Attach File or Image",
+            tr("chat.composer.attach_dialog_title"),
             start_dir,
-            "All Files (*);;Images (*.png *.jpg *.jpeg *.webp *.gif)",
+            tr("chat.composer.attach_dialog_filter"),
         )
         if file_path:
             self._attachments.append(file_path)
@@ -2799,7 +3042,9 @@ class ChatPanelWidget(QWidget):
             self._clear_attachments_btn.setVisible(False)
             return
         names = ", ".join(Path(p).name for p in self._attachments)
-        self._attachments_bar.setText(f"Attachments ({len(self._attachments)}): {names}")
+        self._attachments_bar.setText(
+            tr("chat.composer.attachments_label", count=len(self._attachments), names=names)
+        )
         self._attachments_bar.setVisible(True)
         self._clear_attachments_btn.setVisible(True)
 
@@ -2836,7 +3081,7 @@ class ChatPanelWidget(QWidget):
         self.edit_message_requested.emit(item_id, edited_text.strip())
 
     def _on_message_copied(self, _item_id: str, _text: str) -> None:
-        self.copied_feedback.emit("Copied message to clipboard")
+        self.copied_feedback.emit(tr("chat.msg.copied_message"))
 
     def _on_copy_session_requested(self, item_id: str) -> None:
         transcript = self.build_session_transcript_up_to(item_id)
@@ -2848,7 +3093,7 @@ class ChatPanelWidget(QWidget):
         widget = self._item_widgets.get(item_id)
         if isinstance(widget, MessageCardWidget):
             widget.flash_copied(session=True)
-        self.copied_feedback.emit("Copied session up to selected response")
+        self.copied_feedback.emit(tr("chat.msg.copied_session"))
 
     def _on_fork_from_item_requested(self, item_id: str) -> None:
         if self._is_running or not item_id:

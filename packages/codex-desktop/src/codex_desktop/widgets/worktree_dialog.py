@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from codex_core import HandoffResult, WorktreeInfo
+from codex_desktop.i18n import tr
 
 
 class ForkSessionDialog(QDialog):
@@ -41,7 +42,7 @@ class ForkSessionDialog(QDialog):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Fork Session")
+        self.setWindowTitle(tr("fork_dialog.title"))
         self.resize(480, 310)
         self.setMinimumSize(400, 260)
 
@@ -52,7 +53,7 @@ class ForkSessionDialog(QDialog):
         root.setSpacing(10)
 
         if cutoff_label:
-            cutoff_info = QLabel(f"⑂ Branching point: {cutoff_label}", self)
+            cutoff_info = QLabel(tr("fork_dialog.branching_point", label=cutoff_label), self)
             cutoff_info.setProperty("secondary", True)
             cutoff_info.setWordWrap(True)
             root.addWidget(cutoff_info)
@@ -62,22 +63,22 @@ class ForkSessionDialog(QDialog):
         self.title_edit = QLineEdit(self)
         self.title_edit.setObjectName("forkTitleEdit")
         self.title_edit.setText(default_title)
-        self.title_edit.setPlaceholderText("Forked chat title")
-        form.addRow("Chat Title:", self.title_edit)
+        self.title_edit.setPlaceholderText(tr("fork_dialog.chat_title_placeholder"))
+        form.addRow(tr("fork_dialog.chat_title_label"), self.title_edit)
         root.addLayout(form)
 
-        checkout_group = QGroupBox("Workspace / Checkout", self)
+        checkout_group = QGroupBox(tr("fork_dialog.checkout_group"), self)
         checkout_layout = QVBoxLayout(checkout_group)
         checkout_layout.setSpacing(8)
 
         self.current_checkout_radio = QRadioButton(
-            "Use current working directory (same files)", checkout_group
+            tr("fork_dialog.current_checkout_radio"), checkout_group
         )
         self.current_checkout_radio.setObjectName("forkCurrentCheckoutRadio")
         checkout_layout.addWidget(self.current_checkout_radio)
 
         self.new_worktree_radio = QRadioButton(
-            "Create new isolated Git worktree (detached HEAD)", checkout_group
+            tr("fork_dialog.new_worktree_radio"), checkout_group
         )
         self.new_worktree_radio.setObjectName("forkNewWorktreeRadio")
         self.new_worktree_radio.setEnabled(is_git_repo)
@@ -88,20 +89,17 @@ class ForkSessionDialog(QDialog):
         wt_form.setSpacing(6)
         self.base_ref_edit = QLineEdit("HEAD", checkout_group)
         self.base_ref_edit.setObjectName("forkBaseRefEdit")
-        self.base_ref_edit.setPlaceholderText("HEAD, main, branch, or commit SHA")
-        wt_form.addRow("Base Ref:", self.base_ref_edit)
+        self.base_ref_edit.setPlaceholderText(tr("fork_dialog.base_ref_placeholder"))
+        wt_form.addRow(tr("fork_dialog.base_ref_label"), self.base_ref_edit)
 
         self.worktree_name_edit = QLineEdit("", checkout_group)
         self.worktree_name_edit.setObjectName("forkWorktreeNameEdit")
-        self.worktree_name_edit.setPlaceholderText("Optional (auto-generated if empty)")
-        wt_form.addRow("Worktree Name:", self.worktree_name_edit)
+        self.worktree_name_edit.setPlaceholderText(tr("fork_dialog.worktree_name_placeholder"))
+        wt_form.addRow(tr("fork_dialog.worktree_name_label"), self.worktree_name_edit)
         checkout_layout.addLayout(wt_form)
 
         if not is_git_repo:
-            note = QLabel(
-                "Current project is not a Git repository; isolated worktree requires Git.",
-                checkout_group,
-            )
+            note = QLabel(tr("fork_dialog.not_git_note"), checkout_group)
             note.setProperty("muted", True)
             note.setWordWrap(True)
             checkout_layout.addWidget(note)
@@ -114,8 +112,11 @@ class ForkSessionDialog(QDialog):
         )
         ok_btn = self.button_box.button(QDialogButtonBox.StandardButton.Ok)
         if ok_btn is not None:
-            ok_btn.setText("Fork Session")
+            ok_btn.setText(tr("fork_dialog.ok_btn"))
             ok_btn.setProperty("role", "primary")
+        cancel_btn = self.button_box.button(QDialogButtonBox.StandardButton.Cancel)
+        if cancel_btn is not None:
+            cancel_btn.setText(tr("common.cancel"))
         self.button_box.accepted.connect(self.accept)
         self.button_box.rejected.connect(self.reject)
         root.addWidget(self.button_box)
@@ -165,7 +166,7 @@ class WorktreesDialog(QDialog):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle(f"Git Worktrees — {Path(repo_cwd).name or repo_cwd}")
+        self.setWindowTitle(tr("worktree_dialog.title", name=Path(repo_cwd).name or repo_cwd))
         self.resize(640, 420)
         self.setMinimumSize(520, 340)
 
@@ -184,23 +185,23 @@ class WorktreesDialog(QDialog):
         root.setSpacing(10)
 
         # Create new worktree strip
-        create_group = QGroupBox("Create Alternative Git Worktree", self)
+        create_group = QGroupBox(tr("worktree_dialog.create_group"), self)
         create_row = QHBoxLayout(create_group)
         create_row.setSpacing(8)
 
-        create_row.addWidget(QLabel("Base:", create_group))
+        create_row.addWidget(QLabel(tr("worktree_dialog.base_label"), create_group))
         self.base_ref_edit = QLineEdit("HEAD", create_group)
         self.base_ref_edit.setObjectName("worktreeBaseRefEdit")
         self.base_ref_edit.setMaximumWidth(130)
         create_row.addWidget(self.base_ref_edit)
 
-        create_row.addWidget(QLabel("Name:", create_group))
+        create_row.addWidget(QLabel(tr("worktree_dialog.name_label"), create_group))
         self.name_edit = QLineEdit("", create_group)
         self.name_edit.setObjectName("worktreeNameEdit")
-        self.name_edit.setPlaceholderText("Optional (e.g. experiment-ai)")
+        self.name_edit.setPlaceholderText(tr("worktree_dialog.name_placeholder"))
         create_row.addWidget(self.name_edit, stretch=1)
 
-        self.create_btn = QPushButton("+ New Worktree Chat", create_group)
+        self.create_btn = QPushButton(tr("worktree_dialog.create_btn"), create_group)
         self.create_btn.setObjectName("createWorktreeBtn")
         self.create_btn.setProperty("role", "primary")
         self.create_btn.clicked.connect(self._handle_create_clicked)
@@ -208,7 +209,7 @@ class WorktreesDialog(QDialog):
         root.addWidget(create_group)
 
         # Existing managed worktrees list
-        list_label = QLabel("Managed Worktrees for This Project:", self)
+        list_label = QLabel(tr("worktree_dialog.list_label"), self)
         list_label.setProperty("secondary", True)
         root.addWidget(list_label)
 
@@ -226,27 +227,27 @@ class WorktreesDialog(QDialog):
         actions_row = QHBoxLayout()
         actions_row.setSpacing(6)
 
-        self.open_chat_btn = QPushButton("Open Chat", self)
+        self.open_chat_btn = QPushButton(tr("worktree_dialog.open_chat_btn"), self)
         self.open_chat_btn.clicked.connect(self._handle_open_chat_clicked)
         actions_row.addWidget(self.open_chat_btn)
 
-        self.apply_btn = QPushButton("Apply to Main", self)
-        self.apply_btn.setToolTip("Apply uncommitted changes from this worktree to main repo")
+        self.apply_btn = QPushButton(tr("worktree_dialog.apply_btn"), self)
+        self.apply_btn.setToolTip(tr("worktree_dialog.apply_tooltip"))
         self.apply_btn.clicked.connect(self._handle_apply_clicked)
         actions_row.addWidget(self.apply_btn)
 
-        self.copy_path_btn = QPushButton("Copy Path", self)
+        self.copy_path_btn = QPushButton(tr("worktree_dialog.copy_path_btn"), self)
         self.copy_path_btn.clicked.connect(self._handle_copy_path_clicked)
         actions_row.addWidget(self.copy_path_btn)
 
-        self.delete_btn = QPushButton("Delete", self)
+        self.delete_btn = QPushButton(tr("worktree_dialog.delete_btn"), self)
         self.delete_btn.setProperty("role", "danger")
         self.delete_btn.clicked.connect(self._handle_delete_clicked)
         actions_row.addWidget(self.delete_btn)
 
         actions_row.addStretch(1)
 
-        close_btn = QPushButton("Close", self)
+        close_btn = QPushButton(tr("worktree_dialog.close_btn"), self)
         close_btn.clicked.connect(self.accept)
         actions_row.addWidget(close_btn)
         root.addLayout(actions_row)
@@ -278,19 +279,25 @@ class WorktreesDialog(QDialog):
         try:
             self.worktrees_list.clear()
             if not self._worktrees:
-                empty = QListWidgetItem("No managed worktrees yet — create one above")
+                empty = QListWidgetItem(tr("worktree_dialog.empty_list"))
                 empty.setFlags(Qt.ItemFlag.NoItemFlags)
                 self.worktrees_list.addItem(empty)
             else:
                 for wt in self._worktrees:
                     owner = wt.owner_thread_id
                     owner_title = (
-                        self._thread_titles.get(owner, owner) if owner else "(unbound)"
+                        self._thread_titles.get(owner, owner)
+                        if owner
+                        else tr("worktree_dialog.unbound")
                     )
                     short_sha = wt.head_sha[:8] if wt.head_sha else "HEAD"
-                    label = (
-                        f"⎇ {wt.id}   [{wt.base_ref} @ {short_sha}]   •   Chat: {owner_title}\n"
-                        f"    {wt.path}"
+                    label = tr(
+                        "worktree_dialog.item_label",
+                        id=wt.id,
+                        base_ref=wt.base_ref,
+                        sha=short_sha,
+                        owner=owner_title,
+                        path=wt.path,
                     )
                     item = QListWidgetItem(label)
                     item.setToolTip(str(wt.path))
@@ -312,14 +319,14 @@ class WorktreesDialog(QDialog):
         base_ref = self.base_ref_edit.text().strip() or "HEAD"
         name = self.name_edit.text().strip() or None
         self.create_btn.setEnabled(False)
-        self.status_label.setText(f"Creating isolated worktree from {base_ref}...")
+        self.status_label.setText(tr("worktree_dialog.status.creating", base_ref=base_ref))
 
         async def _do_create() -> None:
             try:
                 await self._on_create_worktree_chat(base_ref, name)
                 self.accept()
             except Exception as exc:
-                self.status_label.setText(f"Error: {exc}")
+                self.status_label.setText(tr("common.error_detail", error=exc))
             finally:
                 self.create_btn.setEnabled(True)
 
@@ -338,14 +345,14 @@ class WorktreesDialog(QDialog):
         clipboard = QApplication.clipboard()
         if clipboard is not None:
             clipboard.setText(str(wt.path))
-            self.status_label.setText(f"Copied path: {wt.path}")
+            self.status_label.setText(tr("worktree_dialog.status.copied_path", path=wt.path))
 
     def _handle_apply_clicked(self) -> None:
         wt = self._selected_worktree()
         if wt is None:
             return
         self.apply_btn.setEnabled(False)
-        self.status_label.setText(f"Applying changes from {wt.id} to main repository...")
+        self.status_label.setText(tr("worktree_dialog.status.applying", id=wt.id))
 
         async def _do_apply() -> None:
             try:
@@ -354,16 +361,21 @@ class WorktreesDialog(QDialog):
                     if res.changed_files:
                         files_preview = ", ".join(res.changed_files[:6])
                         self.status_label.setText(
-                            f"Applied {len(res.changed_files)} file(s) to main: {files_preview}"
+                            tr(
+                                "worktree_dialog.status.applied",
+                                count=len(res.changed_files),
+                                files=files_preview,
+                            )
                         )
                     else:
-                        self.status_label.setText("No changes to apply from this worktree.")
+                        self.status_label.setText(tr("worktree_dialog.status.no_changes"))
                 else:
+                    detail = res.conflict_error or tr("worktree_dialog.status.patch_failed")
                     self.status_label.setText(
-                        f"Conflict — nothing applied: {res.conflict_error or 'patch failed'}"
+                        tr("worktree_dialog.status.conflict", detail=detail)
                     )
             except Exception as exc:
-                self.status_label.setText(f"Apply failed: {exc}")
+                self.status_label.setText(tr("worktree_dialog.status.apply_failed", error=exc))
             finally:
                 self._update_action_buttons()
 
@@ -375,9 +387,8 @@ class WorktreesDialog(QDialog):
             return
         answer = QMessageBox.question(
             self,
-            "Delete Worktree",
-            f"Delete isolated worktree '{wt.id}'?\n\n"
-            "Chat history is preserved, but uncommitted files in this worktree will be removed.",
+            tr("worktree_dialog.delete_confirm.title"),
+            tr("worktree_dialog.delete_confirm.body", id=wt.id),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -393,21 +404,20 @@ class WorktreesDialog(QDialog):
                 except Exception as first_exc:
                     force_ans = QMessageBox.question(
                         self,
-                        "Worktree Has Uncommitted Changes",
-                        f"Worktree '{wt.id}' could not be cleanly removed:\n{first_exc}\n\n"
-                        "Force delete anyway?",
+                        tr("worktree_dialog.force_delete.title"),
+                        tr("worktree_dialog.force_delete.body", id=wt.id, error=first_exc),
                         QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                         QMessageBox.StandardButton.No,
                     )
                     if force_ans != QMessageBox.StandardButton.Yes:
-                        self.status_label.setText("Delete cancelled.")
+                        self.status_label.setText(tr("worktree_dialog.status.delete_cancelled"))
                         return
                     await self._on_delete_worktree(str(wt.path), True)
                 self._worktrees = await self._on_refresh()
                 self._render_list()
-                self.status_label.setText(f"Deleted worktree '{wt.id}' (chat history preserved).")
+                self.status_label.setText(tr("worktree_dialog.status.deleted", id=wt.id))
             except Exception as exc:
-                self.status_label.setText(f"Delete failed: {exc}")
+                self.status_label.setText(tr("worktree_dialog.status.delete_failed", error=exc))
             finally:
                 self._update_action_buttons()
 

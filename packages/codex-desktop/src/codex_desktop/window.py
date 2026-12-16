@@ -49,6 +49,14 @@ from codex_core import (
     subprocess_no_window_kwargs,
 )
 from codex_desktop.controller import DesktopBackendController
+from codex_desktop.i18n import (
+    Language,
+    get_language,
+    tr,
+)
+from codex_desktop.i18n import (
+    set_language as set_i18n_language,
+)
 from codex_desktop.state import ProjectWorkspace, ThreadRunState, ThreadUiModel
 from codex_desktop.theme import (
     ThemeName,
@@ -83,11 +91,17 @@ from codex_protocol import (
 
 _T = TypeVar("_T")
 
-_REASONING_LABELS: dict[ReasoningEffort, str] = {
-    ReasoningEffort.LOW: "Low",
-    ReasoningEffort.MEDIUM: "Medium",
-    ReasoningEffort.HIGH: "High",
-    ReasoningEffort.EXTRA_HIGH: "Extra High",
+_REASONING_LABEL_KEYS: dict[ReasoningEffort, str] = {
+    ReasoningEffort.LOW: "reasoning.low",
+    ReasoningEffort.MEDIUM: "reasoning.medium",
+    ReasoningEffort.HIGH: "reasoning.high",
+    ReasoningEffort.EXTRA_HIGH: "reasoning.extra_high",
+}
+_REASONING_CODE_KEYS: dict[ReasoningEffort, str] = {
+    ReasoningEffort.LOW: "reasoning.low_code",
+    ReasoningEffort.MEDIUM: "reasoning.medium_code",
+    ReasoningEffort.HIGH: "reasoning.high_code",
+    ReasoningEffort.EXTRA_HIGH: "reasoning.extra_high_code",
 }
 _ALL_REASONING_EFFORTS: tuple[ReasoningEffort, ...] = (
     ReasoningEffort.LOW,
@@ -102,22 +116,32 @@ _DEFAULT_MODELS: dict[str, str] = {
     "openai": "gpt-4.1",
     "fake": "fake-model",
 }
-_MODES: tuple[tuple[str, WorkMode], ...] = (
-    ("Default", WorkMode.DEFAULT),
-    ("Plan", WorkMode.PLAN),
-    ("Goal", WorkMode.GOAL),
-    ("Long-Horizon", WorkMode.WORKFLOW),
+_MODE_OPTIONS: tuple[tuple[str, WorkMode], ...] = (
+    ("mode.default", WorkMode.DEFAULT),
+    ("mode.plan", WorkMode.PLAN),
+    ("mode.goal", WorkMode.GOAL),
+    ("mode.workflow", WorkMode.WORKFLOW),
 )
 _WORKFLOW_STRATEGY_OPTIONS: tuple[tuple[str, WorkflowContextStrategy], ...] = (
-    ("Continuous (Compaction)", WorkflowContextStrategy.CONTINUOUS),
-    ("Fresh Context (Ralph Loop)", WorkflowContextStrategy.RALPH_LOOP),
-    ("Supervisor + Ralph Workers", WorkflowContextStrategy.HIERARCHICAL_SUPERVISOR),
+    ("workflow.strategy.continuous", WorkflowContextStrategy.CONTINUOUS),
+    ("workflow.strategy.ralph_loop", WorkflowContextStrategy.RALPH_LOOP),
+    ("workflow.strategy.hierarchical_supervisor", WorkflowContextStrategy.HIERARCHICAL_SUPERVISOR),
 )
 _SUPERVISOR_FIX_POLICY_OPTIONS: tuple[tuple[str, SupervisorFixPolicy], ...] = (
-    ("Delegate fresh worker", SupervisorFixPolicy.DELEGATE_FRESH_WORKER),
-    ("Supervisor fixes", SupervisorFixPolicy.SUPERVISOR_FIXES),
-    ("Hybrid", SupervisorFixPolicy.HYBRID),
+    ("workflow.fix_policy.delegate_fresh_worker", SupervisorFixPolicy.DELEGATE_FRESH_WORKER),
+    ("workflow.fix_policy.supervisor_fixes", SupervisorFixPolicy.SUPERVISOR_FIXES),
+    ("workflow.fix_policy.hybrid", SupervisorFixPolicy.HYBRID),
 )
+
+
+def _reasoning_label(effort: ReasoningEffort) -> str:
+    key = _REASONING_LABEL_KEYS.get(effort)
+    return tr(key) if key is not None else effort.value
+
+
+def _reasoning_code(effort: ReasoningEffort) -> str:
+    key = _REASONING_CODE_KEYS.get(effort)
+    return tr(key) if key is not None else effort.value
 _MISSION_AUTO_FOCUS_PHASES: frozenset[WorkflowPhase] = frozenset(
     {
         WorkflowPhase.PLANNING,
@@ -186,7 +210,6 @@ class CodexMainWindow(QMainWindow):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Codex Desktop")
         self.resize(1360, 860)
 
         self._default_cwd = str(Path(cwd).expanduser().resolve()) if cwd else str(Path.cwd())
@@ -226,6 +249,8 @@ class CodexMainWindow(QMainWindow):
             )
 
         cfg = self._controller.config
+        self._current_language: Language = set_i18n_language(cfg.ui_language)
+        self.setWindowTitle(tr("window.title"))
         resolved_provider = provider if provider is not None else cfg.model_provider
         prov_cfg = cfg.model_providers.get(resolved_provider)
         if model is not None:
@@ -361,6 +386,10 @@ class CodexMainWindow(QMainWindow):
     def current_theme(self) -> ThemeName:
         return self._current_theme
 
+    @property
+    def current_language(self) -> Language:
+        return self._current_language
+
     def _build_ui(self, *, provider: str, model: str | None) -> None:
         central = QWidget(self)
         root_layout = QVBoxLayout(central)
@@ -374,23 +403,24 @@ class CodexMainWindow(QMainWindow):
         top_layout.setContentsMargins(10, 6, 10, 6)
         top_layout.setSpacing(10)
 
-        top_layout.addWidget(QLabel("Mode:", top_bar))
+        self._mode_label = QLabel(tr("mode.label"), top_bar)
+        top_layout.addWidget(self._mode_label)
         self._mode_combo = QComboBox(top_bar)
         self._mode_combo.setObjectName("modeCombo")
-        for label, mode_val in _MODES:
-            self._mode_combo.addItem(label, mode_val.value)
+        for key, mode_val in _MODE_OPTIONS:
+            self._mode_combo.addItem(tr(key), mode_val.value)
         top_layout.addWidget(self._mode_combo)
 
         top_layout.addStretch(1)
 
-        self._settings_button = QPushButton("⚙ Settings", top_bar)
+        self._settings_button = QPushButton(tr("window.settings_btn"), top_bar)
         self._settings_button.setObjectName("settingsButton")
-        self._settings_button.setToolTip("Configure API providers, keys, and defaults (Ctrl+,)")
+        self._settings_button.setToolTip(tr("window.settings_tooltip"))
         top_layout.addWidget(self._settings_button)
 
         self._settings_shortcut = QShortcut(QKeySequence("Ctrl+,"), self)
 
-        self._theme_button = QPushButton("Theme: Dark", top_bar)
+        self._theme_button = QPushButton(tr("window.theme_dark"), top_bar)
         self._theme_button.setObjectName("themeToggleButton")
         top_layout.addWidget(self._theme_button)
 
@@ -404,31 +434,31 @@ class CodexMainWindow(QMainWindow):
         wf_layout.setContentsMargins(10, 4, 10, 4)
         wf_layout.setSpacing(8)
 
-        self._wf_strategy_label = QLabel("Strategy:", self._workflow_bar)
+        self._wf_strategy_label = QLabel(tr("window.wf.strategy_label"), self._workflow_bar)
         wf_layout.addWidget(self._wf_strategy_label)
         self._workflow_strategy_combo = QComboBox(self._workflow_bar)
         self._workflow_strategy_combo.setObjectName("workflowStrategyCombo")
-        for label, strat_val in _WORKFLOW_STRATEGY_OPTIONS:
-            self._workflow_strategy_combo.addItem(label, strat_val.value)
+        for key, strat_val in _WORKFLOW_STRATEGY_OPTIONS:
+            self._workflow_strategy_combo.addItem(tr(key), strat_val.value)
         wf_layout.addWidget(self._workflow_strategy_combo)
 
-        self._wf_fix_policy_label = QLabel("Fix Policy:", self._workflow_bar)
+        self._wf_fix_policy_label = QLabel(tr("window.wf.fix_policy_label"), self._workflow_bar)
         wf_layout.addWidget(self._wf_fix_policy_label)
         self._workflow_fix_policy_combo = QComboBox(self._workflow_bar)
         self._workflow_fix_policy_combo.setObjectName("workflowFixPolicyCombo")
-        for label, policy_val in _SUPERVISOR_FIX_POLICY_OPTIONS:
-            self._workflow_fix_policy_combo.addItem(label, policy_val.value)
+        for key, policy_val in _SUPERVISOR_FIX_POLICY_OPTIONS:
+            self._workflow_fix_policy_combo.addItem(tr(key), policy_val.value)
         wf_layout.addWidget(self._workflow_fix_policy_combo)
 
-        self._verify_cmd_label = QLabel("Verify cmd:", self._workflow_bar)
+        self._verify_cmd_label = QLabel(tr("window.wf.verify_cmd_label"), self._workflow_bar)
         wf_layout.addWidget(self._verify_cmd_label)
         self._verify_cmd_input = QLineEdit(self._workflow_bar)
         self._verify_cmd_input.setObjectName("verifyCmdInput")
-        self._verify_cmd_input.setPlaceholderText("Optional shell check (e.g. pytest -q)")
+        self._verify_cmd_input.setPlaceholderText(tr("window.wf.verify_cmd_placeholder"))
         self._verify_cmd_input.setMinimumWidth(150)
         wf_layout.addWidget(self._verify_cmd_input, stretch=1)
 
-        self._goal_rounds_label = QLabel("Max rounds:", self._workflow_bar)
+        self._goal_rounds_label = QLabel(tr("window.wf.max_rounds_label"), self._workflow_bar)
         wf_layout.addWidget(self._goal_rounds_label)
         self._goal_rounds_spin = QSpinBox(self._workflow_bar)
         self._goal_rounds_spin.setObjectName("goalRoundsSpin")
@@ -436,28 +466,26 @@ class CodexMainWindow(QMainWindow):
         self._goal_rounds_spin.setValue(3)
         wf_layout.addWidget(self._goal_rounds_spin)
 
-        self._wf_plan_gate_check = QCheckBox("Plan Gate", self._workflow_bar)
-        self._wf_plan_gate_check.setToolTip("Require explicit plan approval before execution")
+        self._wf_plan_gate_check = QCheckBox(tr("window.wf.plan_gate"), self._workflow_bar)
+        self._wf_plan_gate_check.setToolTip(tr("window.wf.plan_gate_tooltip"))
         wf_layout.addWidget(self._wf_plan_gate_check)
 
-        self._wf_worktree_check = QCheckBox("Worktree", self._workflow_bar)
-        self._wf_worktree_check.setToolTip(
-            "Run autonomous workflow inside an isolated Git worktree"
-        )
+        self._wf_worktree_check = QCheckBox(tr("window.wf.worktree"), self._workflow_bar)
+        self._wf_worktree_check.setToolTip(tr("window.wf.worktree_tooltip"))
         wf_layout.addWidget(self._wf_worktree_check)
 
-        self._wf_visual_qa_check = QCheckBox("Visual QA", self._workflow_bar)
-        self._wf_visual_qa_check.setToolTip("Enable visual verification checks when available")
+        self._wf_visual_qa_check = QCheckBox(tr("window.wf.visual_qa"), self._workflow_bar)
+        self._wf_visual_qa_check.setToolTip(tr("window.wf.visual_qa_tooltip"))
         wf_layout.addWidget(self._wf_visual_qa_check)
 
-        self._wf_queues_btn = QPushButton("⚙ Queues...", self._workflow_bar)
+        self._wf_queues_btn = QPushButton(tr("window.wf.queues_btn"), self._workflow_bar)
         self._wf_queues_btn.setObjectName("secondaryButton")
-        self._wf_queues_btn.setToolTip("Configure workflow failover model queues & budgets")
+        self._wf_queues_btn.setToolTip(tr("window.wf.queues_tooltip"))
         wf_layout.addWidget(self._wf_queues_btn)
 
-        self._wf_attach_ref_btn = QPushButton("+ Ref", self._workflow_bar)
+        self._wf_attach_ref_btn = QPushButton(tr("window.wf.attach_ref_btn"), self._workflow_bar)
         self._wf_attach_ref_btn.setObjectName("secondaryButton")
-        self._wf_attach_ref_btn.setToolTip("Attach a reference file into REFERENCES/")
+        self._wf_attach_ref_btn.setToolTip(tr("window.wf.attach_ref_tooltip"))
         wf_layout.addWidget(self._wf_attach_ref_btn)
 
         self._sync_workflow_bar_from_config(self._controller.config)
@@ -476,13 +504,13 @@ class CodexMainWindow(QMainWindow):
             self._right_tabs,
             theme=self._current_theme,
         )
-        self._right_tabs.addTab(self._diff_viewer, "Diff")
-        self._right_tabs.addTab(self._mission_inspector, "Mission")
+        self._right_tabs.addTab(self._diff_viewer, tr("window.tab.diff"))
+        self._right_tabs.addTab(self._mission_inspector, tr("window.tab.mission"))
 
         # Chat-scoped Provider + Cascading Model/Reasoning selector inside the chat composer
         self._provider_combo = QComboBox(self._chat_panel)
         self._provider_combo.setObjectName("providerCombo")
-        self._provider_combo.setToolTip("Provider pinned to this chat")
+        self._provider_combo.setToolTip(tr("window.provider_tooltip"))
         self._populate_provider_combo(select_provider=provider)
 
         self._model_picker_button = QToolButton(self._chat_panel)
@@ -530,7 +558,7 @@ class CodexMainWindow(QMainWindow):
         status_bar = QStatusBar(self)
         self.setStatusBar(status_bar)
 
-        self._status_message = QLabel("Ready", status_bar)
+        self._status_message = QLabel(tr("window.status.ready"), status_bar)
         status_bar.addWidget(self._status_message, stretch=1)
 
         self._context_progress = QProgressBar(status_bar)
@@ -538,14 +566,17 @@ class CodexMainWindow(QMainWindow):
         self._context_progress.setRange(0, 100)
         self._context_progress.setValue(0)
         self._context_progress.setFixedWidth(150)
-        self._context_progress.setFormat("Context: %p%")
+        self._context_progress.setFormat(tr("window.status.context_format"))
         status_bar.addPermanentWidget(self._context_progress)
 
         ctx_window = self._controller.config.effective_context_window(provider, resolved_model)
-        self._token_label = QPushButton(f"0 / {ctx_window:,} tokens", status_bar)
+        self._token_label = QPushButton(
+            tr("window.status.tokens_count", used=0, window=ctx_window),
+            status_bar,
+        )
         self._token_label.setObjectName("statusTokenButton")
         self._token_label.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._token_label.setToolTip("Click to configure Context Window & Auto-compact settings")
+        self._token_label.setToolTip(tr("window.status.tokens_tooltip_default"))
         self._token_label.clicked.connect(
             lambda _checked=False: self.open_settings_dialog(initial_tab=1)
         )
@@ -658,17 +689,20 @@ class CodexMainWindow(QMainWindow):
         )
         effort = self.selected_reasoning_effort()
         if effort is not None:
-            effort_text = _REASONING_LABELS.get(effort, effort.value)
+            effort_text = _reasoning_label(effort)
             self._model_picker_button.setText(f"{label}  ·  {effort_text}")
         else:
             self._model_picker_button.setText(label)
         ctx_window = cfg.effective_context_window(prov_id, model_id)
+        reasoning_text = _reasoning_code(effort) if effort is not None else tr("reasoning.off")
         self._model_picker_button.setToolTip(
-            f"Provider: {prov_id}\n"
-            f"Model: {model_id}\n"
-            f"Context window: {ctx_window:,} tokens\n"
-            f"Reasoning: {effort.value if effort is not None else 'off'}\n"
-            "Click to switch provider, model, or reasoning mode"
+            tr(
+                "window.model_picker_tooltip",
+                provider=prov_id,
+                model=model_id,
+                ctx_window=ctx_window,
+                reasoning=reasoning_text,
+            )
         )
 
     def _add_model_menu_entry(
@@ -701,9 +735,9 @@ class CodexMainWindow(QMainWindow):
             submenu = parent_menu.addMenu(f"{prefix}{base_name}{ctx_suffix}")
             self._model_submenus.append(submenu)
             for effort in efforts:
-                effort_label = _REASONING_LABELS.get(effort, effort.value)
+                effort_label = _reasoning_label(effort)
                 if effort == default_effort:
-                    effort_label = f"{effort_label} (default)"
+                    effort_label = tr("reasoning.default_suffix", effort=effort_label)
                 act = submenu.addAction(effort_label)
                 act.setCheckable(True)
                 act.setChecked(is_active and cur_effort == effort)
@@ -716,7 +750,8 @@ class CodexMainWindow(QMainWindow):
                     )
                 )
         else:
-            act = parent_menu.addAction(f"{prefix}{base_name}{ctx_suffix} · no reasoning")
+            no_reasoning = tr("reasoning.no_reasoning")
+            act = parent_menu.addAction(f"{prefix}{base_name}{ctx_suffix} · {no_reasoning}")
             act.setCheckable(True)
             act.setChecked(is_active)
             act.triggered.connect(
@@ -798,7 +833,9 @@ class CodexMainWindow(QMainWindow):
         ]
         if other_providers:
             self._model_picker_menu.addSeparator()
-            other_hdr = self._model_picker_menu.addAction("Other Providers")
+            other_hdr = self._model_picker_menu.addAction(
+                tr("window.model_menu.other_providers")
+            )
             other_hdr.setEnabled(False)
             for other_pid, other_cfg in other_providers:
                 prov_submenu = self._model_picker_menu.addMenu(
@@ -831,9 +868,11 @@ class CodexMainWindow(QMainWindow):
                     )
 
         self._model_picker_menu.addSeparator()
-        custom_act = self._model_picker_menu.addAction("Custom model ID...")
+        custom_act = self._model_picker_menu.addAction(tr("window.model_menu.custom_model"))
         custom_act.triggered.connect(lambda _checked=False: self._prompt_custom_model())
-        configure_act = self._model_picker_menu.addAction("Configure provider models...")
+        configure_act = self._model_picker_menu.addAction(
+            tr("window.model_menu.configure_models")
+        )
         configure_act.triggered.connect(
             lambda _checked=False: self.open_settings_dialog(
                 initial_tab=0,
@@ -845,8 +884,8 @@ class CodexMainWindow(QMainWindow):
         current = self.selected_model()
         text, accepted = QInputDialog.getText(
             self,
-            "Custom Model ID",
-            f"Enter model ID for provider '{self.selected_provider()}':",
+            tr("window.custom_model.title"),
+            tr("window.custom_model.prompt", provider=self.selected_provider()),
             text=current,
         )
         cleaned = text.strip()
@@ -915,19 +954,29 @@ class CodexMainWindow(QMainWindow):
                 self._update_context_status(pinned)
         else:
             eff_window = cfg.effective_context_window(cleaned_provider, cleaned_model)
-            self._token_label.setText(f"0 / {eff_window:,} tokens")
+            self._token_label.setText(
+                tr("window.status.tokens_count", used=0, window=eff_window)
+            )
 
         self._refresh_model_picker_label()
         self._rebuild_model_picker_menu()
         effort_tag = (
-            f" ({self._selected_reasoning_effort.value})"
+            f" ({_reasoning_code(self._selected_reasoning_effort)})"
             if self._selected_reasoning_effort is not None
             else ""
         )
-        self._status_message.setText(
-            f"Pinned {cleaned_provider} / {cleaned_model}{effort_tag} to chat"
+        status_key = (
+            "window.status.pinned_model"
             if (pin_to_active_thread and self._active_thread_id is not None)
-            else f"Selected {cleaned_provider} / {cleaned_model}{effort_tag}"
+            else "window.status.selected_model"
+        )
+        self._status_message.setText(
+            tr(
+                status_key,
+                provider=cleaned_provider,
+                model=cleaned_model,
+                effort_tag=effort_tag,
+            )
         )
 
     def _sync_composer_selection_from_thread(self, model: ThreadUiModel) -> None:
@@ -1072,7 +1121,9 @@ class CodexMainWindow(QMainWindow):
         self.setPalette(palette)
         self.setStyleSheet(qss)
         apply_window_titlebar_theme(self, theme)
-        self._theme_button.setText("Theme: Dark" if theme == "dark" else "Theme: Light")
+        self._theme_button.setText(
+            tr("window.theme_dark") if theme == "dark" else tr("window.theme_light")
+        )
         self._sidebar.set_theme_mode(theme)
         self._chat_panel.set_theme_mode(theme)
         self._diff_viewer.set_theme_mode(theme)
@@ -1086,6 +1137,104 @@ class CodexMainWindow(QMainWindow):
     def toggle_theme(self) -> None:
         next_theme: ThemeName = "light" if self._current_theme == "dark" else "dark"
         self.set_theme(next_theme)
+
+    @staticmethod
+    def _retranslate_combo(
+        combo: QComboBox,
+        options: tuple[tuple[str, object], ...],
+    ) -> None:
+        combo.blockSignals(True)
+        try:
+            for idx, (key, _value) in enumerate(options):
+                if idx < combo.count():
+                    combo.setItemText(idx, tr(key))
+        finally:
+            combo.blockSignals(False)
+
+    def set_language(self, lang: Language) -> None:
+        """Switch active UI language and immediately retranslate the entire window."""
+        self._current_language = set_i18n_language(lang)
+        self.retranslate_ui()
+
+    def retranslate_ui(self) -> None:
+        """Refresh all user-facing strings across the window and all child panes."""
+        self.setWindowTitle(tr("window.title"))
+
+        # Top toolbar
+        self._mode_label.setText(tr("mode.label"))
+        self._retranslate_combo(self._mode_combo, _MODE_OPTIONS)
+        self._settings_button.setText(tr("window.settings_btn"))
+        self._settings_button.setToolTip(tr("window.settings_tooltip"))
+        self._theme_button.setText(
+            tr("window.theme_dark") if self._current_theme == "dark" else tr("window.theme_light")
+        )
+
+        # Workflow / Goal quick-config bar (preserving combo selections)
+        self._wf_strategy_label.setText(tr("window.wf.strategy_label"))
+        self._retranslate_combo(self._workflow_strategy_combo, _WORKFLOW_STRATEGY_OPTIONS)
+        self._wf_fix_policy_label.setText(tr("window.wf.fix_policy_label"))
+        self._retranslate_combo(self._workflow_fix_policy_combo, _SUPERVISOR_FIX_POLICY_OPTIONS)
+        self._verify_cmd_label.setText(tr("window.wf.verify_cmd_label"))
+        self._verify_cmd_input.setPlaceholderText(tr("window.wf.verify_cmd_placeholder"))
+        self._goal_rounds_label.setText(tr("window.wf.max_rounds_label"))
+        self._wf_plan_gate_check.setText(tr("window.wf.plan_gate"))
+        self._wf_plan_gate_check.setToolTip(tr("window.wf.plan_gate_tooltip"))
+        self._wf_worktree_check.setText(tr("window.wf.worktree"))
+        self._wf_worktree_check.setToolTip(tr("window.wf.worktree_tooltip"))
+        self._wf_visual_qa_check.setText(tr("window.wf.visual_qa"))
+        self._wf_visual_qa_check.setToolTip(tr("window.wf.visual_qa_tooltip"))
+        self._wf_queues_btn.setText(tr("window.wf.queues_btn"))
+        self._wf_queues_btn.setToolTip(tr("window.wf.queues_tooltip"))
+        self._wf_attach_ref_btn.setText(tr("window.wf.attach_ref_btn"))
+        self._wf_attach_ref_btn.setToolTip(tr("window.wf.attach_ref_tooltip"))
+
+        # Right pane tabs
+        self._right_tabs.setTabText(0, tr("window.tab.diff"))
+        self._right_tabs.setTabText(1, tr("window.tab.mission"))
+
+        # Composer provider & model picker
+        self._provider_combo.setToolTip(tr("window.provider_tooltip"))
+        self._refresh_model_picker_label()
+        self._rebuild_model_picker_menu()
+
+        # Status bar
+        self._context_progress.setFormat(tr("window.status.context_format"))
+        active_model = (
+            self._controller.get_thread_model(self._active_thread_id)
+            if self._active_thread_id is not None
+            else None
+        )
+        if active_model is not None:
+            self._update_context_status(active_model)
+            if active_model.run_state == "idle":
+                self._status_message.setText(
+                    tr(
+                        "window.status.ready_model",
+                        provider=active_model.thread.provider,
+                        model=active_model.thread.model,
+                    )
+                )
+        else:
+            eff_window = self._controller.config.effective_context_window(
+                self.selected_provider(),
+                self.selected_model(),
+            )
+            self._token_label.setText(
+                tr("window.status.tokens_count", used=0, window=eff_window)
+            )
+            self._token_label.setToolTip(tr("window.status.tokens_tooltip_default"))
+            self._context_progress.setToolTip(tr("window.status.tokens_tooltip_default"))
+            if self._status_message.text() in {
+                tr("window.status.ready", lang="en"),
+                tr("window.status.ready", lang="ru"),
+            }:
+                self._status_message.setText(tr("window.status.ready"))
+
+        # Child panes
+        self._sidebar.retranslate_ui()
+        self._chat_panel.retranslate_ui()
+        self._diff_viewer.retranslate_ui()
+        self._mission_inspector.retranslate_ui()
 
     def set_available_models(self, models: list[str]) -> None:
         """Update autocomplete suggestions for ``model_input`` from discovered models."""
@@ -1146,6 +1295,9 @@ class CodexMainWindow(QMainWindow):
         *,
         discovered_models: list[str] | None = None,
     ) -> None:
+        if config.ui_language != get_language() or config.ui_language != self._current_language:
+            self.set_language(config.ui_language)
+
         self._populate_provider_combo(select_provider=config.model_provider)
         if config.model:
             self._model_input.setText(config.model)
@@ -1194,7 +1346,9 @@ class CodexMainWindow(QMainWindow):
                 self.selected_provider(),
                 self.selected_model(),
             )
-            self._token_label.setText(f"0 / {eff_window:,} tokens")
+            self._token_label.setText(
+                tr("window.status.tokens_count", used=0, window=eff_window)
+            )
 
         self._refresh_model_picker_label()
         self._rebuild_model_picker_menu()
@@ -1205,7 +1359,11 @@ class CodexMainWindow(QMainWindow):
         configure_desktop_logging(enabled=config.debug_logging)
 
         self._status_message.setText(
-            f"Settings updated ({config.model_provider} / {config.model})"
+            tr(
+                "window.status.settings_updated",
+                provider=config.model_provider,
+                model=config.model,
+            )
         )
 
     async def apply_settings(
@@ -1277,7 +1435,7 @@ class CodexMainWindow(QMainWindow):
 
     async def start_backend(self) -> None:
         """Start the local backend controller, restore projects, and hydrate saved chats."""
-        self._status_message.setText("Starting backend...")
+        self._status_message.setText(tr("window.status.starting_backend"))
         await self._controller.start()
         self._populate_provider_combo(select_provider=self.selected_provider())
         threads = await self._controller.refresh_threads()
@@ -1307,7 +1465,11 @@ class CodexMainWindow(QMainWindow):
         else:
             self._schedule_git_diff_refresh()
         self._status_message.setText(
-            f"Connected ({self.selected_provider()} / {self.selected_model()})"
+            tr(
+                "window.status.connected",
+                provider=self.selected_provider(),
+                model=self.selected_model(),
+            )
         )
 
     async def shutdown_backend(self) -> None:
@@ -1370,7 +1532,7 @@ class CodexMainWindow(QMainWindow):
             return
         exc = task.exception()
         if exc is not None:
-            self._status_message.setText(f"Error: {exc}")
+            self._status_message.setText(tr("common.error_detail", error=exc))
 
     def _on_provider_changed(self, provider: str) -> None:
         cfg = self._controller.config
@@ -1402,7 +1564,7 @@ class CodexMainWindow(QMainWindow):
 
     def _on_project_added(self, folder: str) -> None:
         workspace = self._controller.add_project(folder)
-        self._activate_project_workspace(workspace, status_prefix="Opened project")
+        self._activate_project_workspace(workspace, status_key="window.status.opened_project")
 
     def _on_project_created(self, name: str, folders: list[str]) -> None:
         if not folders:
@@ -1412,7 +1574,7 @@ class CodexMainWindow(QMainWindow):
             name=name,
             extra_folders=list(folders[1:]),
         )
-        self._activate_project_workspace(workspace, status_prefix="Created project")
+        self._activate_project_workspace(workspace, status_key="window.status.created_project")
 
     def _on_project_updated(self, project_id: str, name: str, folders: list[str]) -> None:
         workspace = self._controller.update_project(project_id, name=name, folders=list(folders))
@@ -1422,8 +1584,18 @@ class CodexMainWindow(QMainWindow):
         self._sidebar.select_project(workspace.id)
         self._chat_panel.set_workspace_cwd(workspace.primary_folder)
         self._refresh_sidebar_threads()
-        folder_note = f" ({len(workspace.folders)} folders)" if len(workspace.folders) > 1 else ""
-        self._status_message.setText(f"Updated project: {workspace.name}{folder_note}")
+        if len(workspace.folders) > 1:
+            self._status_message.setText(
+                tr(
+                    "window.status.updated_project_folders",
+                    name=workspace.name,
+                    count=len(workspace.folders),
+                )
+            )
+        else:
+            self._status_message.setText(
+                tr("window.status.updated_project", name=workspace.name)
+            )
 
     def _on_project_folder_added(self, project_id: str, folder: str) -> None:
         workspace = self._controller.add_project_folder(project_id, folder)
@@ -1433,15 +1605,19 @@ class CodexMainWindow(QMainWindow):
         self._sidebar.select_project(workspace.id)
         self._refresh_sidebar_threads()
         self._status_message.setText(
-            f"Added folder '{Path(folder).name or folder}' to {workspace.name} "
-            f"({len(workspace.folders)} folders)"
+            tr(
+                "window.status.added_folder",
+                folder=Path(folder).name or folder,
+                name=workspace.name,
+                count=len(workspace.folders),
+            )
         )
 
     def _activate_project_workspace(
         self,
         workspace: ProjectWorkspace,
         *,
-        status_prefix: str,
+        status_key: str,
     ) -> None:
         self._sidebar.set_projects(self._controller.list_projects())
         self._sidebar.select_project(workspace.id)
@@ -1456,7 +1632,7 @@ class CodexMainWindow(QMainWindow):
             self._chat_panel.set_activity("idle")
             self._mission_inspector.set_workflow_state(None)
             self._schedule_git_diff_refresh(workspace.primary_folder)
-        self._status_message.setText(f"{status_prefix}: {workspace.name}")
+        self._status_message.setText(tr(status_key, name=workspace.name))
 
     def _on_project_selected(self, folder: str) -> None:
         self._controller.set_selected_project(folder)
@@ -1480,7 +1656,9 @@ class CodexMainWindow(QMainWindow):
         next_cwd = self._sidebar.selected_project_cwd() or self._default_cwd
         self._chat_panel.set_workspace_cwd(next_cwd)
         self._refresh_sidebar_threads()
-        self._status_message.setText(f"Removed project: {Path(folder).name or folder}")
+        self._status_message.setText(
+            tr("window.status.removed_project", name=Path(folder).name or folder)
+        )
 
     def _on_show_all_changed(self, _show_all: bool) -> None:
         self._refresh_sidebar_threads()
@@ -1490,9 +1668,9 @@ class CodexMainWindow(QMainWindow):
         if enabled:
             self._chat_panel.approval_card.clear_request()
         self._status_message.setText(
-            "YOLO auto-approve enabled (all requests auto-approved)"
+            tr("window.status.yolo_enabled")
             if enabled
-            else "Approval prompts enabled"
+            else tr("window.status.approval_prompts_enabled")
         )
 
     def _on_regenerate_requested(self, user_item_id: str, text: str) -> None:
@@ -1500,13 +1678,13 @@ class CodexMainWindow(QMainWindow):
             self._on_prompt_submitted(text, [])
             return
         self._chat_panel.set_running(True)
-        self._chat_panel.set_activity(
-            "running",
-            f"Regenerating ({self.selected_provider()} / {self.selected_model()})...",
+        regen_msg = tr(
+            "window.status.regenerating",
+            provider=self.selected_provider(),
+            model=self.selected_model(),
         )
-        self._status_message.setText(
-            f"Regenerating ({self.selected_provider()} / {self.selected_model()})..."
-        )
+        self._chat_panel.set_activity("running", regen_msg)
+        self._status_message.setText(regen_msg)
         self._schedule_task(self._regenerate_async(self._active_thread_id, user_item_id, text))
 
     def _on_edit_message_requested(self, user_item_id: str, edited_text: str) -> None:
@@ -1514,13 +1692,13 @@ class CodexMainWindow(QMainWindow):
             self._on_prompt_submitted(edited_text, [])
             return
         self._chat_panel.set_running(True)
-        self._chat_panel.set_activity(
-            "running",
-            f"Re-running edited prompt ({self.selected_provider()} / {self.selected_model()})...",
+        rerun_msg = tr(
+            "window.status.rerunning_edited",
+            provider=self.selected_provider(),
+            model=self.selected_model(),
         )
-        self._status_message.setText(
-            f"Re-running edited prompt ({self.selected_provider()} / {self.selected_model()})..."
-        )
+        self._chat_panel.set_activity("running", rerun_msg)
+        self._status_message.setText(rerun_msg)
         self._schedule_task(
             self._regenerate_async(self._active_thread_id, user_item_id, edited_text)
         )
@@ -1539,9 +1717,10 @@ class CodexMainWindow(QMainWindow):
                 reasoning_effort=self.selected_reasoning_effort(),
             )
         except Exception as exc:
+            err_msg = tr("common.error_detail", error=exc)
             self._chat_panel.set_running(False)
-            self._chat_panel.set_activity("error", f"Error: {exc}")
-            self._status_message.setText(f"Error: {exc}")
+            self._chat_panel.set_activity("error", err_msg)
+            self._status_message.setText(err_msg)
             raise
 
     def _on_new_thread_requested(self, cwd: str) -> None:
@@ -1561,7 +1740,9 @@ class CodexMainWindow(QMainWindow):
             self._thread_order.insert(0, model.thread.id)
         self._refresh_sidebar_threads()
         self.select_thread(model.thread.id)
-        self._status_message.setText(f"Created thread {model.thread.id}")
+        self._status_message.setText(
+            tr("window.status.created_thread", thread_id=model.thread.id)
+        )
         return model
 
     def _on_search_changed(self, query: str) -> None:
@@ -1581,14 +1762,24 @@ class CodexMainWindow(QMainWindow):
         if is_resume and self._active_thread_id is None:
             return
         self._chat_panel.set_running(True)
-        action_label = "Resuming session" if is_resume else "Sending prompt"
+        activity_key = (
+            "window.status.resuming_session" if is_resume else "window.status.sending_prompt"
+        )
+        status_key = "window.status.resuming" if is_resume else "window.status.working"
         self._chat_panel.set_activity(
             "running",
-            f"{action_label} ({self.selected_provider()} / {self.selected_model()})...",
+            tr(
+                activity_key,
+                provider=self.selected_provider(),
+                model=self.selected_model(),
+            ),
         )
         self._status_message.setText(
-            f"{'Resuming' if is_resume else 'Working'} "
-            f"({self.selected_provider()} / {self.selected_model()})..."
+            tr(
+                status_key,
+                provider=self.selected_provider(),
+                model=self.selected_model(),
+            )
         )
         self._schedule_task(self._send_prompt_async(text, attachments))
 
@@ -1625,18 +1816,23 @@ class CodexMainWindow(QMainWindow):
                 max_goal_rounds=max_goal_rounds,
                 workflow_config=workflow_config,
             )
-            self._status_message.setText(f"Running turn on {thread_id}...")
+            self._status_message.setText(
+                tr("window.status.running_turn", thread_id=thread_id)
+            )
         except Exception as exc:
+            err_msg = tr("common.error_detail", error=exc)
             self._chat_panel.set_running(False)
-            self._chat_panel.set_activity("error", f"Error: {exc}")
-            self._status_message.setText(f"Error: {exc}")
+            self._chat_panel.set_activity("error", err_msg)
+            self._status_message.setText(err_msg)
             raise
 
     def _on_steer_requested(self, text: str) -> None:
         cleaned = text.strip()
         if self._active_thread_id is None or not cleaned:
             return
-        self._status_message.setText(f"Sending steering instruction: {cleaned[:50]}...")
+        self._status_message.setText(
+            tr("window.status.sending_steer", preview=cleaned[:50])
+        )
         self._schedule_task(self._steer_active_turn_async(self._active_thread_id, cleaned))
 
     async def _steer_active_turn_async(self, thread_id: str, text: str) -> None:
@@ -1644,15 +1840,15 @@ class CodexMainWindow(QMainWindow):
             return
         accepted = await self._controller.steer_active_turn(thread_id, text)
         self._status_message.setText(
-            f"Steered active turn on {thread_id}"
+            tr("window.status.steered", thread_id=thread_id)
             if accepted
-            else f"No active turn to steer on {thread_id}"
+            else tr("window.status.no_active_turn_steer", thread_id=thread_id)
         )
 
     def _on_workflow_plan_approved(self, feedback: str) -> None:
         if self._active_thread_id is None:
             return
-        self._status_message.setText("Approving workflow plan & starting execution...")
+        self._status_message.setText(tr("window.status.approving_plan"))
         self._schedule_task(
             self._approve_workflow_plan_async(
                 self._active_thread_id,
@@ -1664,7 +1860,7 @@ class CodexMainWindow(QMainWindow):
     def _on_workflow_plan_revise_requested(self, feedback: str) -> None:
         if self._active_thread_id is None:
             return
-        self._status_message.setText("Requesting workflow plan revision...")
+        self._status_message.setText(tr("window.status.revising_plan"))
         self._schedule_task(
             self._approve_workflow_plan_async(
                 self._active_thread_id,
@@ -1691,43 +1887,51 @@ class CodexMainWindow(QMainWindow):
     def _on_workflow_pause_requested(self) -> None:
         if self._active_thread_id is None:
             return
-        self._status_message.setText("Pausing workflow...")
+        self._status_message.setText(tr("window.status.pausing_workflow"))
         self._schedule_task(self._pause_workflow_async(self._active_thread_id))
 
     async def _pause_workflow_async(self, thread_id: str) -> None:
         if not self._controller.is_started:
             return
         await self._controller.pause_workflow(thread_id)
-        self._status_message.setText(f"Workflow paused ({thread_id})")
+        self._status_message.setText(
+            tr("window.status.workflow_paused", thread_id=thread_id)
+        )
 
     def _on_workflow_resume_requested(self) -> None:
         if self._active_thread_id is None:
             return
-        self._status_message.setText("Resuming workflow...")
+        self._status_message.setText(tr("window.status.resuming_workflow"))
         self._schedule_task(self._resume_workflow_async(self._active_thread_id))
 
     async def _resume_workflow_async(self, thread_id: str) -> None:
         if not self._controller.is_started:
             return
         await self._controller.resume_workflow(thread_id)
-        self._status_message.setText(f"Workflow resumed ({thread_id})")
+        self._status_message.setText(
+            tr("window.status.workflow_resumed", thread_id=thread_id)
+        )
 
     def _on_workflow_cancel_requested(self) -> None:
         if self._active_thread_id is None:
             return
-        self._status_message.setText("Cancelling workflow...")
+        self._status_message.setText(tr("window.status.cancelling_workflow"))
         self._schedule_task(self._cancel_workflow_async(self._active_thread_id))
 
     async def _cancel_workflow_async(self, thread_id: str) -> None:
         if not self._controller.is_started:
             return
         await self._controller.cancel_workflow(thread_id)
-        self._status_message.setText(f"Workflow cancelled ({thread_id})")
+        self._status_message.setText(
+            tr("window.status.workflow_cancelled", thread_id=thread_id)
+        )
 
     def _on_workflow_rollback_requested(self, checkpoint_id: str) -> None:
         if self._active_thread_id is None or not checkpoint_id:
             return
-        self._status_message.setText(f"Rolling back workflow to {checkpoint_id}...")
+        self._status_message.setText(
+            tr("window.status.rolling_back", checkpoint_id=checkpoint_id)
+        )
         self._schedule_task(
             self._rollback_workflow_async(self._active_thread_id, checkpoint_id)
         )
@@ -1737,22 +1941,28 @@ class CodexMainWindow(QMainWindow):
             return
         restored, _state = await self._controller.rollback_workflow(thread_id, checkpoint_id)
         if restored:
-            self._status_message.setText(f"Rolled back workspace to checkpoint {checkpoint_id}")
+            self._status_message.setText(
+                tr("window.status.rolled_back", checkpoint_id=checkpoint_id)
+            )
             self._schedule_git_diff_refresh()
         else:
-            self._status_message.setText(f"Rollback failed for checkpoint {checkpoint_id}")
+            self._status_message.setText(
+                tr("window.status.rollback_failed", checkpoint_id=checkpoint_id)
+            )
 
     def _on_attach_workflow_reference(self) -> None:
         start_dir = self._active_workspace_cwd()
         file_path, _ = QFileDialog.getOpenFileName(
             self,
-            "Attach Workflow Reference",
+            tr("window.attach_ref.title"),
             start_dir,
-            "All Files (*)",
+            tr("common.all_files_filter"),
         )
         if not file_path:
             return
-        self._status_message.setText(f"Attaching reference: {Path(file_path).name}...")
+        self._status_message.setText(
+            tr("window.status.attaching_ref", name=Path(file_path).name)
+        )
         self._schedule_task(self._attach_workflow_reference_async(file_path))
 
     async def _attach_workflow_reference_async(self, file_path: str) -> None:
@@ -1767,12 +1977,14 @@ class CodexMainWindow(QMainWindow):
             thread_id,
             file_path,
         )
-        self._status_message.setText(f"Attached reference: {Path(attached_path).name}")
+        self._status_message.setText(
+            tr("window.status.attached_ref", name=Path(attached_path).name)
+        )
 
     def _on_interrupt_requested(self) -> None:
         if self._active_thread_id is None:
             return
-        self._status_message.setText("Stopping agent...")
+        self._status_message.setText(tr("window.status.stopping_agent"))
         self._schedule_task(self._interrupt_async(self._active_thread_id))
 
     async def _interrupt_async(self, thread_id: str) -> None:
@@ -1782,7 +1994,9 @@ class CodexMainWindow(QMainWindow):
         self._chat_panel.set_running(False)
         self._chat_panel.set_activity("idle")
         self._status_message.setText(
-            f"Interrupted {thread_id}" if interrupted else f"Ready ({thread_id})"
+            tr("window.status.interrupted", thread_id=thread_id)
+            if interrupted
+            else tr("window.status.ready_thread", thread_id=thread_id)
         )
 
     def _on_approval_decided(self, request_id: str, decision_value: str) -> None:
@@ -1798,7 +2012,13 @@ class CodexMainWindow(QMainWindow):
             decision,
         )
         if resolved:
-            self._status_message.setText(f"Approval {request_id}: {decision.value}")
+            self._status_message.setText(
+                tr(
+                    "window.status.approval_resolved",
+                    request_id=request_id,
+                    decision=decision.value,
+                )
+            )
 
     def _on_fork_thread_requested(
         self,
@@ -1839,12 +2059,15 @@ class CodexMainWindow(QMainWindow):
             return
         repo_root = self._controller.resolve_thread_project_root(source.thread)
         is_git = await self._controller.is_git_repo(repo_root)
-        default_title = f"{source.thread.title or 'Chat'} (fork)"
+        default_title = tr(
+            "window.fork.default_title",
+            title=source.thread.title or tr("window.fork.chat_fallback"),
+        )
         cutoff_label: str | None = None
         if after_item_id:
-            cutoff_label = f"Up to selected response ({after_item_id})"
+            cutoff_label = tr("window.fork.cutoff_after", item_id=after_item_id)
         elif before_item_id:
-            cutoff_label = f"Before selected message ({before_item_id})"
+            cutoff_label = tr("window.fork.cutoff_before", item_id=before_item_id)
         dialog = ForkSessionDialog(
             default_title=default_title,
             is_git_repo=is_git,
@@ -1857,9 +2080,9 @@ class CodexMainWindow(QMainWindow):
 
         use_wt = dialog.use_new_worktree()
         self._status_message.setText(
-            "Creating isolated Git worktree & forking session..."
+            tr("window.status.forking_worktree")
             if use_wt
-            else "Forking session..."
+            else tr("window.status.forking")
         )
         try:
             forked_model, wt = await self._controller.fork_thread(
@@ -1874,8 +2097,8 @@ class CodexMainWindow(QMainWindow):
                 model=self.selected_model(),
             )
         except Exception as exc:
-            self._status_message.setText(f"Fork failed: {exc}")
-            QMessageBox.warning(self, "Fork Session Failed", str(exc))
+            self._status_message.setText(tr("window.status.fork_failed", error=exc))
+            QMessageBox.warning(self, tr("window.fork.failed_title"), str(exc))
             return
 
         if forked_model.thread.id not in self._thread_order:
@@ -1884,10 +2107,16 @@ class CodexMainWindow(QMainWindow):
         self.select_thread(forked_model.thread.id)
         if wt is not None:
             self._status_message.setText(
-                f"Forked '{forked_model.thread.title}' into worktree '{wt.id}'"
+                tr(
+                    "window.status.forked_worktree",
+                    title=forked_model.thread.title,
+                    worktree_id=wt.id,
+                )
             )
         else:
-            self._status_message.setText(f"Forked session: {forked_model.thread.title}")
+            self._status_message.setText(
+                tr("window.status.forked", title=forked_model.thread.title)
+            )
 
     def _on_parent_thread_clicked(self, parent_thread_id: str) -> None:
         if self._controller.get_thread_model(parent_thread_id) is not None:
@@ -1902,16 +2131,15 @@ class CodexMainWindow(QMainWindow):
         if not await self._controller.is_git_repo(project_cwd):
             QMessageBox.information(
                 self,
-                "Git Repository Required",
-                f"The selected folder is not a Git repository:\n{project_cwd}\n\n"
-                "Initialize Git (`git init` + initial commit) to use isolated worktrees.",
+                tr("window.worktree.git_required_title"),
+                tr("window.worktree.git_required_body", cwd=project_cwd),
             )
             return
 
         try:
             worktrees = await self._controller.list_worktrees(project_cwd)
         except Exception as exc:
-            QMessageBox.warning(self, "Worktrees Error", str(exc))
+            QMessageBox.warning(self, tr("window.worktree.error_title"), str(exc))
             return
 
         titles = {
@@ -1932,7 +2160,9 @@ class CodexMainWindow(QMainWindow):
                 self._thread_order.insert(0, model_obj.thread.id)
             self._refresh_sidebar_threads()
             self.select_thread(model_obj.thread.id)
-            self._status_message.setText(f"Created isolated worktree chat: {wt.id}")
+            self._status_message.setText(
+                tr("window.status.created_worktree_chat", worktree_id=wt.id)
+            )
 
         dialog = WorktreesDialog(
             repo_cwd=project_cwd,
@@ -1955,39 +2185,45 @@ class CodexMainWindow(QMainWindow):
         self._schedule_task(self._apply_worktree_async(worktree_path))
 
     async def _apply_worktree_async(self, worktree_path: str) -> None:
-        self._status_message.setText("Applying worktree changes to main repository...")
+        self._status_message.setText(tr("window.status.applying_worktree"))
         try:
             res = await self._controller.handoff_worktree_to_main(worktree_path)
         except Exception as exc:
-            self._status_message.setText(f"Apply failed: {exc}")
-            QMessageBox.warning(self, "Apply Worktree Failed", str(exc))
+            self._status_message.setText(tr("window.status.apply_failed", error=exc))
+            QMessageBox.warning(self, tr("window.worktree.apply_failed_title"), str(exc))
             return
 
         if res.applied:
             if res.changed_files:
                 summary = "\n".join(f"• {f}" for f in res.changed_files[:20])
                 self._status_message.setText(
-                    f"Applied {len(res.changed_files)} file(s) from worktree to main"
+                    tr("window.status.applied_files", count=len(res.changed_files))
                 )
                 QMessageBox.information(
                     self,
-                    "Changes Applied to Main",
-                    f"Applied {len(res.changed_files)} file(s) cleanly:\n\n{summary}",
+                    tr("window.worktree.applied_title"),
+                    tr(
+                        "window.worktree.applied_body",
+                        count=len(res.changed_files),
+                        summary=summary,
+                    ),
                 )
             else:
-                self._status_message.setText("Worktree has no uncommitted changes to apply.")
+                self._status_message.setText(tr("window.status.no_worktree_changes"))
                 QMessageBox.information(
                     self,
-                    "No Changes",
-                    "This isolated worktree has no uncommitted changes relative to its base HEAD.",
+                    tr("window.worktree.no_changes_title"),
+                    tr("window.worktree.no_changes_body"),
                 )
         else:
-            self._status_message.setText("Worktree apply conflict — main repo untouched.")
+            self._status_message.setText(tr("window.status.worktree_conflict"))
             QMessageBox.warning(
                 self,
-                "Merge / Apply Conflict",
-                f"Could not apply worktree changes cleanly (main repo was NOT modified):\n\n"
-                f"{res.conflict_error or 'git apply --check failed'}",
+                tr("window.worktree.conflict_title"),
+                tr(
+                    "window.worktree.conflict_body",
+                    detail=res.conflict_error or tr("window.worktree.conflict_default"),
+                ),
             )
 
     def _on_backend_state_changed(self, thread_id: str) -> None:
@@ -2005,13 +2241,19 @@ class CodexMainWindow(QMainWindow):
                     self._status_message.setText(model.activity_text)
                 elif model.run_state == "needs_approval":
                     self._status_message.setText(
-                        model.activity_text or "Waiting for your approval..."
+                        model.activity_text or tr("window.status.waiting_approval")
                     )
                 elif model.run_state == "error" and model.last_error:
-                    self._status_message.setText(f"Error: {model.last_error}")
+                    self._status_message.setText(
+                        tr("common.error_detail", error=model.last_error)
+                    )
                 elif model.run_state == "idle":
                     self._status_message.setText(
-                        f"Ready ({model.thread.provider} / {model.thread.model})"
+                        tr(
+                            "window.status.ready_model",
+                            provider=model.thread.provider,
+                            model=model.thread.model,
+                        )
                     )
                     self._schedule_git_diff_refresh(
                         model.thread.worktree_path or model.thread.cwd
@@ -2063,7 +2305,10 @@ class CodexMainWindow(QMainWindow):
         try:
             git_files = await read_workspace_git_files(cwd)
         except Exception as exc:
-            self._diff_viewer.set_commit_status(f"Git status error: {exc}", is_error=True)
+            self._diff_viewer.set_commit_status(
+                tr("window.git.status_error", error=exc),
+                is_error=True,
+            )
             return
 
         # Determine active branch name for the commit block caption.
@@ -2141,9 +2386,15 @@ class CodexMainWindow(QMainWindow):
 
         self._diff_viewer.set_commit_generating(
             True,
-            status_text=f"Generating commit message ({provider_id} / {model_name})...",
+            status_text=tr(
+                "window.commit.generating_detail",
+                provider=provider_id,
+                model=model_name,
+            ),
         )
-        self._status_message.setText(f"Generating commit message ({model_name})...")
+        self._status_message.setText(
+            tr("window.commit.generating_short", model=model_name)
+        )
         try:
             provider = create_provider(provider_id, cfg)
             msg = await generate_commit_message(
@@ -2154,13 +2405,19 @@ class CodexMainWindow(QMainWindow):
             )
         except Exception as exc:
             self._diff_viewer.set_commit_generating(False)
-            self._diff_viewer.set_commit_status(f"Error: {exc}", is_error=True)
-            self._status_message.setText(f"Commit message error: {exc}")
+            self._diff_viewer.set_commit_status(
+                tr("common.error_detail", error=exc),
+                is_error=True,
+            )
+            self._status_message.setText(tr("window.commit.error", error=exc))
             return
 
         self._diff_viewer.set_commit_message(msg.summary, msg.description)
-        self._diff_viewer.set_commit_generating(False, status_text="Commit message ready.")
-        self._status_message.setText("Generated AI commit message.")
+        self._diff_viewer.set_commit_generating(
+            False,
+            status_text=tr("window.commit.ready"),
+        )
+        self._status_message.setText(tr("window.commit.generated"))
 
     def _on_commit_requested(self, summary: str, description: str) -> None:
         self._schedule_task(self._commit_changes_async(summary, description))
@@ -2168,17 +2425,19 @@ class CodexMainWindow(QMainWindow):
     async def _commit_changes_async(self, summary: str, description: str) -> None:
         cwd = self._active_workspace_cwd()
         combined = f"{summary}\n\n{description}" if description.strip() else summary
-        self._diff_viewer.set_commit_status("Committing changes...")
+        self._diff_viewer.set_commit_status(tr("window.commit.committing"))
         try:
             short_sha, subject = await create_git_commit(cwd, combined)
         except Exception as exc:
-            self._diff_viewer.set_commit_status(f"Commit failed: {exc}", is_error=True)
-            self._status_message.setText(f"Commit failed: {exc}")
+            fail_msg = tr("window.commit.failed", error=exc)
+            self._diff_viewer.set_commit_status(fail_msg, is_error=True)
+            self._status_message.setText(fail_msg)
             return
 
         self._diff_viewer.clear_commit_inputs()
-        self._diff_viewer.set_commit_status(f"Committed {short_sha}: {subject}")
-        self._status_message.setText(f"Committed {short_sha}: {subject}")
+        committed_msg = tr("window.commit.committed", sha=short_sha, subject=subject)
+        self._diff_viewer.set_commit_status(committed_msg)
+        self._status_message.setText(committed_msg)
         if self._active_thread_id is not None:
             model = self._controller.get_thread_model(self._active_thread_id)
             if model is not None:
@@ -2202,7 +2461,9 @@ class CodexMainWindow(QMainWindow):
         self._refresh_sidebar_threads()
         if event.thread_id == self._active_thread_id:
             self._chat_panel.show_approval(event)
-            self._status_message.setText(f"Approval required: {event.summary}")
+            self._status_message.setText(
+                tr("window.status.approval_required", summary=event.summary)
+            )
 
     def _on_backend_approval_resolved(self, thread_id: str, request_id: str) -> None:
         self._refresh_sidebar_threads()
@@ -2257,16 +2518,21 @@ class CodexMainWindow(QMainWindow):
         self._context_progress.setValue(max(0, min(100, pct)))
         used = model.active_context_tokens
         window = model.context_window
-        self._token_label.setText(f"{used:,} / {window:,} tokens")
+        self._token_label.setText(
+            tr("window.status.tokens_count", used=used, window=window)
+        )
         compact_ratio = self._controller.config.compact_threshold_ratio
         compact_pct = round(compact_ratio * 100)
         compact_tokens = int(window * compact_ratio)
-        tooltip = (
-            f"Current context window: {used:,} / {window:,} tokens ({pct}%)\n"
-            f"Auto-compact triggers at: {compact_pct}% ({compact_tokens:,} tokens)\n"
-            f"Session total billed: {model.usage.input_tokens:,} in / "
-            f"{model.usage.output_tokens:,} out\n"
-            "Click to configure Context Window & Auto-compact"
+        tooltip = tr(
+            "window.status.tokens_tooltip_detail",
+            used=used,
+            window=window,
+            pct=pct,
+            compact_pct=compact_pct,
+            compact_tokens=compact_tokens,
+            in_tokens=model.usage.input_tokens,
+            out_tokens=model.usage.output_tokens,
         )
         self._token_label.setToolTip(tooltip)
         self._context_progress.setToolTip(tooltip)

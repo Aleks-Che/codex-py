@@ -51,6 +51,7 @@ from codex_core import (
     count_diff_line_stats,
     parse_diff_lines,
 )
+from codex_desktop.i18n import tr
 from codex_desktop.theme import THEME_PALETTES, ThemeName
 from codex_protocol import FileChangeEntry
 
@@ -662,6 +663,8 @@ class NativeDiffPanelWidget(QWidget):
         self._view_mode: DiffViewMode = DiffViewMode.FULL_DOCUMENT
         self._git_available: bool = False
         self._commit_busy: bool = False
+        self._commit_status_is_default: bool = False
+        self._override_file_count: int | None = None
         self._spinner_angle: int = 0
 
         root_layout = QVBoxLayout(self)
@@ -673,14 +676,14 @@ class NativeDiffPanelWidget(QWidget):
         header_row.setContentsMargins(0, 0, 0, 0)
         header_row.setSpacing(6)
 
-        self._header_label = QLabel("Changed Files (0)", self)
+        self._header_label = QLabel(tr("diff.header", count=0), self)
         self._header_label.setObjectName("panelTitle")
         header_row.addWidget(self._header_label)
 
         self._total_stats_label = QLabel("", self)
         self._total_stats_label.setObjectName("diffTotalStats")
         self._total_stats_label.setTextFormat(Qt.TextFormat.RichText)
-        self._total_stats_label.setToolTip("Total lines added and removed across all changed files")
+        self._total_stats_label.setToolTip(tr("diff.total_stats_tooltip"))
         self._total_stats_label.hide()
         header_row.addWidget(self._total_stats_label)
 
@@ -689,15 +692,13 @@ class NativeDiffPanelWidget(QWidget):
         self._refresh_button = QPushButton("↻", self)
         self._refresh_button.setObjectName("projectActionButton")
         self._refresh_button.setFixedWidth(26)
-        self._refresh_button.setToolTip("Refresh changed files from Git")
+        self._refresh_button.setToolTip(tr("diff.refresh_tooltip"))
         self._refresh_button.clicked.connect(self.refresh_git_requested.emit)
         header_row.addWidget(self._refresh_button)
 
-        self._comment_button = QPushButton("Comment -> Chat", self)
+        self._comment_button = QPushButton(tr("diff.comment_btn"), self)
         self._comment_button.setObjectName("projectActionButton")
-        self._comment_button.setToolTip(
-            "Insert the selected diff lines as an inline comment into the chat prompt"
-        )
+        self._comment_button.setToolTip(tr("diff.comment_tooltip"))
         self._comment_button.setEnabled(False)
         self._comment_button.clicked.connect(self._on_comment_clicked)
         header_row.addWidget(self._comment_button)
@@ -716,7 +717,7 @@ class NativeDiffPanelWidget(QWidget):
 
         # Full-document human-friendly diff view directly in splitter
         self._diff_view = _DiffCodeEditor(splitter, theme=theme)
-        self._diff_view.setPlaceholderText("Select a modified file to inspect its diff.")
+        self._diff_view.setPlaceholderText(tr("diff.placeholder_select"))
 
         splitter.addWidget(self._file_list)
         splitter.addWidget(self._diff_view)
@@ -742,7 +743,7 @@ class NativeDiffPanelWidget(QWidget):
         self._commit_toggle.setChecked(True)
         self._commit_toggle.setArrowType(Qt.ArrowType.DownArrow)
         self._commit_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self._commit_toggle.setText(" Git Commit")
+        self._commit_toggle.setText(tr("diff.commit.toggle"))
         self._commit_toggle.toggled.connect(self._on_commit_block_toggled)
         commit_hdr.addWidget(self._commit_toggle)
 
@@ -759,23 +760,21 @@ class NativeDiffPanelWidget(QWidget):
 
         self._commit_summary_edit = QLineEdit(self._commit_body)
         self._commit_summary_edit.setObjectName("commitSummaryEdit")
-        self._commit_summary_edit.setPlaceholderText("Commit summary (or click ✨ to generate)")
+        self._commit_summary_edit.setPlaceholderText(tr("diff.commit.summary_placeholder"))
         self._commit_summary_edit.setClearButtonEnabled(True)
         self._generate_commit_action = self._commit_summary_edit.addAction(
             _sparkles_icon(),
             QLineEdit.ActionPosition.TrailingPosition,
         )
-        self._generate_commit_action.setText("Generate commit message with AI")
-        self._generate_commit_action.setToolTip(
-            "Generate commit summary and description from changes using the active model"
-        )
+        self._generate_commit_action.setText(tr("diff.commit.generate_action"))
+        self._generate_commit_action.setToolTip(tr("diff.commit.generate_tooltip"))
         self._generate_commit_action.triggered.connect(self._on_generate_commit_clicked)
         self._commit_summary_edit.textChanged.connect(self._refresh_commit_button_state)
         body_layout.addWidget(self._commit_summary_edit)
 
         self._commit_description_edit = QPlainTextEdit(self._commit_body)
         self._commit_description_edit.setObjectName("commitDescriptionEdit")
-        self._commit_description_edit.setPlaceholderText("Description (optional)")
+        self._commit_description_edit.setPlaceholderText(tr("diff.commit.description_placeholder"))
         self._commit_description_edit.setTabChangesFocus(True)
         self._commit_description_edit.setMaximumHeight(82)
         self._commit_description_edit.textChanged.connect(self._refresh_commit_button_state)
@@ -792,15 +791,13 @@ class NativeDiffPanelWidget(QWidget):
         commit_btn_row.setContentsMargins(0, 0, 0, 0)
         commit_btn_row.setSpacing(6)
 
-        self._generate_commit_btn = QPushButton("✨ AI Message", self._commit_body)
+        self._generate_commit_btn = QPushButton(tr("diff.commit.ai_btn"), self._commit_body)
         self._generate_commit_btn.setObjectName("projectActionButton")
-        self._generate_commit_btn.setToolTip(
-            "Generate commit summary and description with the configured AI agent"
-        )
+        self._generate_commit_btn.setToolTip(tr("diff.commit.ai_btn_tooltip"))
         self._generate_commit_btn.clicked.connect(self._on_generate_commit_clicked)
         commit_btn_row.addWidget(self._generate_commit_btn)
 
-        self._commit_button = QPushButton("Commit", self._commit_body)
+        self._commit_button = QPushButton(tr("diff.commit.btn"), self._commit_body)
         self._commit_button.setObjectName("approveButton")
         self._commit_button.setEnabled(False)
         self._commit_button.clicked.connect(self._on_commit_clicked)
@@ -867,6 +864,28 @@ class NativeDiffPanelWidget(QWidget):
     # Public API
     # ------------------------------------------------------------------
 
+    def retranslate_ui(self) -> None:
+        """Refresh all user-facing strings for the active desktop UI language."""
+        self._header_label.setText(tr("diff.header", count=len(self._changes)))
+        self._total_stats_label.setToolTip(tr("diff.total_stats_tooltip"))
+        self._refresh_button.setToolTip(tr("diff.refresh_tooltip"))
+        self._comment_button.setText(tr("diff.comment_btn"))
+        self._comment_button.setToolTip(tr("diff.comment_tooltip"))
+        self._commit_toggle.setText(tr("diff.commit.toggle"))
+        self._commit_summary_edit.setPlaceholderText(tr("diff.commit.summary_placeholder"))
+        self._generate_commit_action.setText(tr("diff.commit.generate_action"))
+        self._generate_commit_action.setToolTip(tr("diff.commit.generate_tooltip"))
+        self._commit_description_edit.setPlaceholderText(tr("diff.commit.description_placeholder"))
+        self._generate_commit_btn.setText(tr("diff.commit.ai_btn"))
+        self._generate_commit_btn.setToolTip(tr("diff.commit.ai_btn_tooltip"))
+        if self._commit_busy and self._commit_status_is_default:
+            self._commit_status_label.setText(tr("diff.commit.generating_default"))
+        self._refresh_commit_button_state()
+        if self._current_file is not None:
+            self._render_current_diff(auto_scroll=False)
+        else:
+            self._diff_view.setPlaceholderText(tr("diff.placeholder_select"))
+
     def set_theme_mode(self, theme: ThemeName) -> None:
         """Update diff editor, gutter, scrollbar minimap, and file delegate colors."""
         self._theme = theme
@@ -905,7 +924,8 @@ class NativeDiffPanelWidget(QWidget):
             else:
                 self._line_stats[path] = count_diff_line_stats(entry.diff)
 
-        self._header_label.setText(f"Changed Files ({len(self._changes)})")
+        self._override_file_count = None
+        self._header_label.setText(tr("diff.header", count=len(self._changes)))
         self._refresh_total_stats_label()
 
         self._file_list.blockSignals(True)
@@ -929,6 +949,7 @@ class NativeDiffPanelWidget(QWidget):
         if not self._changes:
             self._current_file = None
             self._diff_view.clear_diff()
+            self._diff_view.setPlaceholderText(tr("diff.placeholder_select"))
             self._comment_button.setEnabled(False)
             return
 
@@ -982,6 +1003,7 @@ class NativeDiffPanelWidget(QWidget):
     ) -> None:
         """Enable/disable the sticky Git Commit block based on repository availability."""
         self._git_available = available
+        self._override_file_count = file_count
         self._commit_frame.setVisible(available)
         self._commit_branch_label.setText(f"[{branch}]" if branch else "")
         self._refresh_commit_button_state(override_file_count=file_count)
@@ -992,9 +1014,12 @@ class NativeDiffPanelWidget(QWidget):
         if busy:
             self._spinner_timer.start()
             self._tick_spinner()
-            self.set_commit_status(status_text or "Generating commit message...")
+            use_default = not status_text
+            self.set_commit_status(status_text or tr("diff.commit.generating_default"))
+            self._commit_status_is_default = use_default
         else:
             self._spinner_timer.stop()
+            self._commit_status_is_default = False
             accent = THEME_PALETTES[self._theme].accent_primary
             self._generate_commit_action.setIcon(_sparkles_icon(accent))
             if status_text:
@@ -1011,6 +1036,7 @@ class NativeDiffPanelWidget(QWidget):
 
     def set_commit_status(self, text: str, *, is_error: bool = False) -> None:
         """Display status or error feedback inside the commit block."""
+        self._commit_status_is_default = False
         cleaned = text.strip()
         if not cleaned:
             self._commit_status_label.hide()
@@ -1050,10 +1076,12 @@ class NativeDiffPanelWidget(QWidget):
     def _render_current_diff(self, *, auto_scroll: bool) -> None:
         if self._current_file is None:
             self._diff_view.clear_diff()
+            self._diff_view.setPlaceholderText(tr("diff.placeholder_select"))
             return
         entry = self._changes.get(self._current_file)
         if entry is None:
             self._diff_view.clear_diff()
+            self._diff_view.setPlaceholderText(tr("diff.placeholder_select"))
             return
 
         pair = self._diff_pairs.get(self._current_file)
@@ -1069,7 +1097,7 @@ class NativeDiffPanelWidget(QWidget):
 
         if not raw_text or not raw_text.strip():
             self._diff_view.clear_diff()
-            self._diff_view.setPlaceholderText("(no textual diff available)")
+            self._diff_view.setPlaceholderText(tr("diff.placeholder_no_diff"))
             return
 
         self._diff_view.setPlaceholderText("")
@@ -1084,10 +1112,10 @@ class NativeDiffPanelWidget(QWidget):
             total = text.count("\n") + 1
             lines = lines[:_MAX_RENDERED_DIFF_LINES]
             lines.append(
-                f"... diff truncated — showing {_MAX_RENDERED_DIFF_LINES} of {total} lines"
+                tr("diff.truncated_lines", shown=_MAX_RENDERED_DIFF_LINES, total=total)
             )
         if truncated_chars:
-            lines.append("... diff truncated — file too large")
+            lines.append(tr("diff.truncated_large"))
 
         parsed = parse_diff_lines("\n".join(lines))
         # Drop redundant file-level diff headers (diff --git, index, ---, +++, modes, etc.)
@@ -1099,7 +1127,7 @@ class NativeDiffPanelWidget(QWidget):
                 kept.append(
                     ParsedDiffLine(
                         line_type=DiffLineType.CONTEXT,
-                        text="... diff truncated — line too long to display",
+                        text=tr("diff.truncated_line"),
                         line_number=None,
                     )
                 )
@@ -1118,6 +1146,7 @@ class NativeDiffPanelWidget(QWidget):
         if current is None:
             self._current_file = None
             self._diff_view.clear_diff()
+            self._diff_view.setPlaceholderText(tr("diff.placeholder_select"))
             self._comment_button.setEnabled(False)
             return
         path = current.data(_ROLE_PATH)
@@ -1156,9 +1185,16 @@ class NativeDiffPanelWidget(QWidget):
         self._generate_commit_action.setIcon(_spinner_icon(self._spinner_angle, accent))
 
     def _refresh_commit_button_state(self, *, override_file_count: int | None = None) -> None:
-        count = override_file_count if override_file_count is not None else len(self._changes)
-        noun = "file" if count == 1 else "files"
-        self._commit_button.setText(f"Commit ({count} {noun})" if count > 0 else "Commit")
+        effective = (
+            override_file_count if override_file_count is not None else self._override_file_count
+        )
+        count = effective if effective is not None else len(self._changes)
+        if count <= 0:
+            self._commit_button.setText(tr("diff.commit.btn"))
+        elif count == 1:
+            self._commit_button.setText(tr("diff.commit.btn_one", count=count))
+        else:
+            self._commit_button.setText(tr("diff.commit.btn_many", count=count))
         has_summary = bool(self._commit_summary_edit.text().strip())
         self._commit_button.setEnabled(
             self._git_available and not self._commit_busy and count > 0 and has_summary

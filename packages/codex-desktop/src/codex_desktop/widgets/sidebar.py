@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from codex_desktop.i18n import tr
 from codex_desktop.state import ProjectWorkspace, ThreadRunState
 from codex_desktop.theme import THEME_PALETTES, ThemeName
 
@@ -50,12 +51,12 @@ def _status_badge(state: ThreadRunState, *, theme: ThemeName = "dark") -> tuple[
     """Return a status badge string and theme-aware accent color for a thread run state."""
     palette = THEME_PALETTES[theme]
     if state == "running":
-        return ("▶ running", QColor(palette.status_running_fg))
+        return (tr("sidebar.status.running"), QColor(palette.status_running_fg))
     if state == "needs_approval":
-        return ("⚠ approval", QColor(palette.status_approval_fg))
+        return (tr("sidebar.status.approval"), QColor(palette.status_approval_fg))
     if state == "error":
-        return ("✖ error", QColor(palette.status_error_fg))
-    return ("● idle", QColor(palette.fg_muted))
+        return (tr("sidebar.status.error"), QColor(palette.status_error_fg))
+    return (tr("sidebar.status.idle"), QColor(palette.fg_muted))
 
 
 class ProjectDialog(QDialog):
@@ -66,12 +67,14 @@ class ProjectDialog(QDialog):
         *,
         name: str = "",
         folders: list[str] | None = None,
-        title: str = "Project Properties",
+        title: str | None = None,
         start_dir: str | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle(title)
+        self.setWindowTitle(
+            title if title is not None else tr("sidebar.project_dialog.title")
+        )
         self.resize(520, 340)
         self.setMinimumSize(420, 280)
 
@@ -86,12 +89,12 @@ class ProjectDialog(QDialog):
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         self.name_edit = QLineEdit(self)
         self.name_edit.setObjectName("projectNameEdit")
-        self.name_edit.setPlaceholderText("Project name (defaults to primary folder name)")
+        self.name_edit.setPlaceholderText(tr("sidebar.project_dialog.name_placeholder"))
         self.name_edit.setText(name)
-        form.addRow("Project Name:", self.name_edit)
+        form.addRow(tr("sidebar.project_dialog.name_label"), self.name_edit)
         root.addLayout(form)
 
-        folders_label = QLabel("Folders (first folder is the primary workspace root):", self)
+        folders_label = QLabel(tr("sidebar.project_dialog.folders_label"), self)
         folders_label.setProperty("secondary", True)
         root.addWidget(folders_label)
 
@@ -102,17 +105,17 @@ class ProjectDialog(QDialog):
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(6)
-        self.add_folder_btn = QPushButton("+ Add Folder...", self)
+        self.add_folder_btn = QPushButton(tr("sidebar.project_dialog.add_folder"), self)
         self.add_folder_btn.setObjectName("projectAddFolderBtn")
         self.add_folder_btn.clicked.connect(self._on_add_folder_clicked)
         btn_row.addWidget(self.add_folder_btn)
 
-        self.set_primary_btn = QPushButton("Set Primary", self)
+        self.set_primary_btn = QPushButton(tr("sidebar.project_dialog.set_primary"), self)
         self.set_primary_btn.setObjectName("projectSetPrimaryBtn")
         self.set_primary_btn.clicked.connect(self.set_selected_as_primary)
         btn_row.addWidget(self.set_primary_btn)
 
-        self.remove_folder_btn = QPushButton("Remove Folder", self)
+        self.remove_folder_btn = QPushButton(tr("sidebar.project_dialog.remove_folder"), self)
         self.remove_folder_btn.setObjectName("projectRemoveFolderBtn")
         self.remove_folder_btn.clicked.connect(self.remove_selected_folder)
         btn_row.addWidget(self.remove_folder_btn)
@@ -125,7 +128,11 @@ class ProjectDialog(QDialog):
         )
         save_btn = self.button_box.button(QDialogButtonBox.StandardButton.Save)
         if save_btn is not None:
+            save_btn.setText(tr("common.save"))
             save_btn.setProperty("role", "primary")
+        cancel_btn = self.button_box.button(QDialogButtonBox.StandardButton.Cancel)
+        if cancel_btn is not None:
+            cancel_btn.setText(tr("common.cancel"))
         self.button_box.accepted.connect(self.accept)
         self.button_box.rejected.connect(self.reject)
         root.addWidget(self.button_box)
@@ -140,7 +147,7 @@ class ProjectDialog(QDialog):
             return text
         if self._folders:
             return Path(self._folders[0]).name or self._folders[0]
-        return "Project"
+        return tr("sidebar.project_dialog.default_name")
 
     def project_folders(self) -> list[str]:
         return list(self._folders)
@@ -181,7 +188,7 @@ class ProjectDialog(QDialog):
         try:
             self.folders_list.clear()
             for idx, path in enumerate(self._folders):
-                prefix = "[Primary] " if idx == 0 else "  + "
+                prefix = tr("sidebar.project_dialog.primary_prefix") if idx == 0 else "  + "
                 item = QListWidgetItem(f"{prefix}{path}")
                 item.setData(_ROLE_PRIMARY_CWD, path)
                 item.setToolTip(path)
@@ -203,7 +210,11 @@ class ProjectDialog(QDialog):
 
     def _on_add_folder_clicked(self) -> None:
         base_dir = self._folders[-1] if self._folders else self._start_dir
-        chosen = QFileDialog.getExistingDirectory(self, "Select Project Folder", base_dir)
+        chosen = QFileDialog.getExistingDirectory(
+            self,
+            tr("sidebar.project_dialog.select_folder_title"),
+            base_dir,
+        )
         if chosen:
             self.add_folder(chosen)
 
@@ -231,7 +242,9 @@ class ProjectSidebarWidget(QWidget):
         self.setMinimumWidth(260)
 
         self._theme: ThemeName = "dark"
+        self._last_projects: list[ProjectWorkspace] = []
         self._last_threads: list[tuple[str, str, ThreadRunState]] = []
+        self._threads_populated: bool = False
         self._active_thread_id: str | None = None
         self._selected_project_cwd: str | None = None
         self._projects_by_id: dict[str, ProjectWorkspace] = {}
@@ -243,7 +256,6 @@ class ProjectSidebarWidget(QWidget):
         # Search bar
         self._search_input = QLineEdit(self)
         self._search_input.setObjectName("searchInput")
-        self._search_input.setPlaceholderText("Search chats...")
         self._search_input.setClearButtonEnabled(True)
         self._search_input.textChanged.connect(self.search_changed.emit)
         layout.addWidget(self._search_input)
@@ -252,14 +264,13 @@ class ProjectSidebarWidget(QWidget):
         projects_header = QHBoxLayout()
         projects_header.setContentsMargins(0, 0, 0, 0)
         projects_header.setSpacing(6)
-        projects_label = QLabel("Projects", self)
-        projects_label.setObjectName("sectionTitle")
-        projects_header.addWidget(projects_label)
+        self._projects_label = QLabel("", self)
+        self._projects_label.setObjectName("sectionTitle")
+        projects_header.addWidget(self._projects_label)
         projects_header.addStretch(1)
 
-        self._open_folder_btn = QPushButton("+ Project", self)
+        self._open_folder_btn = QPushButton("", self)
         self._open_folder_btn.setObjectName("secondaryButton")
-        self._open_folder_btn.setToolTip("Create a new project (choose name and folders)")
         self._open_folder_btn.clicked.connect(self._on_new_project_clicked)
         projects_header.addWidget(self._open_folder_btn)
         layout.addLayout(projects_header)
@@ -278,25 +289,20 @@ class ProjectSidebarWidget(QWidget):
         project_actions.setContentsMargins(0, 0, 0, 0)
         project_actions.setSpacing(4)
 
-        self._edit_project_btn = QPushButton("Edit", self)
+        self._edit_project_btn = QPushButton("", self)
         self._edit_project_btn.setObjectName("projectActionButton")
-        self._edit_project_btn.setToolTip("Rename project or manage its folders")
         self._edit_project_btn.clicked.connect(self._on_edit_project_clicked)
         project_actions.addWidget(self._edit_project_btn)
 
-        self._add_folder_btn = QPushButton("+ Folder", self)
+        self._add_folder_btn = QPushButton("", self)
         self._add_folder_btn.setObjectName("projectActionButton")
-        self._add_folder_btn.setToolTip("Add an additional folder to the selected project")
         self._add_folder_btn.clicked.connect(self._on_add_extra_folder_clicked)
         project_actions.addWidget(self._add_folder_btn)
 
         project_actions.addStretch(1)
 
-        self._remove_project_btn = QPushButton("Delete", self)
+        self._remove_project_btn = QPushButton("", self)
         self._remove_project_btn.setObjectName("projectDeleteButton")
-        self._remove_project_btn.setToolTip(
-            "Remove selected project from sidebar (asks for confirmation; keeps files on disk)"
-        )
         self._remove_project_btn.clicked.connect(self._on_remove_project_clicked)
         project_actions.addWidget(self._remove_project_btn)
         layout.addLayout(project_actions)
@@ -305,18 +311,17 @@ class ProjectSidebarWidget(QWidget):
         threads_header = QHBoxLayout()
         threads_header.setContentsMargins(0, 0, 0, 0)
         threads_header.setSpacing(6)
-        self._threads_label = QLabel("Chats (0)", self)
+        self._threads_label = QLabel("", self)
         self._threads_label.setObjectName("sectionTitle")
         threads_header.addWidget(self._threads_label)
 
-        self._show_all_check = QCheckBox("All", self)
-        self._show_all_check.setToolTip("Show chats from all projects")
+        self._show_all_check = QCheckBox("", self)
         self._show_all_check.toggled.connect(self.show_all_changed.emit)
         threads_header.addWidget(self._show_all_check)
 
         threads_header.addStretch(1)
 
-        self._new_thread_btn = QPushButton("+ New Chat", self)
+        self._new_thread_btn = QPushButton("", self)
         self._new_thread_btn.setProperty("role", "primary")
         self._new_thread_btn.clicked.connect(self._on_new_thread_clicked)
         threads_header.addWidget(self._new_thread_btn)
@@ -334,19 +339,13 @@ class ProjectSidebarWidget(QWidget):
         thread_actions.setContentsMargins(0, 0, 0, 0)
         thread_actions.setSpacing(4)
 
-        self._fork_thread_btn = QPushButton("⑂ Fork", self)
+        self._fork_thread_btn = QPushButton("", self)
         self._fork_thread_btn.setObjectName("projectActionButton")
-        self._fork_thread_btn.setToolTip(
-            "Fork selected chat (in current directory or a new Git worktree)"
-        )
         self._fork_thread_btn.clicked.connect(self._on_fork_thread_clicked)
         thread_actions.addWidget(self._fork_thread_btn)
 
-        self._worktrees_btn = QPushButton("⎇ Worktrees", self)
+        self._worktrees_btn = QPushButton("", self)
         self._worktrees_btn.setObjectName("projectActionButton")
-        self._worktrees_btn.setToolTip(
-            "Create, browse, apply-to-main, or delete isolated Git worktrees"
-        )
         self._worktrees_btn.clicked.connect(self._on_worktrees_clicked)
         thread_actions.addWidget(self._worktrees_btn)
 
@@ -355,6 +354,32 @@ class ProjectSidebarWidget(QWidget):
 
         self._update_project_action_buttons()
         self._update_thread_action_buttons()
+        self.retranslate_ui()
+
+    def retranslate_ui(self) -> None:
+        """Refresh visible sidebar labels, tooltips, placeholders, and lists for active language."""
+        self._search_input.setPlaceholderText(tr("sidebar.search_placeholder"))
+        self._projects_label.setText(tr("sidebar.projects_header"))
+        self._open_folder_btn.setText(tr("sidebar.add_project_btn"))
+        self._open_folder_btn.setToolTip(tr("sidebar.add_project_tooltip"))
+        self._edit_project_btn.setText(tr("sidebar.edit_project_btn"))
+        self._edit_project_btn.setToolTip(tr("sidebar.edit_project_tooltip"))
+        self._add_folder_btn.setText(tr("sidebar.add_folder_btn"))
+        self._add_folder_btn.setToolTip(tr("sidebar.add_folder_tooltip"))
+        self._remove_project_btn.setText(tr("sidebar.delete_project_btn"))
+        self._remove_project_btn.setToolTip(tr("sidebar.delete_project_tooltip"))
+        self._threads_label.setText(tr("sidebar.chats_header", count=len(self._last_threads)))
+        self._show_all_check.setText(tr("sidebar.show_all"))
+        self._show_all_check.setToolTip(tr("sidebar.show_all_tooltip"))
+        self._new_thread_btn.setText(tr("sidebar.new_chat_btn"))
+        self._fork_thread_btn.setText(tr("sidebar.fork_btn"))
+        self._fork_thread_btn.setToolTip(tr("sidebar.fork_tooltip"))
+        self._worktrees_btn.setText(tr("sidebar.worktrees_btn"))
+        self._worktrees_btn.setToolTip(tr("sidebar.worktrees_tooltip"))
+        if self._last_projects:
+            self.set_projects(self._last_projects)
+        if self._threads_populated:
+            self.set_threads(self._last_threads)
 
     @property
     def search_input(self) -> QLineEdit:
@@ -417,6 +442,7 @@ class ProjectSidebarWidget(QWidget):
         previous_cwd = self.selected_project_cwd()
         previous_norm = _norm_path(previous_cwd) if previous_cwd else None
 
+        self._last_projects = list(projects)
         self._projects_by_id = {p.id: p for p in projects}
         self._projects_list.blockSignals(True)
         try:
@@ -428,7 +454,7 @@ class ProjectSidebarWidget(QWidget):
                 extra_count = max(0, len(project.folders) - 1)
                 folder_hint = Path(cwd).name or cwd
                 subtitle = (
-                    f"{folder_hint}  (+{extra_count} more)"
+                    tr("sidebar.extra_folders", folder=folder_hint, count=extra_count)
                     if extra_count > 0
                     else folder_hint
                 )
@@ -440,9 +466,12 @@ class ProjectSidebarWidget(QWidget):
                 item = QListWidgetItem(display_text)
                 item.setData(_ROLE_PRIMARY_CWD, cwd)
                 item.setData(_ROLE_PROJECT_ID, project.id)
-                tooltip_lines = [f"Project: {name}", f"Primary: {cwd}"]
+                tooltip_lines = [
+                    tr("sidebar.tooltip.project", name=name),
+                    tr("sidebar.tooltip.primary", path=cwd),
+                ]
                 for extra in project.folders[1:]:
-                    tooltip_lines.append(f"Additional: {extra}")
+                    tooltip_lines.append(tr("sidebar.tooltip.additional", path=extra))
                 item.setToolTip("\n".join(tooltip_lines))
                 self._projects_list.addItem(item)
 
@@ -502,14 +531,15 @@ class ProjectSidebarWidget(QWidget):
     def set_threads(self, threads: list[tuple[str, str, ThreadRunState]]) -> None:
         """Update the chats/threads list with (thread_id, title, run_state) entries."""
         self._last_threads = list(threads)
+        self._threads_populated = True
         previous_id = self.selected_thread_id() or self._active_thread_id
-        self._threads_label.setText(f"Chats ({len(threads)})")
+        self._threads_label.setText(tr("sidebar.chats_header", count=len(threads)))
         self._threads_list.blockSignals(True)
         try:
             self._threads_list.clear()
             selected_row = -1
             if not threads:
-                empty_item = QListWidgetItem("No chats yet — click + New Chat")
+                empty_item = QListWidgetItem(tr("sidebar.empty_chats"))
                 empty_item.setFlags(Qt.ItemFlag.NoItemFlags)
                 empty_item.setForeground(QColor(THEME_PALETTES[self._theme].fg_muted))
                 self._threads_list.addItem(empty_item)
@@ -517,7 +547,7 @@ class ProjectSidebarWidget(QWidget):
 
             for idx, (thread_id, title, state) in enumerate(threads):
                 badge, color = _status_badge(state, theme=self._theme)
-                display_title = title.strip() or "New chat"
+                display_title = title.strip() or tr("sidebar.new_chat_default_title")
                 item = QListWidgetItem(f"{display_title}\n{badge}")
                 item.setData(_ROLE_PRIMARY_CWD, thread_id)
                 item.setForeground(color)
@@ -572,13 +602,17 @@ class ProjectSidebarWidget(QWidget):
 
     def _on_new_project_clicked(self) -> None:
         start_dir = self.selected_project_cwd() or str(Path.cwd())
-        folder = QFileDialog.getExistingDirectory(self, "Select Primary Project Folder", start_dir)
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            tr("sidebar.select_primary_folder"),
+            start_dir,
+        )
         if not folder:
             return
         dialog = ProjectDialog(
             name=Path(folder).name or folder,
             folders=[folder],
-            title="New Project",
+            title=tr("sidebar.project_dialog.new_title"),
             start_dir=folder,
             parent=self,
         )
@@ -594,7 +628,7 @@ class ProjectSidebarWidget(QWidget):
         dialog = ProjectDialog(
             name=project.name,
             folders=list(project.folders),
-            title=f"Edit Project — {project.name}",
+            title=tr("sidebar.project_dialog.edit_title", name=project.name),
             start_dir=project.primary_folder or str(Path.cwd()),
             parent=self,
         )
@@ -610,7 +644,7 @@ class ProjectSidebarWidget(QWidget):
         start_dir = project.primary_folder or str(Path.cwd())
         folder = QFileDialog.getExistingDirectory(
             self,
-            f"Add Additional Folder to '{project.name}'",
+            tr("sidebar.add_extra_folder_title", name=project.name),
             start_dir,
         )
         if folder:
@@ -622,9 +656,8 @@ class ProjectSidebarWidget(QWidget):
             return
         answer = QMessageBox.question(
             self,
-            "Remove Project",
-            f"Remove project '{project.name}' from the sidebar?\n\n"
-            "Your files and chat history on disk will NOT be deleted.",
+            tr("sidebar.remove_project.title"),
+            tr("sidebar.remove_project.body", name=project.name),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -639,10 +672,10 @@ class ProjectSidebarWidget(QWidget):
         if project is None:
             return
         menu = QMenu(self)
-        edit_act = menu.addAction("Edit / Rename Project...")
-        add_dir_act = menu.addAction("Add Additional Folder...")
+        edit_act = menu.addAction(tr("sidebar.menu.edit_project"))
+        add_dir_act = menu.addAction(tr("sidebar.menu.add_folder"))
         menu.addSeparator()
-        del_act = menu.addAction("Delete Project...")
+        del_act = menu.addAction(tr("sidebar.menu.delete_project"))
 
         chosen = menu.exec(self._projects_list.mapToGlobal(pos))
         if chosen == edit_act:
@@ -674,8 +707,8 @@ class ProjectSidebarWidget(QWidget):
         if not tid:
             return
         menu = QMenu(self)
-        fork_act = menu.addAction("⑂ Fork Chat...")
-        fork_wt_act = menu.addAction("⎇ Fork into New Git Worktree...")
+        fork_act = menu.addAction(tr("sidebar.menu.fork_chat"))
+        fork_wt_act = menu.addAction(tr("sidebar.menu.fork_worktree"))
         chosen = menu.exec(self._threads_list.mapToGlobal(pos))
         if chosen == fork_act:
             self.fork_thread_requested.emit(tid, False)
