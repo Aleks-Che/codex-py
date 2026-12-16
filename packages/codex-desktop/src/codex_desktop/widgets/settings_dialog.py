@@ -1155,10 +1155,10 @@ class SettingsDialog(QDialog):
         )
 
         ctx_row = QHBoxLayout()
-        ctx_row.setSpacing(6)
+        ctx_row.setSpacing(4)
         self.context_window_spin = QSpinBox(tab)
         self.context_window_spin.setObjectName("contextWindowSpin")
-        self.context_window_spin.setMinimumWidth(140)
+        self.context_window_spin.setMinimumWidth(130)
         self.context_window_spin.setRange(1_024, 2_000_000)
         self.context_window_spin.setSingleStep(8_192)
         self.context_window_spin.setSuffix(tr("settings.providers.tokens_suffix"))
@@ -1169,6 +1169,9 @@ class SettingsDialog(QDialog):
             ("64k", 65_536),
             ("128k", 128_000),
             ("200k", 200_000),
+            ("256k", 256_000),
+            ("384k", 384_000),
+            ("512k", 512_000),
             ("1M", 1_000_000),
         ):
             preset_btn = QPushButton(preset_label, tab)
