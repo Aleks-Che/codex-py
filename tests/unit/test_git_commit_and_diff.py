@@ -249,10 +249,11 @@ def test_commit_config_toml_roundtrip_and_settings_dialog_tab(tmp_path: Path) ->
     )
     dialog = SettingsDialog(base_cfg, cwd=tmp_path, skills_home=codex_home)
     try:
-        assert dialog.tabs.count() == 3
+        assert dialog.tabs.count() == 4
         assert dialog.tabs.tabText(0) == "API Providers"
         assert dialog.tabs.tabText(1) == "General Defaults"
         assert dialog.tabs.tabText(2) == "Skills"
+        assert dialog.tabs.tabText(3) == "Workflow & Failover"
 
         # Verify Skills tab: built-ins listed, auto-commit unchecked by default, toggle + CRUD.
         assert dialog.select_skill("auto-commit")

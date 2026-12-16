@@ -13,9 +13,11 @@ from PySide6.QtCore import QStringListModel, Qt
 from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QCompleter,
     QDialog,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QInputDialog,
@@ -26,8 +28,10 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSpinBox,
     QSplitter,
     QStatusBar,
+    QTabWidget,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -55,6 +59,7 @@ from codex_desktop.theme import (
 from codex_desktop.widgets import (
     ChatPanelWidget,
     ForkSessionDialog,
+    MissionInspectorWidget,
     NativeDiffPanelWidget,
     ProjectSidebarWidget,
     SettingsDialog,
@@ -69,6 +74,10 @@ from codex_protocol import (
     LocalImageInput,
     MentionInput,
     ReasoningEffort,
+    SupervisorFixPolicy,
+    WorkflowConfig,
+    WorkflowContextStrategy,
+    WorkflowPhase,
     WorkMode,
 )
 
@@ -97,6 +106,24 @@ _MODES: tuple[tuple[str, WorkMode], ...] = (
     ("Default", WorkMode.DEFAULT),
     ("Plan", WorkMode.PLAN),
     ("Goal", WorkMode.GOAL),
+    ("Long-Horizon", WorkMode.WORKFLOW),
+)
+_WORKFLOW_STRATEGY_OPTIONS: tuple[tuple[str, WorkflowContextStrategy], ...] = (
+    ("Continuous (Compaction)", WorkflowContextStrategy.CONTINUOUS),
+    ("Fresh Context (Ralph Loop)", WorkflowContextStrategy.RALPH_LOOP),
+    ("Supervisor + Ralph Workers", WorkflowContextStrategy.HIERARCHICAL_SUPERVISOR),
+)
+_SUPERVISOR_FIX_POLICY_OPTIONS: tuple[tuple[str, SupervisorFixPolicy], ...] = (
+    ("Delegate fresh worker", SupervisorFixPolicy.DELEGATE_FRESH_WORKER),
+    ("Supervisor fixes", SupervisorFixPolicy.SUPERVISOR_FIXES),
+    ("Hybrid", SupervisorFixPolicy.HYBRID),
+)
+_MISSION_AUTO_FOCUS_PHASES: frozenset[WorkflowPhase] = frozenset(
+    {
+        WorkflowPhase.PLANNING,
+        WorkflowPhase.AWAITING_APPROVAL,
+        WorkflowPhase.EXECUTING,
+    }
 )
 _IMAGE_EXTENSIONS: frozenset[str] = frozenset(
     {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
@@ -170,6 +197,7 @@ class CodexMainWindow(QMainWindow):
         self._git_refresh_task: asyncio.Task[Any] | None = None
         self._shutting_down: bool = False
         self._available_models: list[str] = []
+        self._last_workflow_phase_by_thread: dict[str, WorkflowPhase | None] = {}
 
         if controller is None:
             self._controller = DesktopBackendController(
@@ -252,6 +280,34 @@ class CodexMainWindow(QMainWindow):
     @property
     def diff_viewer(self) -> NativeDiffPanelWidget:
         return self._diff_viewer
+
+    @property
+    def mission_inspector(self) -> MissionInspectorWidget:
+        return self._mission_inspector
+
+    @property
+    def right_tabs(self) -> QTabWidget:
+        return self._right_tabs
+
+    @property
+    def workflow_bar(self) -> QFrame:
+        return self._workflow_bar
+
+    @property
+    def workflow_strategy_combo(self) -> QComboBox:
+        return self._workflow_strategy_combo
+
+    @property
+    def workflow_fix_policy_combo(self) -> QComboBox:
+        return self._workflow_fix_policy_combo
+
+    @property
+    def verify_cmd_input(self) -> QLineEdit:
+        return self._verify_cmd_input
+
+    @property
+    def goal_rounds_spin(self) -> QSpinBox:
+        return self._goal_rounds_spin
 
     @property
     def provider_combo(self) -> QComboBox:
@@ -340,11 +396,88 @@ class CodexMainWindow(QMainWindow):
 
         root_layout.addWidget(top_bar)
 
+        # Compact Goal / Long-Horizon workflow config bar (visible only for Goal / Long-Horizon)
+        self._workflow_bar = QFrame(central)
+        self._workflow_bar.setObjectName("workflowBar")
+        self._workflow_bar.setVisible(False)
+        wf_layout = QHBoxLayout(self._workflow_bar)
+        wf_layout.setContentsMargins(10, 4, 10, 4)
+        wf_layout.setSpacing(8)
+
+        self._wf_strategy_label = QLabel("Strategy:", self._workflow_bar)
+        wf_layout.addWidget(self._wf_strategy_label)
+        self._workflow_strategy_combo = QComboBox(self._workflow_bar)
+        self._workflow_strategy_combo.setObjectName("workflowStrategyCombo")
+        for label, strat_val in _WORKFLOW_STRATEGY_OPTIONS:
+            self._workflow_strategy_combo.addItem(label, strat_val.value)
+        wf_layout.addWidget(self._workflow_strategy_combo)
+
+        self._wf_fix_policy_label = QLabel("Fix Policy:", self._workflow_bar)
+        wf_layout.addWidget(self._wf_fix_policy_label)
+        self._workflow_fix_policy_combo = QComboBox(self._workflow_bar)
+        self._workflow_fix_policy_combo.setObjectName("workflowFixPolicyCombo")
+        for label, policy_val in _SUPERVISOR_FIX_POLICY_OPTIONS:
+            self._workflow_fix_policy_combo.addItem(label, policy_val.value)
+        wf_layout.addWidget(self._workflow_fix_policy_combo)
+
+        self._verify_cmd_label = QLabel("Verify cmd:", self._workflow_bar)
+        wf_layout.addWidget(self._verify_cmd_label)
+        self._verify_cmd_input = QLineEdit(self._workflow_bar)
+        self._verify_cmd_input.setObjectName("verifyCmdInput")
+        self._verify_cmd_input.setPlaceholderText("Optional shell check (e.g. pytest -q)")
+        self._verify_cmd_input.setMinimumWidth(150)
+        wf_layout.addWidget(self._verify_cmd_input, stretch=1)
+
+        self._goal_rounds_label = QLabel("Max rounds:", self._workflow_bar)
+        wf_layout.addWidget(self._goal_rounds_label)
+        self._goal_rounds_spin = QSpinBox(self._workflow_bar)
+        self._goal_rounds_spin.setObjectName("goalRoundsSpin")
+        self._goal_rounds_spin.setRange(1, 50)
+        self._goal_rounds_spin.setValue(3)
+        wf_layout.addWidget(self._goal_rounds_spin)
+
+        self._wf_plan_gate_check = QCheckBox("Plan Gate", self._workflow_bar)
+        self._wf_plan_gate_check.setToolTip("Require explicit plan approval before execution")
+        wf_layout.addWidget(self._wf_plan_gate_check)
+
+        self._wf_worktree_check = QCheckBox("Worktree", self._workflow_bar)
+        self._wf_worktree_check.setToolTip(
+            "Run autonomous workflow inside an isolated Git worktree"
+        )
+        wf_layout.addWidget(self._wf_worktree_check)
+
+        self._wf_visual_qa_check = QCheckBox("Visual QA", self._workflow_bar)
+        self._wf_visual_qa_check.setToolTip("Enable visual verification checks when available")
+        wf_layout.addWidget(self._wf_visual_qa_check)
+
+        self._wf_queues_btn = QPushButton("⚙ Queues...", self._workflow_bar)
+        self._wf_queues_btn.setObjectName("secondaryButton")
+        self._wf_queues_btn.setToolTip("Configure workflow failover model queues & budgets")
+        wf_layout.addWidget(self._wf_queues_btn)
+
+        self._wf_attach_ref_btn = QPushButton("+ Ref", self._workflow_bar)
+        self._wf_attach_ref_btn.setObjectName("secondaryButton")
+        self._wf_attach_ref_btn.setToolTip("Attach a reference file into REFERENCES/")
+        wf_layout.addWidget(self._wf_attach_ref_btn)
+
+        self._sync_workflow_bar_from_config(self._controller.config)
+        self._update_workflow_bar_visibility()
+        root_layout.addWidget(self._workflow_bar)
+
         # 3-pane main splitter
         self._splitter = QSplitter(Qt.Orientation.Horizontal, central)
         self._sidebar = ProjectSidebarWidget(self._splitter)
         self._chat_panel = ChatPanelWidget(self._splitter)
-        self._diff_viewer = NativeDiffPanelWidget(self._splitter)
+
+        self._right_tabs = QTabWidget(self._splitter)
+        self._right_tabs.setObjectName("rightPaneTabs")
+        self._diff_viewer = NativeDiffPanelWidget(self._right_tabs)
+        self._mission_inspector = MissionInspectorWidget(
+            self._right_tabs,
+            theme=self._current_theme,
+        )
+        self._right_tabs.addTab(self._diff_viewer, "Diff")
+        self._right_tabs.addTab(self._mission_inspector, "Mission")
 
         # Chat-scoped Provider + Cascading Model/Reasoning selector inside the chat composer
         self._provider_combo = QComboBox(self._chat_panel)
@@ -384,7 +517,7 @@ class CodexMainWindow(QMainWindow):
 
         self._splitter.addWidget(self._sidebar)
         self._splitter.addWidget(self._chat_panel)
-        self._splitter.addWidget(self._diff_viewer)
+        self._splitter.addWidget(self._right_tabs)
         self._splitter.setStretchFactor(0, 1)
         self._splitter.setStretchFactor(1, 3)
         self._splitter.setStretchFactor(2, 2)
@@ -419,6 +552,16 @@ class CodexMainWindow(QMainWindow):
         status_bar.addPermanentWidget(self._token_label)
 
     def _wire_signals(self) -> None:
+        self._mode_combo.currentIndexChanged.connect(self._on_mode_changed)
+        self._workflow_strategy_combo.currentIndexChanged.connect(
+            self._on_workflow_strategy_changed
+        )
+        self._wf_queues_btn.clicked.connect(
+            lambda _checked=False: self.open_settings_dialog(initial_tab=3)
+        )
+        self._wf_attach_ref_btn.clicked.connect(
+            lambda _checked=False: self._on_attach_workflow_reference()
+        )
         self._provider_combo.currentTextChanged.connect(self._on_provider_changed)
         self._model_input.textChanged.connect(lambda _text: self._refresh_model_picker_label())
         self._settings_button.clicked.connect(lambda _checked=False: self.open_settings_dialog())
@@ -439,6 +582,12 @@ class CodexMainWindow(QMainWindow):
         self._sidebar.search_changed.connect(self._on_search_changed)
 
         self._chat_panel.prompt_submitted.connect(self._on_prompt_submitted)
+        self._chat_panel.steer_requested.connect(self._on_steer_requested)
+        self._chat_panel.workflow_plan_approved.connect(self._on_workflow_plan_approved)
+        self._chat_panel.workflow_plan_revise_requested.connect(
+            self._on_workflow_plan_revise_requested
+        )
+        self._chat_panel.workflow_cancel_requested.connect(self._on_workflow_cancel_requested)
         self._chat_panel.regenerate_requested.connect(self._on_regenerate_requested)
         self._chat_panel.edit_message_requested.connect(self._on_edit_message_requested)
         self._chat_panel.fork_from_item_requested.connect(self._on_fork_from_item_requested)
@@ -448,6 +597,15 @@ class CodexMainWindow(QMainWindow):
         self._chat_panel.auto_approve_toggled.connect(self._on_auto_approve_toggled)
         self._chat_panel.interrupt_requested.connect(self._on_interrupt_requested)
         self._chat_panel.approval_decided.connect(self._on_approval_decided)
+
+        # Mission Inspector signals -> workflow controller actions
+        self._mission_inspector.pause_requested.connect(self._on_workflow_pause_requested)
+        self._mission_inspector.resume_requested.connect(self._on_workflow_resume_requested)
+        self._mission_inspector.cancel_requested.connect(self._on_workflow_cancel_requested)
+        self._mission_inspector.rollback_requested.connect(self._on_workflow_rollback_requested)
+        self._mission_inspector.attach_reference_requested.connect(
+            self._on_attach_workflow_reference
+        )
 
         # Inline diff comments -> chat prompt composer
         self._diff_viewer.inline_comment_requested.connect(
@@ -790,6 +948,114 @@ class CodexMainWindow(QMainWindow):
                 pass
         return WorkMode.DEFAULT
 
+    def _selected_workflow_strategy(self) -> WorkflowContextStrategy:
+        raw = self._workflow_strategy_combo.currentData()
+        if isinstance(raw, str):
+            try:
+                return WorkflowContextStrategy(raw)
+            except ValueError:
+                pass
+        return WorkflowContextStrategy.RALPH_LOOP
+
+    def _selected_workflow_fix_policy(self) -> SupervisorFixPolicy:
+        raw = self._workflow_fix_policy_combo.currentData()
+        if isinstance(raw, str):
+            try:
+                return SupervisorFixPolicy(raw)
+            except ValueError:
+                pass
+        return SupervisorFixPolicy.HYBRID
+
+    def _sync_workflow_bar_from_config(self, config: CodexConfig) -> None:
+        """Populate the quick Goal/Workflow bar controls from ``config.workflow``."""
+        wf = config.workflow
+        strat_idx = self._workflow_strategy_combo.findData(wf.context_strategy.value)
+        if strat_idx >= 0:
+            self._workflow_strategy_combo.blockSignals(True)
+            try:
+                self._workflow_strategy_combo.setCurrentIndex(strat_idx)
+            finally:
+                self._workflow_strategy_combo.blockSignals(False)
+
+        policy_idx = self._workflow_fix_policy_combo.findData(wf.supervisor_fix_policy.value)
+        if policy_idx >= 0:
+            self._workflow_fix_policy_combo.blockSignals(True)
+            try:
+                self._workflow_fix_policy_combo.setCurrentIndex(policy_idx)
+            finally:
+                self._workflow_fix_policy_combo.blockSignals(False)
+
+        self._wf_plan_gate_check.setChecked(wf.require_plan_approval)
+        self._wf_worktree_check.setChecked(wf.use_worktree)
+        self._wf_visual_qa_check.setChecked(wf.enable_visual_qa)
+        if wf.verify_commands:
+            self._verify_cmd_input.setText(wf.verify_commands[0])
+        self._update_workflow_bar_visibility()
+
+    def _update_workflow_bar_visibility(self) -> None:
+        """Show Goal or Long-Horizon workflow controls cleanly based on selected mode."""
+        mode = self.selected_mode()
+        is_goal = mode == WorkMode.GOAL
+        is_workflow = mode == WorkMode.WORKFLOW
+        self._workflow_bar.setVisible(is_goal or is_workflow)
+
+        self._wf_strategy_label.setVisible(is_workflow)
+        self._workflow_strategy_combo.setVisible(is_workflow)
+
+        is_supervisor = (
+            is_workflow
+            and self._selected_workflow_strategy()
+            == WorkflowContextStrategy.HIERARCHICAL_SUPERVISOR
+        )
+        self._wf_fix_policy_label.setVisible(is_workflow)
+        self._workflow_fix_policy_combo.setVisible(is_workflow)
+        self._wf_fix_policy_label.setEnabled(is_supervisor)
+        self._workflow_fix_policy_combo.setEnabled(is_supervisor)
+
+        self._verify_cmd_label.setVisible(is_goal or is_workflow)
+        self._verify_cmd_input.setVisible(is_goal or is_workflow)
+
+        self._goal_rounds_label.setVisible(is_goal)
+        self._goal_rounds_spin.setVisible(is_goal)
+
+        self._wf_plan_gate_check.setVisible(is_workflow)
+        self._wf_worktree_check.setVisible(is_workflow)
+        self._wf_visual_qa_check.setVisible(is_workflow)
+        self._wf_queues_btn.setVisible(is_workflow)
+        self._wf_attach_ref_btn.setVisible(is_workflow)
+
+    def _on_mode_changed(self, _index: int) -> None:
+        self._update_workflow_bar_visibility()
+
+    def _on_workflow_strategy_changed(self, _index: int) -> None:
+        self._update_workflow_bar_visibility()
+
+    def _build_effective_workflow_config(self) -> WorkflowConfig:
+        """Build effective ``WorkflowConfig`` merging Settings defaults with quick-bar overrides."""
+        wf_cfg = self._controller.config.workflow.model_copy(deep=True)
+        wf_cfg.context_strategy = self._selected_workflow_strategy()
+        wf_cfg.supervisor_fix_policy = self._selected_workflow_fix_policy()
+        wf_cfg.require_plan_approval = self._wf_plan_gate_check.isChecked()
+        wf_cfg.use_worktree = self._wf_worktree_check.isChecked()
+        wf_cfg.enable_visual_qa = self._wf_visual_qa_check.isChecked()
+        verify_cmd = self._verify_cmd_input.text().strip()
+        if verify_cmd and (
+            not wf_cfg.verify_commands or wf_cfg.verify_commands[0] != verify_cmd
+        ):
+            wf_cfg.verify_commands = [verify_cmd]
+        return wf_cfg
+
+    def _sync_mission_inspector(self, model: ThreadUiModel) -> None:
+        """Update Mission Inspector widget and auto-focus Mission tab on active phase entry."""
+        wf_state = model.workflow_state
+        self._mission_inspector.set_workflow_state(wf_state)
+        thread_id = model.thread.id
+        new_phase = wf_state.phase if wf_state is not None else None
+        prev_phase = self._last_workflow_phase_by_thread.get(thread_id)
+        self._last_workflow_phase_by_thread[thread_id] = new_phase
+        if new_phase in _MISSION_AUTO_FOCUS_PHASES and new_phase != prev_phase:
+            self._right_tabs.setCurrentWidget(self._mission_inspector)
+
     def set_theme(self, theme: ThemeName) -> None:
         """Apply dark or light palette, Qt color scheme, QSS, and titlebar theme."""
         self._current_theme = theme
@@ -810,6 +1076,7 @@ class CodexMainWindow(QMainWindow):
         self._sidebar.set_theme_mode(theme)
         self._chat_panel.set_theme_mode(theme)
         self._diff_viewer.set_theme_mode(theme)
+        self._mission_inspector.set_theme_mode(theme)
         style = self.style()
         if style is not None:
             style.unpolish(self)
@@ -931,6 +1198,7 @@ class CodexMainWindow(QMainWindow):
 
         self._refresh_model_picker_label()
         self._rebuild_model_picker_menu()
+        self._sync_workflow_bar_from_config(config)
 
         from codex_desktop.main import configure_desktop_logging
 
@@ -1067,7 +1335,7 @@ class CodexMainWindow(QMainWindow):
         return parent_model.thread.title if parent_model is not None else None
 
     def select_thread(self, thread_id: str) -> None:
-        """Switch the active thread shown in the center chat and right diff panels."""
+        """Switch the active thread shown in the center chat and right diff/mission panels."""
         self._active_thread_id = thread_id
         self._controller.set_active_thread_id(thread_id)
         self._sidebar.select_thread(thread_id)
@@ -1077,6 +1345,7 @@ class CodexMainWindow(QMainWindow):
         self._sync_composer_selection_from_thread(model)
         self._chat_panel.render_thread(model, parent_title=self._parent_title_for(model))
         self._diff_viewer.set_changes(model.changed_files)
+        self._sync_mission_inspector(model)
         self._schedule_git_diff_refresh(model.thread.worktree_path or model.thread.cwd)
         self._update_context_status(model)
         if not model.items and model.thread.last_seq > 1 and self._controller.is_started:
@@ -1185,6 +1454,7 @@ class CodexMainWindow(QMainWindow):
             self._active_thread_id = None
             self._chat_panel.clear_conversation()
             self._chat_panel.set_activity("idle")
+            self._mission_inspector.set_workflow_state(None)
             self._schedule_git_diff_refresh(workspace.primary_folder)
         self._status_message.setText(f"{status_prefix}: {workspace.name}")
 
@@ -1200,6 +1470,7 @@ class CodexMainWindow(QMainWindow):
             self._active_thread_id = None
             self._chat_panel.clear_conversation()
             self._chat_panel.set_activity("idle")
+            self._mission_inspector.set_workflow_state(None)
             self._schedule_git_diff_refresh(folder)
 
     def _on_project_removed(self, folder: str) -> None:
@@ -1332,14 +1603,27 @@ class CodexMainWindow(QMainWindow):
                 created = await self._create_and_select_thread(cwd)
                 thread_id = created.thread.id
 
+            mode = self.selected_mode()
+            goal_verify_command: str | None = None
+            max_goal_rounds = 3
+            workflow_config: WorkflowConfig | None = None
+            if mode == WorkMode.GOAL:
+                goal_verify_command = self._verify_cmd_input.text().strip() or None
+                max_goal_rounds = self._goal_rounds_spin.value()
+            elif mode == WorkMode.WORKFLOW:
+                workflow_config = self._build_effective_workflow_config()
+
             await self._controller.send_prompt(
                 thread_id,
                 text,
-                mode=self.selected_mode(),
+                mode=mode,
                 provider=self.selected_provider(),
                 model=self.selected_model(),
                 reasoning_effort=self.selected_reasoning_effort(),
                 attachments=attachments or None,
+                goal_verify_command=goal_verify_command,
+                max_goal_rounds=max_goal_rounds,
+                workflow_config=workflow_config,
             )
             self._status_message.setText(f"Running turn on {thread_id}...")
         except Exception as exc:
@@ -1347,6 +1631,143 @@ class CodexMainWindow(QMainWindow):
             self._chat_panel.set_activity("error", f"Error: {exc}")
             self._status_message.setText(f"Error: {exc}")
             raise
+
+    def _on_steer_requested(self, text: str) -> None:
+        cleaned = text.strip()
+        if self._active_thread_id is None or not cleaned:
+            return
+        self._status_message.setText(f"Sending steering instruction: {cleaned[:50]}...")
+        self._schedule_task(self._steer_active_turn_async(self._active_thread_id, cleaned))
+
+    async def _steer_active_turn_async(self, thread_id: str, text: str) -> None:
+        if not self._controller.is_started:
+            return
+        accepted = await self._controller.steer_active_turn(thread_id, text)
+        self._status_message.setText(
+            f"Steered active turn on {thread_id}"
+            if accepted
+            else f"No active turn to steer on {thread_id}"
+        )
+
+    def _on_workflow_plan_approved(self, feedback: str) -> None:
+        if self._active_thread_id is None:
+            return
+        self._status_message.setText("Approving workflow plan & starting execution...")
+        self._schedule_task(
+            self._approve_workflow_plan_async(
+                self._active_thread_id,
+                approved=True,
+                feedback=feedback,
+            )
+        )
+
+    def _on_workflow_plan_revise_requested(self, feedback: str) -> None:
+        if self._active_thread_id is None:
+            return
+        self._status_message.setText("Requesting workflow plan revision...")
+        self._schedule_task(
+            self._approve_workflow_plan_async(
+                self._active_thread_id,
+                approved=False,
+                feedback=feedback,
+            )
+        )
+
+    async def _approve_workflow_plan_async(
+        self,
+        thread_id: str,
+        *,
+        approved: bool,
+        feedback: str,
+    ) -> None:
+        if not self._controller.is_started:
+            return
+        await self._controller.approve_workflow_plan(
+            thread_id,
+            approved=approved,
+            feedback=feedback,
+        )
+
+    def _on_workflow_pause_requested(self) -> None:
+        if self._active_thread_id is None:
+            return
+        self._status_message.setText("Pausing workflow...")
+        self._schedule_task(self._pause_workflow_async(self._active_thread_id))
+
+    async def _pause_workflow_async(self, thread_id: str) -> None:
+        if not self._controller.is_started:
+            return
+        await self._controller.pause_workflow(thread_id)
+        self._status_message.setText(f"Workflow paused ({thread_id})")
+
+    def _on_workflow_resume_requested(self) -> None:
+        if self._active_thread_id is None:
+            return
+        self._status_message.setText("Resuming workflow...")
+        self._schedule_task(self._resume_workflow_async(self._active_thread_id))
+
+    async def _resume_workflow_async(self, thread_id: str) -> None:
+        if not self._controller.is_started:
+            return
+        await self._controller.resume_workflow(thread_id)
+        self._status_message.setText(f"Workflow resumed ({thread_id})")
+
+    def _on_workflow_cancel_requested(self) -> None:
+        if self._active_thread_id is None:
+            return
+        self._status_message.setText("Cancelling workflow...")
+        self._schedule_task(self._cancel_workflow_async(self._active_thread_id))
+
+    async def _cancel_workflow_async(self, thread_id: str) -> None:
+        if not self._controller.is_started:
+            return
+        await self._controller.cancel_workflow(thread_id)
+        self._status_message.setText(f"Workflow cancelled ({thread_id})")
+
+    def _on_workflow_rollback_requested(self, checkpoint_id: str) -> None:
+        if self._active_thread_id is None or not checkpoint_id:
+            return
+        self._status_message.setText(f"Rolling back workflow to {checkpoint_id}...")
+        self._schedule_task(
+            self._rollback_workflow_async(self._active_thread_id, checkpoint_id)
+        )
+
+    async def _rollback_workflow_async(self, thread_id: str, checkpoint_id: str) -> None:
+        if not self._controller.is_started:
+            return
+        restored, _state = await self._controller.rollback_workflow(thread_id, checkpoint_id)
+        if restored:
+            self._status_message.setText(f"Rolled back workspace to checkpoint {checkpoint_id}")
+            self._schedule_git_diff_refresh()
+        else:
+            self._status_message.setText(f"Rollback failed for checkpoint {checkpoint_id}")
+
+    def _on_attach_workflow_reference(self) -> None:
+        start_dir = self._active_workspace_cwd()
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Attach Workflow Reference",
+            start_dir,
+            "All Files (*)",
+        )
+        if not file_path:
+            return
+        self._status_message.setText(f"Attaching reference: {Path(file_path).name}...")
+        self._schedule_task(self._attach_workflow_reference_async(file_path))
+
+    async def _attach_workflow_reference_async(self, file_path: str) -> None:
+        if not self._controller.is_started:
+            await self._controller.start()
+        thread_id = self._active_thread_id
+        if thread_id is None:
+            cwd = self._sidebar.selected_project_cwd() or self._default_cwd
+            created = await self._create_and_select_thread(cwd)
+            thread_id = created.thread.id
+        attached_path, _state = await self._controller.attach_workflow_reference(
+            thread_id,
+            file_path,
+        )
+        self._status_message.setText(f"Attached reference: {Path(attached_path).name}")
 
     def _on_interrupt_requested(self) -> None:
         if self._active_thread_id is None:
@@ -1578,6 +1999,7 @@ class CodexMainWindow(QMainWindow):
             if model is not None:
                 self._chat_panel.render_thread(model, parent_title=self._parent_title_for(model))
                 self._diff_viewer.set_changes(model.changed_files)
+                self._sync_mission_inspector(model)
                 self._update_context_status(model)
                 if model.run_state == "running" and model.activity_text:
                     self._status_message.setText(model.activity_text)

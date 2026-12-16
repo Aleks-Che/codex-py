@@ -55,6 +55,9 @@ from codex_protocol import (
     ThreadItem,
     UserMessageItem,
     WebSearchItem,
+    WorkflowPhase,
+    WorkflowState,
+    WorkflowUpdateItem,
 )
 
 _SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
@@ -543,8 +546,11 @@ def _is_work_step_item(item: ThreadItem) -> bool:
 
     Matches official Codex (`codex-rs/tui/src/transcript_view/turn_details.rs`):
     all ``AgentMessageItem`` messages (both intermediate ``commentary`` and ``final_answer``),
-    ``UserMessageItem``, and ``PlanItem`` render directly inline and break adjacent tool groups.
+    ``UserMessageItem``, and ``PlanItem`` render directly inline and break adjacent tool groups,
+    while ``WorkflowUpdateItem`` and tool/reasoning steps fold cleanly into step groups.
     """
+    if isinstance(item, WorkflowUpdateItem):
+        return True
     return not isinstance(item, (UserMessageItem, AgentMessageItem, PlanItem))
 
 
@@ -554,6 +560,7 @@ def _describe_work_group(items: list[ThreadItem]) -> str:
     edited = 0
     commands = 0
     subagents = 0
+    workflow_updates = 0
     other_tools = 0
     reasoning = 0
 
@@ -569,6 +576,8 @@ def _describe_work_group(items: list[ThreadItem]) -> str:
             commands += 1
         elif isinstance(item, CollabToolCallItem):
             subagents += 1
+        elif isinstance(item, WorkflowUpdateItem):
+            workflow_updates += 1
         elif isinstance(item, (McpToolCallItem, WebSearchItem)):
             other_tools += 1
         elif isinstance(item, ReasoningItem):
@@ -585,6 +594,9 @@ def _describe_work_group(items: list[ThreadItem]) -> str:
         parts.append(f"Ran {commands} {'command' if commands == 1 else 'commands'}")
     if subagents:
         parts.append(f"{subagents} {'subagent' if subagents == 1 else 'subagents'}")
+    if workflow_updates:
+        noun = "workflow update" if workflow_updates == 1 else "workflow updates"
+        parts.append(f"{workflow_updates} {noun}")
     if other_tools:
         parts.append(f"{other_tools} {'tool call' if other_tools == 1 else 'tool calls'}")
 
@@ -847,6 +859,8 @@ def _summarize_step(item: ThreadItem) -> tuple[str, str, bool]:
             item.summary,
             False,
         )
+    if isinstance(item, WorkflowUpdateItem):
+        return (f"Workflow [{item.phase.value}] · {item.summary[:56]}", item.summary, False)
     if isinstance(item, AgentMessageItem):
         text = item.text.strip()
         first = text.splitlines()[0][:64] if text else "Commentary"
@@ -1669,6 +1683,146 @@ class ApprovalCardWidget(QFrame):
         self.decision_made.emit(req_id, decision_value)
 
 
+class PlanApprovalCardWidget(QFrame):
+    """Inline workflow plan review, clarification, and approval gate card above composer."""
+
+    approved = Signal(str)
+    revise_requested = Signal(str)
+    cancel_requested = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("planApprovalCard")
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.setVisible(False)
+
+        self._workflow_id: str | None = None
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(6)
+
+        self._title_label = QLabel(
+            "📋 Review & Approve Plan Before Autonomous Execution",
+            self,
+        )
+        self._title_label.setObjectName("planApprovalTitle")
+        self._title_label.setWordWrap(True)
+        layout.addWidget(self._title_label)
+
+        self._summary_label = QLabel("", self)
+        self._summary_label.setObjectName("planApprovalSummary")
+        self._summary_label.setWordWrap(True)
+        layout.addWidget(self._summary_label)
+
+        self._questions_label = QLabel("", self)
+        self._questions_label.setObjectName("planApprovalQuestions")
+        self._questions_label.setWordWrap(True)
+        self._questions_label.setVisible(False)
+        layout.addWidget(self._questions_label)
+
+        self._feedback_input = QLineEdit(self)
+        self._feedback_input.setObjectName("planFeedbackInput")
+        self._feedback_input.setPlaceholderText(
+            "Optional clarifications or requested plan edits..."
+        )
+        layout.addWidget(self._feedback_input)
+
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 0, 0, 0)
+        btn_row.setSpacing(6)
+
+        self._approve_btn = QPushButton("Approve & Start", self)
+        self._approve_btn.setObjectName("approveButton")
+        self._approve_btn.clicked.connect(self._on_approve_clicked)
+        btn_row.addWidget(self._approve_btn)
+
+        self._revise_btn = QPushButton("Revise Plan", self)
+        self._revise_btn.setObjectName("secondaryButton")
+        self._revise_btn.clicked.connect(self._on_revise_clicked)
+        btn_row.addWidget(self._revise_btn)
+
+        self._cancel_btn = QPushButton("Cancel", self)
+        self._cancel_btn.setProperty("role", "danger")
+        self._cancel_btn.clicked.connect(self._on_cancel_clicked)
+        btn_row.addWidget(self._cancel_btn)
+
+        btn_row.addStretch(1)
+        layout.addLayout(btn_row)
+
+    @property
+    def title_label(self) -> QLabel:
+        return self._title_label
+
+    @property
+    def summary_label(self) -> QLabel:
+        return self._summary_label
+
+    @property
+    def questions_label(self) -> QLabel:
+        return self._questions_label
+
+    @property
+    def feedback_input(self) -> QLineEdit:
+        return self._feedback_input
+
+    @property
+    def approve_button(self) -> QPushButton:
+        return self._approve_btn
+
+    @property
+    def revise_button(self) -> QPushButton:
+        return self._revise_btn
+
+    @property
+    def cancel_button(self) -> QPushButton:
+        return self._cancel_btn
+
+    def set_workflow_state(self, state: WorkflowState | None) -> None:
+        """Show card only while workflow awaits user plan approval; hide otherwise."""
+        if state is None or state.phase != WorkflowPhase.AWAITING_APPROVAL:
+            self._workflow_id = None
+            self.setVisible(False)
+            return
+
+        if state.workflow_id != self._workflow_id:
+            self._feedback_input.clear()
+            self._workflow_id = state.workflow_id
+
+        summary = (
+            f"{len(state.milestones)} milestone(s) · "
+            f"Strategy: {state.config.context_strategy.value}"
+        )
+        self._summary_label.setText(summary)
+
+        questions = [q.strip() for q in state.clarification_questions if q.strip()]
+        if questions:
+            formatted = "Clarification questions:\n" + "\n".join(
+                f"• {q}" for q in questions
+            )
+            self._questions_label.setText(formatted)
+            self._questions_label.setVisible(True)
+        else:
+            self._questions_label.clear()
+            self._questions_label.setVisible(False)
+
+        self.setVisible(True)
+
+    def _on_approve_clicked(self) -> None:
+        feedback = self._feedback_input.text().strip()
+        self._feedback_input.clear()
+        self.approved.emit(feedback)
+
+    def _on_revise_clicked(self) -> None:
+        feedback = self._feedback_input.text().strip()
+        self._feedback_input.clear()
+        self.revise_requested.emit(feedback)
+
+    def _on_cancel_clicked(self) -> None:
+        self._feedback_input.clear()
+        self.cancel_requested.emit()
+
+
 def _format_user_item_text(item: UserMessageItem) -> str:
     parts: list[str] = []
     for entry in item.content:
@@ -1740,6 +1894,15 @@ def _item_render_signature(item: ThreadItem) -> tuple[object, ...]:
         return ("tool", item.id, item.status.value, item.tool_name, len(item.output))
     if isinstance(item, PlanItem):
         return ("plan", item.id, item.status.value, len(item.markdown))
+    if isinstance(item, WorkflowUpdateItem):
+        return (
+            "workflow_update",
+            item.id,
+            item.status.value,
+            item.phase.value,
+            item.iteration,
+            item.summary,
+        )
     return (type(item).__name__, item.id, item.status.value)
 
 
@@ -1747,6 +1910,10 @@ class ChatPanelWidget(QWidget):
     """Center panel: flat Codex-style chat, grouped step dropdowns, YOLO toggle, and composer."""
 
     prompt_submitted = Signal(str, list)
+    steer_requested = Signal(str)
+    workflow_plan_approved = Signal(str)
+    workflow_plan_revise_requested = Signal(str)
+    workflow_cancel_requested = Signal()
     regenerate_requested = Signal(str, str)  # (user_item_id, text)
     edit_message_requested = Signal(str, str)  # (user_item_id, edited_text)
     fork_from_item_requested = Signal(str)  # (final_agent_item_id)
@@ -1845,6 +2012,15 @@ class ChatPanelWidget(QWidget):
         self._approval_card.decision_made.connect(self._on_approval_decision)
         root.addWidget(self._approval_card)
 
+        # Inline workflow plan approval & clarification card
+        self._plan_approval_card = PlanApprovalCardWidget(self)
+        self._plan_approval_card.approved.connect(self.workflow_plan_approved.emit)
+        self._plan_approval_card.revise_requested.connect(
+            self.workflow_plan_revise_requested.emit
+        )
+        self._plan_approval_card.cancel_requested.connect(self.workflow_cancel_requested.emit)
+        root.addWidget(self._plan_approval_card)
+
         # Composer container
         composer_frame = QFrame(self)
         composer_frame.setObjectName("composer")
@@ -1905,9 +2081,16 @@ class ChatPanelWidget(QWidget):
 
         controls_row.addStretch(1)
 
-        # Compact inline spinner + elapsed timer directly to the left of Stop
+        # Compact inline spinner + elapsed timer directly to the left of Steer/Stop
         self._activity_banner = ActivityIndicatorWidget(composer_frame)
         controls_row.addWidget(self._activity_banner)
+
+        self._steer_btn = QPushButton("Steer", composer_frame)
+        self._steer_btn.setObjectName("secondaryButton")
+        self._steer_btn.setToolTip("Send mid-turn steering instruction to running agent")
+        self._steer_btn.setVisible(False)
+        self._steer_btn.clicked.connect(self._on_steer_clicked)
+        controls_row.addWidget(self._steer_btn)
 
         self._stop_btn = QPushButton("", composer_frame)
         self._stop_btn.setObjectName("interruptButton")
@@ -1940,6 +2123,10 @@ class ChatPanelWidget(QWidget):
         return self._approval_card
 
     @property
+    def plan_approval_card(self) -> PlanApprovalCardWidget:
+        return self._plan_approval_card
+
+    @property
     def attach_button(self) -> QPushButton:
         return self._attach_btn
 
@@ -1950,6 +2137,10 @@ class ChatPanelWidget(QWidget):
     @property
     def activity_banner(self) -> ActivityIndicatorWidget:
         return self._activity_banner
+
+    @property
+    def steer_button(self) -> QPushButton:
+        return self._steer_btn
 
     @property
     def send_button(self) -> QPushButton:
@@ -2030,6 +2221,7 @@ class ChatPanelWidget(QWidget):
     def set_running(self, running: bool) -> None:
         """Mutually exclusive controls: Stop enabled only while running; Send only while idle."""
         self._is_running = running
+        self._steer_btn.setVisible(running)
         self._stop_btn.setEnabled(running)
         self._send_btn.setEnabled(not running)
         self._refresh_action_icons()
@@ -2050,6 +2242,7 @@ class ChatPanelWidget(QWidget):
         if not self._is_rebuilding:
             self._has_history = False
             self._send_btn.setToolTip("Send message (Enter)")
+            self._plan_approval_card.set_workflow_state(None)
         while self._messages_layout.count() > 1:
             child = self._messages_layout.takeAt(0)
             if child is not None:
@@ -2124,6 +2317,8 @@ class ChatPanelWidget(QWidget):
             self.show_approval(pending_event)
         else:
             self._approval_card.clear_request()
+
+        self._plan_approval_card.set_workflow_state(model.workflow_state)
 
         ordered_items = _extract_model_items(model)
         self._has_history = bool(ordered_items)
@@ -2607,6 +2802,15 @@ class ChatPanelWidget(QWidget):
         self._attachments_bar.setText(f"Attachments ({len(self._attachments)}): {names}")
         self._attachments_bar.setVisible(True)
         self._clear_attachments_btn.setVisible(True)
+
+    def _on_steer_clicked(self) -> None:
+        if not self._is_running:
+            return
+        text = self._prompt_edit.toPlainText().strip()
+        if not text:
+            return
+        self._prompt_edit.clear()
+        self.steer_requested.emit(text)
 
     def _on_send_clicked(self) -> None:
         if self._is_running:

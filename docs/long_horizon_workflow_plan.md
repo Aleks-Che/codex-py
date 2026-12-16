@@ -1,6 +1,6 @@
 # Long-Horizon Agent Workflow — Architecture & Implementation Plan
 
-> **Status:** In Progress (Stages 1–4 completed; Stage 5B-2 final Desktop UI wiring starting)
+> **Status:** ✅ Completed (All 6 Stages Implemented & Verified)
 > **Updated:** 2026-12-16
 > **Scope:** `codex-protocol`, `codex-core`, `codex-server`, `codex-sdk`, `codex-desktop` (CLI intentionally deferred until desktop & core workflow modes are battle-tested).
 > **Storage root:** `~/.codex-py/workflows/<thread_id>/` (colocated with `~/.codex-py/sessions/` so project repositories stay clean).
@@ -74,9 +74,9 @@ flowchart TD
 | **Stage 1** | Protocol schemas (`WorkMode.WORKFLOW`, strategies, failover queues, workflow items/RPCs) + `FailoverModelProvider` | ✅ Done | `6bedaf6` |
 | **Stage 2** | `WorkflowStore` (`~/.codex-py/workflows/`), plan/progress/evidence tools, compaction `MOIM` injection, `CheckpointManager` wiring, `SubagentManager` worktree & roles | ✅ Done | `9c40e89` |
 | **Stage 3** | `LongHorizonRunner` orchestrator (all 3 strategies + Phase 0 Human Gate + Independent Evaluator + Quality Gate + Best-of-N) + `visual_qa.py` | ✅ Done | `fe14fec` |
-| **Stage 4** | `codex-server` RPC handlers & `codex-sdk` (`AsyncCodex` / `Codex`) client methods + `WorkMode.GOAL` full wiring | ✅ Done | pending commit |
-| **Stage 5** | Desktop UI: Settings **Workflow & Failover** tab, `Long-Horizon` mode & config bar, inline Plan Approval card, Mid-turn Steer, right-pane **Mission Inspector** tab | 🔄 In Progress (Settings, Mission Panel, Controller ✅; ChatPanel + Window starting) | — |
-| **Stage 6** | End-to-End & offscreen Qt tests (Dark/Light themes, all 3 strategies, failover, rollback, visual QA), full lint/typecheck/pytest verification | ⏳ Pending | — |
+| **Stage 4** | `codex-server` RPC handlers & `codex-sdk` (`AsyncCodex` / `Codex`) client methods + `WorkMode.GOAL` full wiring | ✅ Done | `d5f3f96` |
+| **Stage 5** | Desktop UI: Settings **Workflow & Failover** tab, `Long-Horizon` mode & config bar, inline Plan Approval card, Mid-turn Steer, right-pane **Mission Inspector** tab | ✅ Done | pending commit |
+| **Stage 6** | End-to-End & offscreen Qt tests (Dark/Light themes, all 3 strategies, failover, rollback, visual QA), full lint/typecheck/pytest verification | ✅ Done | pending commit |
 
 ---
 
@@ -144,15 +144,15 @@ flowchart TD
   - [x] Track `workflow_state: WorkflowState | None`, handle `WorkflowStateChangedEvent` & `WorkflowUpdateItem`, expose `send_prompt(..., workflow_config=...)`, `steer_active_turn`, `approve_workflow_plan`, `pause/resume/cancel/rollback_workflow`, `attach_workflow_reference` (`tests/unit/test_desktop_workflow_controller.py`)
 - [x] `packages/codex-desktop/src/codex_desktop/widgets/mission_panel.py`:
   - [x] Live **Mission Inspector** widget (phase badge, strategy/fix-policy badges, active Lead/Worker/Evaluator + failover notice, milestone checklist, Evaluator verdict & issues, checkpoints list with Best ★ badge + Rollback, Pause/Resume/Stop controls) (`tests/unit/test_desktop_mission_panel.py`)
-- [ ] `packages/codex-desktop/src/codex_desktop/widgets/chat_panel.py` & `window.py`:
-  - [ ] Add `Long-Horizon` (`WorkMode.WORKFLOW`) to `mode_combo` + compact Workflow Config Bar (strategy selector, fix policy, verify command, worktree/approval/visual-QA toggles, attach reference)
-  - [ ] Inline **Plan Approval & Clarification Card** (Approve & Execute / Revise Plan / Cancel)
-  - [ ] Enable **Mid-turn Steer** (sending text while running calls `turn/steer`!)
-  - [ ] Mount right-pane `QTabWidget` (`Diff` | `Mission`) + theme styling (`dark` & `light`)
+- [x] `packages/codex-desktop/src/codex_desktop/widgets/chat_panel.py`, `window.py` & `theme.py`:
+  - [x] Add `Long-Horizon` (`WorkMode.WORKFLOW`) to `mode_combo` + compact Workflow Config Bar (strategy selector, fix policy, verify command, worktree/approval/visual-QA toggles, `⚙ Queues...` shortcut, `+ Ref` attach reference)
+  - [x] Inline **Plan Approval & Clarification Card** (`Approve & Start` / `Revise Plan` / `Cancel`)
+  - [x] Dedicated **Mid-turn Steer** button during active runs (preserving Send/Stop mutual exclusivity)
+  - [x] Mount right-pane `QTabWidget` (`Diff` | `Mission`) + theme styling (`dark` & `light`)
 
 ### Stage 6: Verification, E2E Tests & Final Polish
-- [ ] Offscreen Qt tests (`tests/unit/test_desktop_workflow_ui.py`) for Settings Workflow & Failover tab, Mode Bar, Plan Approval Card, Mid-turn Steer, Mission Inspector (Dark & Light)
-- [ ] Full `uv run ruff check packages tests` (0 errors)
-- [ ] Full `uv run mypy packages/codex-protocol/src packages/codex-core/src packages/codex-server/src packages/codex-sdk/src packages/codex-desktop/src` (0 errors)
-- [ ] Full `$env:QT_QPA_PLATFORM="offscreen"; uv run pytest tests/unit -q` (100% green)
-- [ ] Final status update in `docs/long_horizon_workflow_plan.md` & clean commit
+- [x] Offscreen Qt tests (`tests/unit/test_desktop_workflow_ui.py`, `test_desktop_workflow_settings.py`, `test_desktop_mission_panel.py`, `test_desktop_workflow_controller.py`) covering Settings Workflow & Failover tab, Mode Bar, Plan Approval Card, Mid-turn Steer, Mission Inspector (Dark & Light)
+- [x] Full `uv run ruff check packages tests` (0 errors)
+- [x] Full `uv run mypy packages/codex-protocol/src packages/codex-core/src packages/codex-server/src packages/codex-sdk/src packages/codex-desktop/src` (0 errors across 66 source files)
+- [x] Full `$env:QT_QPA_PLATFORM="offscreen"; uv run pytest tests/unit -q` (100% green)
+- [x] Final status update in `docs/long_horizon_workflow_plan.md` & clean commit

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 
 from PySide6.QtCore import Qt
@@ -47,10 +47,14 @@ from codex_protocol import (
     ApprovalPolicy,
     CodexConfig,
     ModelProviderConfig,
+    ModelQueueEntry,
     ProviderCapabilities,
     ProviderModelConfig,
     ReasoningEffort,
+    SupervisorFixPolicy,
     WireApi,
+    WorkflowConfig,
+    WorkflowContextStrategy,
 )
 
 ProbeFn = Callable[[ModelProviderConfig, str | None], Awaitable[ProviderProbeResult]]
@@ -144,6 +148,317 @@ _REASONING_EFFORT_OPTIONS: tuple[tuple[str, ReasoningEffort], ...] = (
     ("extra_high", ReasoningEffort.EXTRA_HIGH),
 )
 
+_WORKFLOW_STRATEGY_OPTIONS: tuple[tuple[str, WorkflowContextStrategy], ...] = (
+    ("Continuous (Compaction)", WorkflowContextStrategy.CONTINUOUS),
+    ("Fresh Context per Iteration (Ralph Loop)", WorkflowContextStrategy.RALPH_LOOP),
+    ("Supervisor + Ralph Workers", WorkflowContextStrategy.HIERARCHICAL_SUPERVISOR),
+)
+
+_SUPERVISOR_FIX_POLICY_OPTIONS: tuple[tuple[str, SupervisorFixPolicy], ...] = (
+    ("Delegate to fresh Worker", SupervisorFixPolicy.DELEGATE_FRESH_WORKER),
+    ("Supervisor fixes directly", SupervisorFixPolicy.SUPERVISOR_FIXES),
+    ("Hybrid (Worker retries, then Supervisor fixes)", SupervisorFixPolicy.HYBRID),
+)
+
+_QUEUE_EFFORT_OPTIONS: tuple[tuple[str, ReasoningEffort | None], ...] = (
+    ("Default", None),
+    ("low", ReasoningEffort.LOW),
+    ("medium", ReasoningEffort.MEDIUM),
+    ("high", ReasoningEffort.HIGH),
+    ("extra_high", ReasoningEffort.EXTRA_HIGH),
+)
+
+
+class _ModelQueueEditorWidget(QWidget):
+    """Reusable ordered editor for a priority failover list of ``ModelQueueEntry`` items."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._entries: list[ModelQueueEntry] = []
+        self._models_by_provider: dict[str, list[str]] = {}
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.setSpacing(6)
+
+        # Ordered priority list + action buttons
+        list_row = QHBoxLayout()
+        list_row.setSpacing(8)
+
+        self.list_widget = QListWidget(self)
+        self.list_widget.setObjectName("queueListWidget")
+        self.list_widget.setMinimumHeight(110)
+        self.list_widget.setMaximumHeight(165)
+        list_row.addWidget(self.list_widget, stretch=1)
+
+        btn_col = QVBoxLayout()
+        btn_col.setSpacing(4)
+
+        self.up_button = QPushButton("▲ Up", self)
+        self.up_button.setObjectName("queueMoveUpButton")
+        btn_col.addWidget(self.up_button)
+
+        self.down_button = QPushButton("▼ Down", self)
+        self.down_button.setObjectName("queueMoveDownButton")
+        btn_col.addWidget(self.down_button)
+
+        self.toggle_button = QPushButton("Toggle On/Off", self)
+        self.toggle_button.setObjectName("queueToggleButton")
+        btn_col.addWidget(self.toggle_button)
+
+        self.remove_button = QPushButton("Remove", self)
+        self.remove_button.setObjectName("queueRemoveButton")
+        self.remove_button.setProperty("role", "danger")
+        btn_col.addWidget(self.remove_button)
+
+        btn_col.addStretch(1)
+        list_row.addLayout(btn_col)
+        root.addLayout(list_row)
+
+        # Compact add row: provider / model / reasoning effort / cooldown / + Add
+        add_row = QHBoxLayout()
+        add_row.setSpacing(6)
+
+        self.provider_combo = QComboBox(self)
+        self.provider_combo.setObjectName("queueProviderCombo")
+        self.provider_combo.setEditable(True)
+        self.provider_combo.setMinimumWidth(115)
+        provider_edit = self.provider_combo.lineEdit()
+        if provider_edit is not None:
+            provider_edit.setPlaceholderText("Provider ID")
+        add_row.addWidget(self.provider_combo, stretch=2)
+
+        self.model_combo = QComboBox(self)
+        self.model_combo.setObjectName("queueModelCombo")
+        self.model_combo.setEditable(True)
+        self.model_combo.setMinimumWidth(150)
+        model_edit = self.model_combo.lineEdit()
+        if model_edit is not None:
+            model_edit.setPlaceholderText("Model ID")
+        add_row.addWidget(self.model_combo, stretch=3)
+
+        self.effort_combo = QComboBox(self)
+        self.effort_combo.setObjectName("queueEffortCombo")
+        for label, effort in _QUEUE_EFFORT_OPTIONS:
+            self.effort_combo.addItem(label, effort.value if effort is not None else None)
+        self.effort_combo.setToolTip("Optional reasoning effort override for this target")
+        add_row.addWidget(self.effort_combo, stretch=1)
+
+        self.cooldown_spin = QSpinBox(self)
+        self.cooldown_spin.setObjectName("queueCooldownSpin")
+        self.cooldown_spin.setRange(5, 86_400)
+        self.cooldown_spin.setSingleStep(30)
+        self.cooldown_spin.setValue(300)
+        self.cooldown_spin.setSuffix(" s")
+        self.cooldown_spin.setToolTip(
+            "Cooldown seconds after rate-limit / quota exhaustion before retrying this target"
+        )
+        add_row.addWidget(self.cooldown_spin)
+
+        self.add_button = QPushButton("+ Add", self)
+        self.add_button.setObjectName("queueAddButton")
+        add_row.addWidget(self.add_button)
+
+        root.addLayout(add_row)
+
+        self.provider_combo.currentTextChanged.connect(self._on_provider_text_changed)
+        self.add_button.clicked.connect(self._on_add_clicked)
+        self.up_button.clicked.connect(self._on_move_up_clicked)
+        self.down_button.clicked.connect(self._on_move_down_clicked)
+        self.toggle_button.clicked.connect(self._on_toggle_clicked)
+        self.remove_button.clicked.connect(self._on_remove_clicked)
+        self.list_widget.currentRowChanged.connect(self._update_button_states)
+
+        self._update_button_states(-1)
+
+    @staticmethod
+    def _format_entry(index: int, entry: ModelQueueEntry) -> str:
+        status = "ON" if entry.enabled else "OFF"
+        effort_label = (
+            entry.reasoning_effort.value if entry.reasoning_effort is not None else "default"
+        )
+        return (
+            f"[{status}] #{index + 1} {entry.provider} / {entry.model} "
+            f"[{effort_label}] (cooldown {entry.cooldown_seconds}s)"
+        )
+
+    def set_entries(self, entries: list[ModelQueueEntry]) -> None:
+        """Replace all entries in priority order."""
+        self._entries = [entry.model_copy(deep=True) for entry in entries]
+        self._rebuild_list(select_row=0 if self._entries else -1)
+
+    def entries(self) -> list[ModelQueueEntry]:
+        """Return deep copies of the ordered ``ModelQueueEntry`` items."""
+        return [entry.model_copy(deep=True) for entry in self._entries]
+
+    def refresh_providers(
+        self,
+        config: CodexConfig | Mapping[str, ModelProviderConfig],
+        *,
+        discovered_models_by_provider: Mapping[str, list[str]] | None = None,
+    ) -> None:
+        """Refresh provider and per-provider model dropdowns from ``config``."""
+        providers = config.model_providers if isinstance(config, CodexConfig) else config
+        models_map: dict[str, list[str]] = {}
+        for pid, pcfg in providers.items():
+            seen: list[str] = []
+            for saved in pcfg.models:
+                mid = saved.id.strip()
+                if mid and mid not in seen:
+                    seen.append(mid)
+            if discovered_models_by_provider:
+                for disc in discovered_models_by_provider.get(pid, []):
+                    mid = disc.strip()
+                    if mid and mid not in seen:
+                        seen.append(mid)
+            models_map[pid] = seen
+        self._models_by_provider = models_map
+
+        prev_provider = self.provider_combo.currentText().strip()
+        self.provider_combo.blockSignals(True)
+        try:
+            self.provider_combo.clear()
+            for pid in providers:
+                self.provider_combo.addItem(pid, pid)
+            if prev_provider:
+                existing_idx = self.provider_combo.findData(prev_provider)
+                if existing_idx >= 0:
+                    self.provider_combo.setCurrentIndex(existing_idx)
+                else:
+                    self.provider_combo.setCurrentText(prev_provider)
+            elif self.provider_combo.count() > 0:
+                self.provider_combo.setCurrentIndex(0)
+        finally:
+            self.provider_combo.blockSignals(False)
+
+        self._populate_models_for_provider(
+            self.provider_combo.currentText().strip(),
+            preserve_current=True,
+        )
+
+    def add_entry(self, entry: ModelQueueEntry | None = None) -> bool:
+        """Append ``entry`` (or build one from the add-row controls) to the queue."""
+        if entry is None:
+            provider = self.provider_combo.currentText().strip()
+            model = self.model_combo.currentText().strip()
+            if not provider or not model:
+                return False
+            raw_effort = self.effort_combo.currentData()
+            effort = ReasoningEffort(raw_effort) if isinstance(raw_effort, str) else None
+            entry = ModelQueueEntry(
+                provider=provider,
+                model=model,
+                reasoning_effort=effort,
+                enabled=True,
+                cooldown_seconds=int(self.cooldown_spin.value()),
+            )
+        else:
+            entry = entry.model_copy(deep=True)
+
+        self._entries.append(entry)
+        self._rebuild_list(select_row=len(self._entries) - 1)
+        return True
+
+    def move_selected_up(self) -> bool:
+        """Move the currently selected entry one slot higher in priority."""
+        row = self.list_widget.currentRow()
+        if row <= 0 or row >= len(self._entries):
+            return False
+        self._entries[row - 1], self._entries[row] = self._entries[row], self._entries[row - 1]
+        self._rebuild_list(select_row=row - 1)
+        return True
+
+    def move_selected_down(self) -> bool:
+        """Move the currently selected entry one slot lower in priority."""
+        row = self.list_widget.currentRow()
+        if row < 0 or row >= len(self._entries) - 1:
+            return False
+        self._entries[row], self._entries[row + 1] = self._entries[row + 1], self._entries[row]
+        self._rebuild_list(select_row=row + 1)
+        return True
+
+    def toggle_selected_enabled(self) -> bool:
+        """Toggle the ``enabled`` flag on the currently selected entry."""
+        row = self.list_widget.currentRow()
+        if not (0 <= row < len(self._entries)):
+            return False
+        current = self._entries[row]
+        self._entries[row] = current.model_copy(update={"enabled": not current.enabled})
+        self._rebuild_list(select_row=row)
+        return True
+
+    def remove_selected(self) -> bool:
+        """Remove the currently selected entry from the queue."""
+        row = self.list_widget.currentRow()
+        if not (0 <= row < len(self._entries)):
+            return False
+        self._entries.pop(row)
+        next_row = min(row, len(self._entries) - 1) if self._entries else -1
+        self._rebuild_list(select_row=next_row)
+        return True
+
+    def _populate_models_for_provider(
+        self,
+        provider_id: str,
+        *,
+        preserve_current: bool,
+    ) -> None:
+        prev_model = self.model_combo.currentText().strip() if preserve_current else ""
+        models = self._models_by_provider.get(provider_id, [])
+        self.model_combo.blockSignals(True)
+        try:
+            self.model_combo.clear()
+            for mid in models:
+                self.model_combo.addItem(mid, mid)
+            if preserve_current and prev_model:
+                self.model_combo.setCurrentText(prev_model)
+            elif models:
+                self.model_combo.setCurrentIndex(0)
+            else:
+                self.model_combo.setCurrentText("")
+        finally:
+            self.model_combo.blockSignals(False)
+
+    def _rebuild_list(self, *, select_row: int = -1) -> None:
+        self.list_widget.blockSignals(True)
+        try:
+            self.list_widget.clear()
+            for idx, entry in enumerate(self._entries):
+                self.list_widget.addItem(self._format_entry(idx, entry))
+            if 0 <= select_row < len(self._entries):
+                self.list_widget.setCurrentRow(select_row)
+            else:
+                select_row = -1
+        finally:
+            self.list_widget.blockSignals(False)
+        self._update_button_states(select_row)
+
+    def _update_button_states(self, row: int) -> None:
+        count = len(self._entries)
+        has_sel = 0 <= row < count
+        self.up_button.setEnabled(has_sel and row > 0)
+        self.down_button.setEnabled(has_sel and row < count - 1)
+        self.toggle_button.setEnabled(has_sel)
+        self.remove_button.setEnabled(has_sel)
+
+    def _on_provider_text_changed(self, text: str) -> None:
+        self._populate_models_for_provider(text.strip(), preserve_current=False)
+
+    def _on_add_clicked(self) -> None:
+        self.add_entry()
+
+    def _on_move_up_clicked(self) -> None:
+        self.move_selected_up()
+
+    def _on_move_down_clicked(self) -> None:
+        self.move_selected_down()
+
+    def _on_toggle_clicked(self) -> None:
+        self.toggle_selected_enabled()
+
+    def _on_remove_clicked(self) -> None:
+        self.remove_selected()
+
 
 async def _default_probe_provider(
     provider_cfg: ModelProviderConfig,
@@ -202,6 +517,7 @@ class SettingsDialog(QDialog):
         self._populate_provider_list()
         self._sync_default_provider_combo(select_provider=self._original_config.model_provider)
         self._load_general_defaults()
+        self._load_workflow_settings()
         self._refresh_skills_list()
 
         initial_provider = self._original_config.model_provider
@@ -231,9 +547,11 @@ class SettingsDialog(QDialog):
         self._providers_tab = self._build_providers_tab()
         self._general_tab = self._build_general_tab()
         self._skills_tab = self._build_skills_tab()
+        self._workflow_tab = self._build_workflow_tab()
         self.tabs.addTab(self._providers_tab, "API Providers")
         self.tabs.addTab(self._general_tab, "General Defaults")
         self.tabs.addTab(self._skills_tab, "Skills")
+        self.tabs.addTab(self._workflow_tab, "Workflow & Failover")
 
         self.button_box = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel,
@@ -793,7 +1111,150 @@ class SettingsDialog(QDialog):
         layout.addWidget(splitter, stretch=1)
         return tab
 
+    def _build_workflow_tab(self) -> QWidget:
+        tab = QWidget(self.tabs)
+        tab_layout = QVBoxLayout(tab)
+        tab_layout.setContentsMargins(0, 0, 0, 0)
+        tab_layout.setSpacing(0)
+
+        scroll = QScrollArea(tab)
+        scroll.setObjectName("workflowScrollArea")
+        scroll.setWidgetResizable(True)
+
+        content = QWidget(scroll)
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(14, 14, 14, 14)
+        content_layout.setSpacing(12)
+
+        # Section 1: Long-Horizon Workflow Defaults
+        defaults_group = QGroupBox("Long-Horizon Workflow Defaults", content)
+        defaults_layout = QVBoxLayout(defaults_group)
+        defaults_layout.setSpacing(8)
+
+        form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        form.setSpacing(8)
+
+        self._wf_strategy_combo = QComboBox(defaults_group)
+        self._wf_strategy_combo.setObjectName("workflowStrategyCombo")
+        for label, strategy in _WORKFLOW_STRATEGY_OPTIONS:
+            self._wf_strategy_combo.addItem(label, strategy.value)
+        form.addRow("Context Strategy:", self._wf_strategy_combo)
+
+        self._wf_fix_policy_combo = QComboBox(defaults_group)
+        self._wf_fix_policy_combo.setObjectName("workflowFixPolicyCombo")
+        for label, policy in _SUPERVISOR_FIX_POLICY_OPTIONS:
+            self._wf_fix_policy_combo.addItem(label, policy.value)
+        form.addRow("Supervisor Remediation Policy:", self._wf_fix_policy_combo)
+
+        self._wf_require_approval_cb = QCheckBox(
+            "Require human Plan & Spec approval before coding",
+            defaults_group,
+        )
+        self._wf_require_approval_cb.setObjectName("workflowRequireApprovalCb")
+        form.addRow("", self._wf_require_approval_cb)
+
+        self._wf_use_worktree_cb = QCheckBox(
+            "Run workflow in isolated Git worktree",
+            defaults_group,
+        )
+        self._wf_use_worktree_cb.setObjectName("workflowUseWorktreeCb")
+        form.addRow("", self._wf_use_worktree_cb)
+
+        self._wf_parallel_worktrees_cb = QCheckBox(
+            "Isolate Ralph Workers in per-worker worktrees",
+            defaults_group,
+        )
+        self._wf_parallel_worktrees_cb.setObjectName("workflowParallelWorktreesCb")
+        form.addRow("", self._wf_parallel_worktrees_cb)
+
+        self._wf_auto_checkpoint_cb = QCheckBox(
+            "Auto-checkpoint before each iteration (Best-of-N rollback)",
+            defaults_group,
+        )
+        self._wf_auto_checkpoint_cb.setObjectName("workflowAutoCheckpointCb")
+        form.addRow("", self._wf_auto_checkpoint_cb)
+
+        self._wf_visual_qa_cb = QCheckBox(
+            "Enable Visual / E2E QA checks",
+            defaults_group,
+        )
+        self._wf_visual_qa_cb.setObjectName("workflowVisualQaCb")
+        form.addRow("", self._wf_visual_qa_cb)
+
+        self._wf_max_iterations_spin = QSpinBox(defaults_group)
+        self._wf_max_iterations_spin.setObjectName("workflowMaxIterationsSpin")
+        self._wf_max_iterations_spin.setRange(1, 200)
+        self._wf_max_iterations_spin.setSingleStep(1)
+        form.addRow("Max Iterations:", self._wf_max_iterations_spin)
+
+        self._wf_max_retries_spin = QSpinBox(defaults_group)
+        self._wf_max_retries_spin.setObjectName("workflowMaxRetriesSpin")
+        self._wf_max_retries_spin.setRange(1, 20)
+        self._wf_max_retries_spin.setSingleStep(1)
+        form.addRow("Max Worker Retries / Milestone:", self._wf_max_retries_spin)
+
+        self._wf_stall_limit_spin = QSpinBox(defaults_group)
+        self._wf_stall_limit_spin.setObjectName("workflowStallLimitSpin")
+        self._wf_stall_limit_spin.setRange(1, 20)
+        self._wf_stall_limit_spin.setSingleStep(1)
+        form.addRow("Stall Limit (stop if no progress):", self._wf_stall_limit_spin)
+
+        self._wf_verify_commands_edit = QPlainTextEdit(defaults_group)
+        self._wf_verify_commands_edit.setObjectName("workflowVerifyCommandsEdit")
+        self._wf_verify_commands_edit.setMaximumHeight(72)
+        self._wf_verify_commands_edit.setPlaceholderText("One command per line (e.g. pytest -q)")
+        form.addRow(
+            "Default Verification Commands (one per line):",
+            self._wf_verify_commands_edit,
+        )
+
+        defaults_layout.addLayout(form)
+        content_layout.addWidget(defaults_group)
+
+        # Section 2: Priority Failover Queues
+        queues_group = QGroupBox(
+            "Priority Failover Queues (Quota / Subscription / Rate-Limit Protection)",
+            content,
+        )
+        queues_layout = QVBoxLayout(queues_group)
+        queues_layout.setSpacing(8)
+
+        queues_hint = QLabel(
+            "Targets are attempted in priority order (#1 first). Rate-limited or quota-exhausted "
+            "targets enter cooldown and automatically fail over to the next enabled target.",
+            queues_group,
+        )
+        queues_hint.setWordWrap(True)
+        queues_hint.setProperty("muted", True)
+        queues_layout.addWidget(queues_hint)
+
+        self._queue_tabs = QTabWidget(queues_group)
+        self._queue_tabs.setObjectName("workflowQueueTabs")
+
+        self._general_failover_editor = _ModelQueueEditorWidget(self._queue_tabs)
+        self._lead_queue_editor = _ModelQueueEditorWidget(self._queue_tabs)
+        self._worker_queue_editor = _ModelQueueEditorWidget(self._queue_tabs)
+        self._evaluator_queue_editor = _ModelQueueEditorWidget(self._queue_tabs)
+
+        self._queue_tabs.addTab(self._general_failover_editor, "General Failover")
+        self._queue_tabs.addTab(
+            self._lead_queue_editor,
+            "Lead / Strong (Planner & Supervisor)",
+        )
+        self._queue_tabs.addTab(self._worker_queue_editor, "Worker (Ralph)")
+        self._queue_tabs.addTab(self._evaluator_queue_editor, "Evaluator (QA)")
+        queues_layout.addWidget(self._queue_tabs)
+
+        content_layout.addWidget(queues_group)
+        content_layout.addStretch(1)
+
+        scroll.setWidget(content)
+        tab_layout.addWidget(scroll)
+        return tab
+
     def _wire_signals(self) -> None:
+        self.tabs.currentChanged.connect(self._on_tab_changed)
         self.provider_list.currentItemChanged.connect(self._on_provider_list_changed)
         self.add_preset_button.clicked.connect(self._on_add_preset_clicked)
         self.add_custom_button.clicked.connect(self._on_add_custom_clicked)
@@ -857,6 +1318,36 @@ class SettingsDialog(QDialog):
     def active_probe_task(self) -> asyncio.Task[ProviderProbeResult] | None:
         """Return the currently running probe asyncio Task, if any."""
         return self._probe_task
+
+    @property
+    def workflow_strategy_combo(self) -> QComboBox:
+        """Return the workflow context strategy combo box."""
+        return self._wf_strategy_combo
+
+    @property
+    def workflow_fix_policy_combo(self) -> QComboBox:
+        """Return the supervisor remediation policy combo box."""
+        return self._wf_fix_policy_combo
+
+    @property
+    def general_failover_editor(self) -> _ModelQueueEditorWidget:
+        """Return the General Failover queue editor widget."""
+        return self._general_failover_editor
+
+    @property
+    def lead_queue_editor(self) -> _ModelQueueEditorWidget:
+        """Return the Lead / Strong role failover queue editor widget."""
+        return self._lead_queue_editor
+
+    @property
+    def worker_queue_editor(self) -> _ModelQueueEditorWidget:
+        """Return the Worker (Ralph) role failover queue editor widget."""
+        return self._worker_queue_editor
+
+    @property
+    def evaluator_queue_editor(self) -> _ModelQueueEditorWidget:
+        """Return the Evaluator (QA) role failover queue editor widget."""
+        return self._evaluator_queue_editor
 
     def select_provider(self, provider_id: str) -> bool:
         """Select ``provider_id`` in the provider list and load it into the editor form."""
@@ -1005,6 +1496,42 @@ class SettingsDialog(QDialog):
         updated.unlimited_turn_iterations = self.unlimited_iterations_checkbox.isChecked()
         updated.debug_logging = self.debug_logging_checkbox.isChecked()
         updated.disabled_skills = sorted(self._disabled_skills)
+
+        raw_strategy = self._wf_strategy_combo.currentData()
+        context_strategy = (
+            WorkflowContextStrategy(raw_strategy)
+            if isinstance(raw_strategy, str)
+            else updated.workflow.context_strategy
+        )
+        raw_fix_policy = self._wf_fix_policy_combo.currentData()
+        supervisor_fix_policy = (
+            SupervisorFixPolicy(raw_fix_policy)
+            if isinstance(raw_fix_policy, str)
+            else updated.workflow.supervisor_fix_policy
+        )
+        verify_commands = [
+            line.strip()
+            for line in self._wf_verify_commands_edit.toPlainText().splitlines()
+            if line.strip()
+        ]
+        updated.model_failover_queue = self._general_failover_editor.entries()
+        updated.workflow = WorkflowConfig(
+            context_strategy=context_strategy,
+            supervisor_fix_policy=supervisor_fix_policy,
+            require_plan_approval=self._wf_require_approval_cb.isChecked(),
+            use_worktree=self._wf_use_worktree_cb.isChecked(),
+            parallel_worker_worktrees=self._wf_parallel_worktrees_cb.isChecked(),
+            auto_checkpoint=self._wf_auto_checkpoint_cb.isChecked(),
+            enable_visual_qa=self._wf_visual_qa_cb.isChecked(),
+            verify_commands=verify_commands,
+            acceptance_criteria=list(updated.workflow.acceptance_criteria),
+            max_iterations=int(self._wf_max_iterations_spin.value()),
+            max_worker_retries_per_milestone=int(self._wf_max_retries_spin.value()),
+            stall_limit=int(self._wf_stall_limit_spin.value()),
+            lead_queue=self._lead_queue_editor.entries(),
+            worker_queue=self._worker_queue_editor.entries(),
+            evaluator_queue=self._evaluator_queue_editor.entries(),
+        )
         return CodexConfig.model_validate(updated.model_dump(mode="json"))
 
     def pending_api_keys(self) -> dict[str, str]:
@@ -1106,6 +1633,8 @@ class SettingsDialog(QDialog):
         finally:
             self.default_provider_combo.blockSignals(False)
 
+        self._refresh_queue_editor_providers()
+
     def _load_general_defaults(self) -> None:
         self._refresh_default_model_combo_options(initial_model=self._original_config.model)
 
@@ -1133,6 +1662,62 @@ class SettingsDialog(QDialog):
 
     def _on_unlimited_iterations_toggled(self, checked: bool) -> None:
         self.max_turn_iterations_spin.setEnabled(not checked)
+
+    # ------------------------------------------------------------------
+    # Workflow & Failover Settings
+    # ------------------------------------------------------------------
+
+    def _load_workflow_settings(self) -> None:
+        wf = self._original_config.workflow
+
+        strategy_idx = self._wf_strategy_combo.findData(wf.context_strategy.value)
+        if strategy_idx >= 0:
+            self._wf_strategy_combo.setCurrentIndex(strategy_idx)
+
+        policy_idx = self._wf_fix_policy_combo.findData(wf.supervisor_fix_policy.value)
+        if policy_idx >= 0:
+            self._wf_fix_policy_combo.setCurrentIndex(policy_idx)
+
+        self._wf_require_approval_cb.setChecked(bool(wf.require_plan_approval))
+        self._wf_use_worktree_cb.setChecked(bool(wf.use_worktree))
+        self._wf_parallel_worktrees_cb.setChecked(bool(wf.parallel_worker_worktrees))
+        self._wf_auto_checkpoint_cb.setChecked(bool(wf.auto_checkpoint))
+        self._wf_visual_qa_cb.setChecked(bool(wf.enable_visual_qa))
+
+        self._wf_max_iterations_spin.setValue(int(wf.max_iterations))
+        self._wf_max_retries_spin.setValue(int(wf.max_worker_retries_per_milestone))
+        self._wf_stall_limit_spin.setValue(int(wf.stall_limit))
+        self._wf_verify_commands_edit.setPlainText("\n".join(wf.verify_commands))
+
+        self._refresh_queue_editor_providers()
+        self._general_failover_editor.set_entries(self._original_config.model_failover_queue)
+        self._lead_queue_editor.set_entries(wf.lead_queue)
+        self._worker_queue_editor.set_entries(wf.worker_queue)
+        self._evaluator_queue_editor.set_entries(wf.evaluator_queue)
+
+    def _refresh_queue_editor_providers(self) -> None:
+        snapshot = self._original_config.model_copy(
+            update={
+                "model_providers": {
+                    pid: cfg.model_copy(deep=True) for pid, cfg in self._providers.items()
+                }
+            }
+        )
+        for editor in (
+            self._general_failover_editor,
+            self._lead_queue_editor,
+            self._worker_queue_editor,
+            self._evaluator_queue_editor,
+        ):
+            editor.refresh_providers(
+                snapshot,
+                discovered_models_by_provider=self._discovered_models_by_provider,
+            )
+
+    def _on_tab_changed(self, index: int) -> None:
+        if self.tabs.widget(index) is self._workflow_tab:
+            self._commit_current_provider()
+            self._refresh_queue_editor_providers()
 
     # ------------------------------------------------------------------
     # Skills Management
@@ -1368,6 +1953,8 @@ class SettingsDialog(QDialog):
                 self.default_model_combo.setCurrentText(current_text)
         finally:
             self.default_model_combo.blockSignals(False)
+
+        self._refresh_queue_editor_providers()
 
     @staticmethod
     def _format_provider_model_label(model_cfg: ProviderModelConfig) -> str:

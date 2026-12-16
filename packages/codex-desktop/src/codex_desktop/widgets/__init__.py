@@ -11,6 +11,7 @@ from codex_desktop.widgets.chat_panel import (
     WorkStepGroupWidget,
 )
 from codex_desktop.widgets.diff_viewer import DiffSyntaxHighlighter, NativeDiffPanelWidget
+from codex_desktop.widgets.mission_panel import MissionInspectorWidget
 from codex_desktop.widgets.settings_dialog import (
     BUILTIN_PROVIDER_IDS,
     PROVIDER_PRESETS,
@@ -29,6 +30,7 @@ __all__ = [
     "DiffSyntaxHighlighter",
     "ForkSessionDialog",
     "MessageCardWidget",
+    "MissionInspectorWidget",
     "NativeDiffPanelWidget",
     "ProjectDialog",
     "ProjectSidebarWidget",

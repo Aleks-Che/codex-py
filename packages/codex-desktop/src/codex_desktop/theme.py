@@ -168,6 +168,41 @@ QFrame#topBar, QWidget#topBar {{
     border-bottom: 1px solid {p.border_subtle};
 }}
 
+QFrame#workflowBar, QWidget#workflowBar {{
+    background-color: {p.bg_elevated};
+    border-bottom: 1px solid {p.border_subtle};
+    color: {p.fg_primary};
+}}
+
+QFrame#workflowBar QLabel {{
+    color: {p.fg_secondary};
+    font-size: 12px;
+    font-weight: 500;
+}}
+
+QFrame#workflowBar QCheckBox {{
+    color: {p.fg_primary};
+    font-size: 12px;
+    spacing: 5px;
+}}
+
+QFrame#workflowBar QComboBox,
+QFrame#workflowBar QLineEdit,
+QFrame#workflowBar QSpinBox {{
+    background-color: {p.bg_input};
+    color: {p.fg_primary};
+    border: 1px solid {p.border_subtle};
+    border-radius: 5px;
+    padding: 3px 8px;
+    min-height: 22px;
+    font-size: 12px;
+}}
+
+QFrame#workflowBar QComboBox:disabled {{
+    background-color: {p.bg_surface};
+    color: {p.fg_muted};
+}}
+
 QFrame#reviewPane, QWidget#reviewPane {{
     background-color: {p.bg_surface};
     border-left: 1px solid {p.border_subtle};
@@ -754,6 +789,39 @@ QFrame#approvalCard {{
     padding: 10px;
 }}
 
+QFrame#planApprovalCard {{
+    background-color: {p.bg_elevated};
+    border: 1px solid {p.accent_primary};
+    border-radius: 8px;
+    padding: 10px;
+}}
+
+QLabel#planApprovalTitle {{
+    color: {p.fg_primary};
+    font-size: 13px;
+    font-weight: 700;
+}}
+
+QLabel#planApprovalSummary {{
+    color: {p.fg_secondary};
+    font-size: 12px;
+}}
+
+QLabel#planApprovalQuestions {{
+    background-color: {p.status_approval_bg};
+    color: {p.status_approval_fg};
+    border: 1px solid {p.status_approval_fg};
+    border-radius: 6px;
+    padding: 6px 8px;
+    font-size: 12px;
+}}
+
+QFrame#missionHeaderCard {{
+    background-color: {p.bg_elevated};
+    border: 1px solid {p.border_subtle};
+    border-radius: 8px;
+}}
+
 QFrame#errorCard {{
     background-color: {p.status_error_bg};
     border: 1px solid {p.status_error_fg};
@@ -878,6 +946,38 @@ QTabBar::tab:hover:!selected {{
 }}
 
 QTabBar::tab:selected {{
+    background-color: {p.bg_surface};
+    color: {p.fg_primary};
+    border-bottom: 2px solid {p.accent_primary};
+    font-weight: 600;
+}}
+
+QTabWidget#rightPaneTabs::pane {{
+    border: none;
+    border-top: 1px solid {p.border_subtle};
+    border-left: 1px solid {p.border_subtle};
+    border-radius: 0px;
+    background-color: {p.bg_surface};
+    top: 0px;
+}}
+
+QTabWidget#rightPaneTabs QTabBar::tab {{
+    background-color: {p.bg_elevated};
+    color: {p.fg_secondary};
+    border: 1px solid {p.border_subtle};
+    border-bottom: none;
+    border-top-left-radius: 6px;
+    border-top-right-radius: 6px;
+    padding: 6px 14px;
+    margin-right: 2px;
+}}
+
+QTabWidget#rightPaneTabs QTabBar::tab:hover:!selected {{
+    background-color: {p.bg_hover};
+    color: {p.fg_primary};
+}}
+
+QTabWidget#rightPaneTabs QTabBar::tab:selected {{
     background-color: {p.bg_surface};
     color: {p.fg_primary};
     border-bottom: 2px solid {p.accent_primary};

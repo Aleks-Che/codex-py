@@ -62,6 +62,12 @@ from codex_protocol import (
     TurnStartedEvent,
     TurnStatus,
     UserMessageItem,
+    WorkflowConfig,
+    WorkflowMilestone,
+    WorkflowPhase,
+    WorkflowState,
+    WorkflowStateChangedEvent,
+    WorkflowUpdateItem,
     WorkMode,
 )
 from codex_sdk import (
@@ -83,6 +89,73 @@ ApprovalResolvedCallback = Callable[[str, str], None]
 
 _DEFAULT_CONTEXT_WINDOW = 128_000
 
+_WORKFLOW_ACTIVE_PHASES: frozenset[WorkflowPhase] = frozenset(
+    {
+        WorkflowPhase.PLANNING,
+        WorkflowPhase.EXECUTING,
+        WorkflowPhase.VERIFYING,
+        WorkflowPhase.EVALUATING,
+    }
+)
+_WORKFLOW_IDLE_PHASES: frozenset[WorkflowPhase] = frozenset(
+    {
+        WorkflowPhase.AWAITING_APPROVAL,
+        WorkflowPhase.PAUSED,
+        WorkflowPhase.COMPLETED,
+        WorkflowPhase.IDLE,
+    }
+)
+
+
+def _format_workflow_activity(state: WorkflowState) -> str:
+    """Format a concise status-bar activity summary for a workflow state snapshot."""
+    phase_label = state.phase.value.replace("_", " ").capitalize()
+    parts: list[str] = [f"Workflow: {phase_label}"]
+    if state.iteration > 0:
+        parts.append(f"iter {state.iteration}")
+
+    role_model_bits: list[str] = []
+    if state.active_role:
+        role_model_bits.append(state.active_role)
+    if state.active_provider and state.active_model:
+        role_model_bits.append(f"{state.active_provider}/{state.active_model}")
+    elif state.active_model:
+        role_model_bits.append(state.active_model)
+    elif state.active_provider:
+        role_model_bits.append(state.active_provider)
+    if role_model_bits:
+        parts.append(" · ".join(role_model_bits))
+
+    summary = " | ".join(parts)
+    if state.failover_notices:
+        latest_notice = state.failover_notices[-1].strip()
+        if latest_notice:
+            if len(latest_notice) > 80:
+                latest_notice = f"{latest_notice[:77]}..."
+            summary = f"{summary} ({latest_notice})"
+    return summary
+
+
+def _is_stale_workflow_snapshot(
+    current: WorkflowState | None,
+    candidate: WorkflowState,
+) -> bool:
+    """Return True if ``current`` already reflects a newer state than ``candidate``."""
+    if current is None or current.workflow_id != candidate.workflow_id:
+        return False
+    if current.updated_at > candidate.updated_at:
+        return True
+    if current.iteration > candidate.iteration:
+        return True
+    if current.phase == WorkflowPhase.COMPLETED and candidate.phase in _WORKFLOW_ACTIVE_PHASES:
+        return True
+    return (
+        current.updated_at == candidate.updated_at
+        and current.iteration == candidate.iteration
+        and candidate.phase == WorkflowPhase.EXECUTING
+        and current.phase in {WorkflowPhase.VERIFYING, WorkflowPhase.EVALUATING}
+    )
+
 
 def _describe_item_activity(item: ThreadItem) -> str | None:
     if isinstance(item, ReasoningItem):
@@ -101,6 +174,8 @@ def _describe_item_activity(item: ThreadItem) -> str | None:
         return f"Running tool: {item.tool_name}..."
     if isinstance(item, McpToolCallItem):
         return f"Calling MCP: {item.server}/{item.tool}..."
+    if isinstance(item, WorkflowUpdateItem):
+        return f"[{item.phase.value}] {item.summary}" if item.summary else f"[{item.phase.value}]"
     return None
 
 
@@ -943,6 +1018,7 @@ class DesktopBackendController:
             model.usage = TokenUsage()
             model.context_tokens = 0
             model.last_error = None
+            model.workflow_state = None
             estimated_ctx = 0
             turn_start_times: dict[str, float] = {}
             for ev in events:
@@ -1000,7 +1076,14 @@ class DesktopBackendController:
                 elif isinstance(ev, TurnFailedEvent):
                     model.failed_turn_ids.add(ev.turn_id)
                     model.last_error = ev.error
+                elif isinstance(ev, WorkflowStateChangedEvent):
+                    model.workflow_state = ev.state.model_copy(deep=True)
             model.context_tokens = estimated_ctx
+        if model.workflow_state is None:
+            with contextlib.suppress(Exception):
+                wf = await client.workflow_status(thread_id)
+                if wf is not None:
+                    model.workflow_state = wf.model_copy(deep=True)
         self._hydrated_threads.add(thread_id)
         self._notify_state_changed(thread_id)
         return model
@@ -1015,6 +1098,9 @@ class DesktopBackendController:
         model: str | None = None,
         reasoning_effort: ReasoningEffort | None = None,
         attachments: list[InputItem] | None = None,
+        goal_verify_command: str | None = None,
+        max_goal_rounds: int = 3,
+        workflow_config: WorkflowConfig | None = None,
     ) -> TurnHandle:
         """Start a turn on ``thread_id`` concurrently without blocking other threads."""
         client = self._require_client()
@@ -1064,6 +1150,9 @@ class DesktopBackendController:
                 provider=provider,
                 model=model,
                 reasoning_effort=reasoning_effort,
+                goal_verify_command=goal_verify_command,
+                max_goal_rounds=max_goal_rounds,
+                workflow_config=workflow_config,
             )
         except BaseException as exc:
             if ui_model is not None:
@@ -1081,6 +1170,151 @@ class DesktopBackendController:
             if ui_model is not None:
                 ui_model.active_turn_id = handle.turn_id
         return handle
+
+    async def steer_active_turn(self, thread_id: str, text: str) -> bool:
+        """Inject mid-turn steering text into the currently running turn on ``thread_id``."""
+        client = self._require_client()
+        if not text.strip():
+            return False
+        handle = self._active_turns.get(thread_id)
+        model = self._threads.get(thread_id)
+        active_turn_id = (
+            handle.turn_id
+            if handle is not None
+            else (model.active_turn_id if model is not None else None)
+        )
+        if not active_turn_id:
+            return False
+        accepted = await client.turn_steer(thread_id, active_turn_id, [TextInput(text=text)])
+        if accepted and model is not None:
+            model.activity_text = f"Steering: {text[:60]}"
+            model.last_activity_at = time.monotonic()
+            self._notify_state_changed(thread_id)
+        return accepted
+
+    async def refresh_workflow_state(self, thread_id: str) -> WorkflowState | None:
+        """Fetch the latest ``WorkflowState`` from the backend and sync the UI model."""
+        client = self._require_client()
+        state = await client.workflow_status(thread_id)
+        model = self._threads.get(thread_id)
+        if model is not None:
+            model.workflow_state = state.model_copy(deep=True) if state is not None else None
+            self._notify_state_changed(thread_id)
+        return state
+
+    async def approve_workflow_plan(
+        self,
+        thread_id: str,
+        *,
+        approved: bool = True,
+        feedback: str = "",
+        updated_spec: str | None = None,
+        updated_milestones: list[WorkflowMilestone] | None = None,
+    ) -> WorkflowState | None:
+        """Approve or request revision of a workflow plan awaiting user approval."""
+        client = self._require_client()
+        state = await client.workflow_approve_plan(
+            thread_id,
+            approved=approved,
+            feedback=feedback,
+            updated_spec=updated_spec,
+            updated_milestones=updated_milestones,
+        )
+        model = self._threads.get(thread_id)
+        if model is not None:
+            if state is not None and not _is_stale_workflow_snapshot(model.workflow_state, state):
+                self._sync_workflow_state(model, state)
+            elif state is None:
+                model.workflow_state = None
+                self._recompute_run_state(model)
+            self._notify_state_changed(thread_id)
+        return state
+
+    async def pause_workflow(self, thread_id: str) -> WorkflowState | None:
+        """Pause an active workflow and mark the thread idle in the UI store."""
+        client = self._require_client()
+        state = await client.workflow_pause(thread_id)
+        model = self._threads.get(thread_id)
+        if model is not None:
+            if state is not None:
+                model.workflow_state = state.model_copy(deep=True)
+                model.activity_text = _format_workflow_activity(state)
+            model.run_state = "idle"
+            model.turn_started_at = None
+            model.last_activity_at = None
+            self._notify_state_changed(thread_id)
+        return state
+
+    async def resume_workflow(self, thread_id: str) -> WorkflowState | None:
+        """Resume a paused or persisted workflow and mark the thread running."""
+        client = self._require_client()
+        state = await client.workflow_resume(thread_id)
+        model = self._threads.get(thread_id)
+        if model is not None:
+            if state is not None and not _is_stale_workflow_snapshot(model.workflow_state, state):
+                model.workflow_state = state.model_copy(deep=True)
+                model.activity_text = _format_workflow_activity(state)
+                if state.phase in _WORKFLOW_ACTIVE_PHASES:
+                    model.run_state = "running"
+                    now = time.monotonic()
+                    if model.turn_started_at is None:
+                        model.turn_started_at = now
+                    model.last_activity_at = now
+                else:
+                    self._sync_workflow_state(model, state)
+            elif state is None:
+                model.run_state = "running"
+                now = time.monotonic()
+                if model.turn_started_at is None:
+                    model.turn_started_at = now
+                model.last_activity_at = now
+            self._notify_state_changed(thread_id)
+        return state
+
+    async def cancel_workflow(self, thread_id: str) -> WorkflowState | None:
+        """Cancel an active workflow and reset the thread UI run state to idle."""
+        client = self._require_client()
+        state = await client.workflow_cancel(thread_id)
+        model = self._threads.get(thread_id)
+        if model is not None:
+            if state is not None:
+                model.workflow_state = state.model_copy(deep=True)
+                model.activity_text = _format_workflow_activity(state)
+            model.run_state = "idle"
+            model.turn_started_at = None
+            model.last_activity_at = None
+            self._notify_state_changed(thread_id)
+        return state
+
+    async def rollback_workflow(
+        self,
+        thread_id: str,
+        checkpoint_id: str,
+    ) -> tuple[bool, WorkflowState | None]:
+        """Roll back workspace files to ``checkpoint_id`` and sync workflow state."""
+        client = self._require_client()
+        restored, state = await client.workflow_rollback(thread_id, checkpoint_id)
+        model = self._threads.get(thread_id)
+        if model is not None:
+            if state is not None:
+                model.workflow_state = state.model_copy(deep=True)
+            self._notify_state_changed(thread_id)
+        return restored, state
+
+    async def attach_workflow_reference(
+        self,
+        thread_id: str,
+        path: str,
+    ) -> tuple[str, WorkflowState | None]:
+        """Attach a reference file to the workflow and sync workflow state."""
+        client = self._require_client()
+        attached_path, state = await client.workflow_attach_reference(thread_id, path)
+        model = self._threads.get(thread_id)
+        if model is not None:
+            if state is not None:
+                model.workflow_state = state.model_copy(deep=True)
+            self._notify_state_changed(thread_id)
+        return attached_path, state
 
     async def regenerate_from_item(
         self,
@@ -1248,16 +1482,51 @@ class DesktopBackendController:
         return model
 
     def _recompute_run_state(self, model: ThreadUiModel) -> None:
+        workflow_active = (
+            model.workflow_state is not None
+            and model.workflow_state.phase in _WORKFLOW_ACTIVE_PHASES
+        )
         if model.pending_approvals:
             model.run_state = "needs_approval"
         elif (
             model.thread.id in self._active_turns
             or model.active_turn_id is not None
             or model.turn_started_at is not None
+            or workflow_active
         ):
             model.run_state = "running"
         elif model.run_state != "error":
             model.run_state = "idle"
+
+    def _sync_workflow_state(self, model: ThreadUiModel, state: WorkflowState) -> None:
+        """Apply a ``WorkflowState`` snapshot onto ``model`` and sync run state / timers."""
+        model.workflow_state = state.model_copy(deep=True)
+        phase = state.phase
+        now = time.monotonic()
+
+        if phase in _WORKFLOW_ACTIVE_PHASES:
+            model.run_state = "needs_approval" if model.pending_approvals else "running"
+            if model.turn_started_at is None:
+                model.turn_started_at = now
+            model.last_activity_at = now
+        elif phase in _WORKFLOW_IDLE_PHASES:
+            model.run_state = "needs_approval" if model.pending_approvals else "idle"
+            has_active_turn = (
+                model.thread.id in self._active_turns or model.active_turn_id is not None
+            )
+            if not has_active_turn:
+                model.turn_started_at = None
+                model.last_activity_at = None
+        elif phase == WorkflowPhase.FAILED:
+            model.run_state = "error"
+            has_active_turn = (
+                model.thread.id in self._active_turns or model.active_turn_id is not None
+            )
+            if not has_active_turn:
+                model.turn_started_at = None
+                model.last_activity_at = None
+
+        model.activity_text = _format_workflow_activity(state)
 
     def _notify_state_changed(self, thread_id: str) -> None:
         callback = self._on_state_changed
@@ -1392,10 +1661,22 @@ class DesktopBackendController:
                     model.context_tokens = completed_copy.tokens_after
                 else:
                     model.context_tokens += _estimate_item_tokens(completed_copy)
-                if model.run_state == "running":
+                if isinstance(completed_copy, WorkflowUpdateItem):
+                    activity = _describe_item_activity(completed_copy)
+                    if activity:
+                        model.activity_text = activity
+                elif model.run_state == "running":
                     model.activity_text = (
                         f"Thinking ({model.thread.provider} / {model.thread.model})..."
                     )
+                self._notify_state_changed(event.thread_id)
+            return
+
+        if isinstance(event, WorkflowStateChangedEvent):
+            model = self._threads.get(event.thread_id)
+            if model is not None:
+                model.thread.last_seq = max(model.thread.last_seq, event.seq)
+                self._sync_workflow_state(model, event.state)
                 self._notify_state_changed(event.thread_id)
             return
 
@@ -1432,15 +1713,22 @@ class DesktopBackendController:
                     interrupted=(event.status == TurnStatus.INTERRUPTED),
                 )
 
+                workflow_active = (
+                    model.workflow_state is not None
+                    and model.workflow_state.phase in _WORKFLOW_ACTIVE_PHASES
+                )
                 if model.active_turn_id in {None, event.turn_id}:
                     model.active_turn_id = None
-                    model.turn_started_at = None
-                    model.last_activity_at = None
+                    if not workflow_active:
+                        model.turn_started_at = None
+                        model.last_activity_at = None
                 if event.status == TurnStatus.FAILED:
                     model.run_state = "error"
                     model.activity_text = ""
                 elif model.pending_approvals:
                     model.run_state = "needs_approval"
+                elif workflow_active:
+                    model.run_state = "running"
                 else:
                     model.run_state = "idle"
                     model.activity_text = ""

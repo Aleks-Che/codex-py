@@ -23,6 +23,7 @@ from codex_protocol import (
     ThreadItem,
     TokenUsage,
     ToolExecutionStatus,
+    WorkflowState,
 )
 
 ThreadRunState = Literal["idle", "running", "needs_approval", "error"]
@@ -86,6 +87,7 @@ class ThreadUiModel:
     turn_started_at: float | None = None
     last_activity_at: float | None = None
     last_error: str | None = None
+    workflow_state: WorkflowState | None = None
 
     @property
     def active_context_tokens(self) -> int:
