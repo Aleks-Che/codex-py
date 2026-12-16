@@ -1092,14 +1092,20 @@ class SettingsDialog(QDialog):
         return tab
 
     def _build_general_tab(self) -> QWidget:
-        tab = QWidget(self.tabs)
+        scroll = QScrollArea(self.tabs)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        tab = QWidget(scroll)
         outer = QVBoxLayout(tab)
-        outer.setContentsMargins(16, 16, 16, 16)
-        outer.setSpacing(12)
+        outer.setContentsMargins(14, 10, 14, 10)
+        outer.setSpacing(8)
 
         form = QFormLayout()
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
-        form.setSpacing(10)
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(6)
 
         self._language_combo = QComboBox(tab)
         self._language_combo.setObjectName("uiLanguageCombo")
@@ -1128,6 +1134,10 @@ class SettingsDialog(QDialog):
 
         self.approval_policy_combo = QComboBox(tab)
         self.approval_policy_combo.setObjectName("approvalPolicyCombo")
+        self.approval_policy_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.approval_policy_combo.setMinimumContentsLength(24)
         for key, policy in _APPROVAL_POLICY_OPTIONS:
             self.approval_policy_combo.addItem(tr(key), policy.value)
         form.addRow(
@@ -1148,6 +1158,7 @@ class SettingsDialog(QDialog):
         ctx_row.setSpacing(6)
         self.context_window_spin = QSpinBox(tab)
         self.context_window_spin.setObjectName("contextWindowSpin")
+        self.context_window_spin.setMinimumWidth(140)
         self.context_window_spin.setRange(1_024, 2_000_000)
         self.context_window_spin.setSingleStep(8_192)
         self.context_window_spin.setSuffix(tr("settings.providers.tokens_suffix"))
@@ -1188,6 +1199,7 @@ class SettingsDialog(QDialog):
         limit_row.setSpacing(10)
         self.max_turn_iterations_spin = QSpinBox(tab)
         self.max_turn_iterations_spin.setObjectName("maxTurnIterationsSpin")
+        self.max_turn_iterations_spin.setMinimumWidth(120)
         self.max_turn_iterations_spin.setRange(1, 10_000)
         self.max_turn_iterations_spin.setSingleStep(10)
         self.max_turn_iterations_spin.setSuffix(tr("settings.general.steps_suffix"))
@@ -1227,6 +1239,7 @@ class SettingsDialog(QDialog):
         storage_row.setSpacing(6)
         self.chat_storage_dir_edit = QLineEdit(tab)
         self.chat_storage_dir_edit.setObjectName("chatStorageDirEdit")
+        self.chat_storage_dir_edit.setMinimumWidth(0)
         self.chat_storage_dir_edit.setClearButtonEnabled(True)
         self.chat_storage_dir_edit.setPlaceholderText(
             tr("settings.general.chat_storage_placeholder", path=get_codex_home())
@@ -1322,7 +1335,8 @@ class SettingsDialog(QDialog):
         )
         self.system_prompt_edit.setMinimumHeight(140)
         outer.addWidget(self.system_prompt_edit, stretch=1)
-        return tab
+        scroll.setWidget(tab)
+        return scroll
 
     def _build_skills_tab(self) -> QWidget:
         tab = QWidget(self.tabs)

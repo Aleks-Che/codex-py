@@ -307,6 +307,11 @@ QLineEdit, QPlainTextEdit, QTextEdit {{
     selection-color: {p.accent_on_primary};
 }}
 
+QLineEdit {{
+    padding: 3px 8px;
+    min-height: 20px;
+}}
+
 QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus {{
     border: 1px solid {p.accent_primary};
 }}
@@ -321,8 +326,8 @@ QSpinBox, QDoubleSpinBox {{
     color: {p.fg_primary};
     border: 1px solid {p.border_subtle};
     border-radius: 6px;
-    padding: 5px 8px;
-    min-height: 22px;
+    padding: 2px 8px;
+    min-height: 20px;
     selection-background-color: {p.accent_primary};
     selection-color: {p.accent_on_primary};
 }}
@@ -405,8 +410,8 @@ QComboBox {{
     color: {p.fg_primary};
     border: 1px solid {p.border_subtle};
     border-radius: 6px;
-    padding: 4px 10px;
-    min-height: 24px;
+    padding: 2px 8px;
+    min-height: 20px;
 }}
 
 QComboBox:hover {{
@@ -433,7 +438,7 @@ QPushButton, QToolButton {{
     color: {p.fg_primary};
     border: 1px solid {p.border_subtle};
     border-radius: 6px;
-    padding: 6px 12px;
+    padding: 4px 10px;
     font-weight: 500;
 }}
 
