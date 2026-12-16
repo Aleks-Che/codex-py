@@ -4,30 +4,21 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-VENV_DIR="$SCRIPT_DIR/.venv"
-VENV_PYTHON="$VENV_DIR/bin/python"
-VENV_PIP="$VENV_DIR/bin/pip"
+VENV_PYTHON="$SCRIPT_DIR/.venv/bin/python"
 
-if ! command -v python3 >/dev/null 2>&1; then
-    echo "[codex-py] Error: python3 not found in PATH. Install Python 3.11+ first." >&2
+if [ ! -x "$VENV_PYTHON" ]; then
+    echo "[codex-py] Error: .venv not found at '$VENV_PYTHON'." >&2
+    echo "[codex-py] Create the virtual environment and install dependencies manually:" >&2
+    echo "  python3 -m venv .venv" >&2
+    echo "  source .venv/bin/activate" >&2
+    echo "  pip install -r requirements.txt" >&2
     exit 1
 fi
 
-if [ ! -x "$VENV_PYTHON" ]; then
-    echo "[codex-py] Virtual environment not found. Creating .venv with python3..."
-    python3 -m venv "$VENV_DIR"
-    "$VENV_PIP" install --upgrade pip || true
-    echo "[codex-py] Installing dependencies from requirements.txt..."
-    "$VENV_PIP" install -r "$SCRIPT_DIR/requirements.txt"
-fi
-
 if ! "$VENV_PYTHON" -c "import PySide6, qasync, codex_desktop" >/dev/null 2>&1; then
-    echo "[codex-py] Installing missing desktop dependencies from requirements.txt..."
-    "$VENV_PIP" install -r "$SCRIPT_DIR/requirements.txt"
-fi
-
-if [ "${1:-}" = "--smoke-exit" ]; then
-    exec "$VENV_PYTHON" -m codex_desktop.main "$@"
+    echo "[codex-py] Error: required desktop dependencies (PySide6, qasync, codex_desktop) are missing in .venv." >&2
+    echo "[codex-py] Install them manually from your package index / Nexus using requirements.txt." >&2
+    exit 1
 fi
 
 exec "$VENV_PYTHON" -m codex_desktop.main "$@"
