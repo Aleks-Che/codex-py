@@ -36,7 +36,11 @@ pip install -r requirements.txt
 4. Запустите приложение:
 
 ```bash
-# Desktop GUI
+# Через готовый скрипт (сам создаст .venv и установит зависимости при первом запуске)
+chmod +x run-desktop.sh
+./run-desktop.sh
+
+# Или вручную из активированного .venv:
 codex-py-desktop
 # (альтернативно: python -m codex_desktop.main)
 
