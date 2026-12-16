@@ -586,6 +586,15 @@ _EN: dict[str, str] = {
     "settings.providers.key_status.env": "Key status: env ({env_name})",
     "settings.providers.api_key_env_label": "API Key Env Var:",
     "settings.providers.require_api_key": "Require API key before sending requests",
+    "settings.providers.show_in_chat": "Show in chat",
+    "settings.providers.show_in_chat_tooltip": (
+        "Display this provider in the chat dropdown and model picker "
+        "(uncheck for background/failover or non-chat providers)."
+    ),
+    "settings.providers.hidden_tag": "hidden",
+    "settings.providers.delete_tooltip": (
+        "Delete selected provider (at least one provider must remain)."
+    ),
     "settings.providers.timeout_label": "Timeout:",
     "settings.providers.seconds_suffix": " s",
     "settings.providers.stream_idle_timeout_label": "Stream Idle Timeout:",
@@ -1319,6 +1328,15 @@ _RU: dict[str, str] = {
     "settings.providers.key_status.env": "Статус ключа: переменная среды ({env_name})",
     "settings.providers.api_key_env_label": "Переменная среды ключа:",
     "settings.providers.require_api_key": "Требовать API-ключ перед отправкой запросов",
+    "settings.providers.show_in_chat": "Отображать в чате",
+    "settings.providers.show_in_chat_tooltip": (
+        "Показывать этот провайдер в списке выбора и меню моделей в чате "
+        "(снимите галочку для фоновых, failover или не-чатовых провайдеров)."
+    ),
+    "settings.providers.hidden_tag": "скрыт",
+    "settings.providers.delete_tooltip": (
+        "Удалить выбранный провайдер (должен остаться хотя бы один провайдер)."
+    ),
     "settings.providers.timeout_label": "Таймаут:",
     "settings.providers.seconds_suffix": " сек",
     "settings.providers.stream_idle_timeout_label": "Таймаут простоя потока:",

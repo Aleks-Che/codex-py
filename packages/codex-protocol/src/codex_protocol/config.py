@@ -83,6 +83,7 @@ class ModelProviderConfig(BaseModel):
     stream_max_retries: int = Field(default=3, ge=0, le=10)
     context_window: int | None = Field(default=None, ge=1_024)
     max_concurrent_sessions: int = Field(default=4, ge=1, le=64)
+    show_in_chat: bool = True
     models: list[ProviderModelConfig] = Field(default_factory=list)
 
     def find_model(self, model_id: str) -> ProviderModelConfig | None:
@@ -216,6 +217,7 @@ class CodexConfig(BaseModel):
     workflow: WorkflowConfig = Field(default_factory=WorkflowConfig)
     commit: CommitConfig = Field(default_factory=CommitConfig)
     disabled_skills: list[str] = Field(default_factory=lambda: ["auto-commit"])
+    deleted_providers: list[str] = Field(default_factory=list)
     projects: dict[str, ProjectConfigEntry] = Field(default_factory=dict)
 
     def get_provider_model(

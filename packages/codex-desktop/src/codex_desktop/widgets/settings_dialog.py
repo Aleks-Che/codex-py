@@ -781,6 +781,14 @@ class SettingsDialog(QDialog):
         self.require_api_key_checkbox.setObjectName("requireApiKeyCheckbox")
         form.addRow("", self.require_api_key_checkbox)
 
+        self.show_in_chat_checkbox = QCheckBox(
+            tr("settings.providers.show_in_chat"),
+            self._editor_container,
+        )
+        self.show_in_chat_checkbox.setObjectName("showInChatCheckbox")
+        self.show_in_chat_checkbox.setToolTip(tr("settings.providers.show_in_chat_tooltip"))
+        form.addRow("", self.show_in_chat_checkbox)
+
         self.timeout_spin = QDoubleSpinBox(self._editor_container)
         self.timeout_spin.setObjectName("providerTimeoutSpin")
         self.timeout_spin.setRange(1.0, 3600.0)
@@ -1502,6 +1510,7 @@ class SettingsDialog(QDialog):
         self.clear_key_button.clicked.connect(self._on_clear_key_clicked)
         self.api_key_env_edit.textChanged.connect(self._on_api_key_env_changed)
         self.require_api_key_checkbox.toggled.connect(self._on_provider_field_changed)
+        self.show_in_chat_checkbox.toggled.connect(self._on_provider_field_changed)
         self.timeout_spin.valueChanged.connect(self._on_provider_field_changed)
         self.stream_idle_timeout_spin.valueChanged.connect(self._on_provider_field_changed)
         self.stream_max_retries_spin.valueChanged.connect(self._on_provider_field_changed)
@@ -1669,6 +1678,11 @@ class SettingsDialog(QDialog):
         self.show_key_checkbox.setText(tr("settings.providers.show_key"))
         self.clear_key_button.setText(tr("settings.providers.clear_key"))
         self.require_api_key_checkbox.setText(tr("settings.providers.require_api_key"))
+        self.show_in_chat_checkbox.setText(tr("settings.providers.show_in_chat"))
+        self.show_in_chat_checkbox.setToolTip(tr("settings.providers.show_in_chat_tooltip"))
+        self.delete_provider_button.setToolTip(tr("settings.providers.delete_tooltip"))
+        for provider_id in self._providers:
+            self._update_provider_list_item_label(provider_id)
 
         self.timeout_spin.setSuffix(tr("settings.providers.seconds_suffix"))
         self.stream_idle_timeout_spin.setSuffix(tr("settings.providers.seconds_suffix"))
@@ -1819,9 +1833,9 @@ class SettingsDialog(QDialog):
         return self.add_preset("custom")
 
     def delete_selected_provider(self) -> bool:
-        """Delete the currently selected custom provider (no-op for built-ins)."""
+        """Delete the currently selected provider (including built-ins) if >1 remains."""
         pid = self._current_provider_id
-        if pid is None or pid in BUILTIN_PROVIDER_IDS or pid not in self._providers:
+        if pid is None or pid not in self._providers or len(self._providers) <= 1:
             return False
 
         self._providers.pop(pid, None)
@@ -1836,6 +1850,8 @@ class SettingsDialog(QDialog):
         self._sync_default_provider_combo()
         if next_id is None:
             self._set_editor_enabled(False)
+        else:
+            self._set_editor_enabled(True)
         return True
 
     def discovered_models(self) -> list[str]:
@@ -1926,6 +1942,10 @@ class SettingsDialog(QDialog):
         updated.model_providers = {
             pid: cfg.model_copy(deep=True) for pid, cfg in self._providers.items()
         }
+        updated.deleted_providers = sorted(
+            (set(BUILTIN_PROVIDER_IDS) | set(self._original_config.deleted_providers))
+            - set(self._providers)
+        )
 
         updated.ui_language = self._selected_language()
 
@@ -2030,8 +2050,16 @@ class SettingsDialog(QDialog):
         self.delete_provider_button.setEnabled(
             enabled
             and self._current_provider_id is not None
-            and self._current_provider_id not in BUILTIN_PROVIDER_IDS
+            and len(self._providers) > 1
         )
+        self.delete_provider_button.setToolTip(tr("settings.providers.delete_tooltip"))
+
+    @staticmethod
+    def _format_provider_list_label(pid: str, cfg: ModelProviderConfig) -> str:
+        base = f"{pid} — {cfg.name}" if cfg.name else pid
+        if not cfg.show_in_chat:
+            return f"{base}  [{tr('settings.providers.hidden_tag')}]"
+        return base
 
     def _populate_provider_list(self, *, select_id: str | None = None) -> None:
         self.provider_list.blockSignals(True)
@@ -2039,7 +2067,7 @@ class SettingsDialog(QDialog):
             self.provider_list.clear()
             selected_row = -1
             for row_idx, (pid, cfg) in enumerate(self._providers.items()):
-                label = f"{pid} — {cfg.name}" if cfg.name else pid
+                label = self._format_provider_list_label(pid, cfg)
                 item = QListWidgetItem(label)
                 item.setData(Qt.ItemDataRole.UserRole, pid)
                 self.provider_list.addItem(item)
@@ -2057,7 +2085,7 @@ class SettingsDialog(QDialog):
         cfg = self._providers.get(pid)
         if cfg is None:
             return
-        label = f"{pid} — {cfg.name}" if cfg.name else pid
+        label = self._format_provider_list_label(pid, cfg)
         for idx in range(self.provider_list.count()):
             item = self.provider_list.item(idx)
             if item is not None and item.data(Qt.ItemDataRole.UserRole) == pid:
@@ -2719,6 +2747,7 @@ class SettingsDialog(QDialog):
             self.api_key_edit.setText(self._pending_keys.get(provider_id, ""))
             self.api_key_env_edit.setText(cfg.api_key_env)
             self.require_api_key_checkbox.setChecked(cfg.require_api_key)
+            self.show_in_chat_checkbox.setChecked(cfg.show_in_chat)
             self.timeout_spin.setValue(cfg.timeout_seconds)
             self.stream_idle_timeout_spin.setValue(cfg.stream_idle_timeout_seconds)
             self.stream_max_retries_spin.setValue(cfg.stream_max_retries)
@@ -2804,6 +2833,7 @@ class SettingsDialog(QDialog):
             wire_api=wire_api,
             api_key_env=self.api_key_env_edit.text().strip(),
             require_api_key=self.require_api_key_checkbox.isChecked(),
+            show_in_chat=self.show_in_chat_checkbox.isChecked(),
             timeout_seconds=float(self.timeout_spin.value()),
             stream_idle_timeout_seconds=float(self.stream_idle_timeout_spin.value()),
             stream_max_retries=int(self.stream_max_retries_spin.value()),

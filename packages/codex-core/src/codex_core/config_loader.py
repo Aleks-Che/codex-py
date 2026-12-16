@@ -317,6 +317,7 @@ def save_user_config(config: CodexConfig, *, home: Path | None = None) -> Path:
         f"max_command_output_bytes = {_toml_value(config.max_command_output_bytes)}",
         f"project_doc_max_bytes = {_toml_value(config.project_doc_max_bytes)}",
         f"disabled_skills = {_toml_value(sorted(set(config.disabled_skills)))}",
+        f"deleted_providers = {_toml_value(sorted(set(config.deleted_providers)))}",
         "",
         "[commit]",
         f"language = {_toml_value(config.commit.language)}",
@@ -371,6 +372,7 @@ def save_user_config(config: CodexConfig, *, home: Path | None = None) -> Path:
         lines.append(
             f"max_concurrent_sessions = {_toml_value(provider.max_concurrent_sessions)}"
         )
+        lines.append(f"show_in_chat = {_toml_value(provider.show_in_chat)}")
         if provider.context_window is not None:
             lines.append(f"context_window = {_toml_value(provider.context_window)}")
         lines.append("")
@@ -503,6 +505,14 @@ def load_config(
     # Layer 5: CLI overrides
     if expanded_cli:
         merged = deep_merge(merged, expanded_cli)
+
+    # Apply explicit provider deletions so removed built-in providers stay removed across reloads.
+    raw_deleted = merged.get("deleted_providers")
+    raw_providers = merged.get("model_providers")
+    if isinstance(raw_deleted, list) and isinstance(raw_providers, dict):
+        for pid in raw_deleted:
+            if isinstance(pid, str):
+                raw_providers.pop(pid, None)
 
     config = CodexConfig.model_validate(merged)
     return ConfigLoadResult(

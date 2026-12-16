@@ -20,6 +20,7 @@ from codex_core import (
     ProviderProbeResult,
     SqliteThreadIndex,
     load_config,
+    save_user_config,
 )
 from codex_desktop.controller import DesktopBackendController
 from codex_desktop.widgets.settings_dialog import PROVIDER_PRESETS, SettingsDialog
@@ -94,9 +95,9 @@ async def test_settings_dialog_add_preset_probe_and_accept(
     base_config = CodexConfig()
     dialog = SettingsDialog(base_config, probe_fn=fake_probe)
     try:
-        # Built-in provider ('ollama') cannot be deleted.
+        # Built-in provider ('ollama') can be deleted when other providers remain.
         assert dialog.select_provider("ollama")
-        assert not dialog.delete_provider_button.isEnabled()
+        assert dialog.delete_provider_button.isEnabled()
         assert dialog.provider_id_edit.isReadOnly()
 
         # Add llama-cpp preset first and verify deletion is enabled for custom providers.
@@ -246,8 +247,8 @@ def test_settings_dialog_clear_key_and_delete_custom_provider(
         assert dialog.cleared_api_keys() == {"openai"}
         assert dialog.pending_api_keys() == {}
 
-        # Built-in cannot be deleted.
-        assert dialog.delete_selected_provider() is False
+        # Built-in provider stays present unless deleted, and can be deleted if >1 remains.
+        assert dialog.delete_provider_button.isEnabled()
         assert "openai" in dialog.result_config().model_providers
 
         # Custom provider can be added and deleted.
@@ -469,3 +470,113 @@ async def test_engine_respects_turn_step_limit_and_unlimited_mode(tmp_path: Path
     ]
     assert len(final_msgs) == 1
     assert final_msgs[0].text == "Finished all 12 steps!"
+
+
+def test_delete_builtin_providers_persists_across_reload_and_blocks_last(
+    tmp_path: Path,
+) -> None:
+    app = _ensure_qapp()
+    codex_home = tmp_path / "codex_home"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    dialog = SettingsDialog(CodexConfig())
+    try:
+        # Delete built-in 'ollama' and 'lmstudio', leaving only 'openai'.
+        assert dialog.select_provider("ollama")
+        assert dialog.delete_provider_button.isEnabled()
+        assert dialog.delete_selected_provider() is True
+
+        assert dialog.select_provider("lmstudio")
+        assert dialog.delete_provider_button.isEnabled()
+        assert dialog.delete_selected_provider() is True
+
+        # Last remaining provider ('openai') cannot be deleted.
+        assert dialog.select_provider("openai")
+        assert not dialog.delete_provider_button.isEnabled()
+        assert dialog.delete_selected_provider() is False
+
+        saved_cfg = dialog.result_config()
+    finally:
+        dialog.close()
+        app.processEvents()
+
+    assert set(saved_cfg.model_providers.keys()) == {"openai"}
+    assert set(saved_cfg.deleted_providers) == {"ollama", "lmstudio"}
+
+    # Persist to config.toml and reload -> deleted built-ins MUST NOT resurrect!
+    save_user_config(saved_cfg, home=codex_home)
+    reloaded = load_config(cwd=workspace, home=codex_home).config
+    assert set(reloaded.model_providers.keys()) == {"openai"}
+    assert set(reloaded.deleted_providers) == {"ollama", "lmstudio"}
+
+    # Re-adding 'ollama' via preset removes it from deleted_providers cleanly.
+    dialog2 = SettingsDialog(reloaded)
+    try:
+        new_id = dialog2.add_preset("ollama")
+        assert new_id == "ollama"
+        restored_cfg = dialog2.result_config()
+    finally:
+        dialog2.close()
+        app.processEvents()
+
+    assert "ollama" in restored_cfg.model_providers
+    assert "ollama" not in restored_cfg.deleted_providers
+    assert "lmstudio" in restored_cfg.deleted_providers
+
+
+async def test_provider_show_in_chat_hides_from_chat_and_model_menu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = _ensure_qapp()
+    codex_home = tmp_path / "codex_home"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("CODEX_PY_HOME", str(codex_home))
+
+    dialog = SettingsDialog(CodexConfig())
+    try:
+        assert dialog.select_provider("lmstudio")
+        assert dialog.show_in_chat_checkbox.isChecked() is True
+        dialog.show_in_chat_checkbox.setChecked(False)
+        app.processEvents()
+
+        # Hidden badge shown in Settings list
+        current_item = dialog.provider_list.currentItem()
+        assert current_item is not None
+        assert "hidden" in current_item.text().lower()
+
+        updated_cfg = dialog.result_config()
+    finally:
+        dialog.close()
+        app.processEvents()
+
+    assert updated_cfg.model_providers["lmstudio"].show_in_chat is False
+    assert updated_cfg.model_providers["openai"].show_in_chat is True
+
+    save_user_config(updated_cfg, home=codex_home)
+    reloaded = load_config(cwd=workspace, home=codex_home).config
+    assert reloaded.model_providers["lmstudio"].show_in_chat is False
+
+    # Main window chat dropdown & model picker menu exclude hidden 'lmstudio'
+    controller = DesktopBackendController(config=reloaded, persist_state=False)
+    window = CodexMainWindow(controller=controller, cwd=str(workspace))
+    try:
+        combo_items = [
+            window.provider_combo.itemText(i) for i in range(window.provider_combo.count())
+        ]
+        assert "openai" in combo_items
+        assert "ollama" in combo_items
+        assert "lmstudio" not in combo_items
+
+        # Model picker 'Other Providers' submenus also exclude hidden 'lmstudio'
+        submenu_titles = [
+            act.text()
+            for act in window.model_picker_menu.actions()
+            if act.menu() is not None
+        ]
+        assert not any("lmstudio" in title.lower() for title in submenu_titles)
+    finally:
+        window.close()
+        app.processEvents()

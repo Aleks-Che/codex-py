@@ -825,11 +825,11 @@ class CodexMainWindow(QMainWindow):
                 default_effort=cfg.model_reasoning_effort,
             )
 
-        # Other saved providers as cascading submenus (provider -> model -> reasoning effort).
+        # Other saved providers marked show_in_chat as cascading submenus.
         other_providers = [
             (pid, pcfg)
             for pid, pcfg in cfg.model_providers.items()
-            if pid != cur_provider
+            if pid != cur_provider and pcfg.show_in_chat
         ]
         if other_providers:
             self._model_picker_menu.addSeparator()
@@ -1252,18 +1252,29 @@ class CodexMainWindow(QMainWindow):
             if select_provider is not None
             else self._provider_combo.currentText().strip()
         )
-        providers: list[str] = list(self._controller.config.model_providers.keys())
+        all_providers = self._controller.config.model_providers
+        providers: list[str] = [
+            pid for pid, pcfg in all_providers.items() if pcfg.show_in_chat
+        ]
         if "fake" not in providers:
             providers.append("fake")
+        # Keep explicitly pinned/selected provider visible if it exists (e.g. older thread)
         if current and current not in providers:
-            providers.append(current)
+            if current in all_providers and select_provider is None and not (
+                all_providers[current].show_in_chat
+            ):
+                # If the user hid the currently selected provider in Settings, fall back
+                # to the first visible provider instead of keeping a hidden one selected.
+                current = providers[0] if providers else ""
+            elif current in all_providers or current == "fake" or select_provider is not None:
+                providers.append(current)
 
         self._provider_combo.blockSignals(True)
         try:
             self._provider_combo.clear()
             for prov in providers:
                 self._provider_combo.addItem(prov, prov)
-            if current:
+            if current and current in providers:
                 self._provider_combo.setCurrentText(current)
             elif providers:
                 self._provider_combo.setCurrentIndex(0)
@@ -1298,7 +1309,16 @@ class CodexMainWindow(QMainWindow):
         if config.ui_language != get_language() or config.ui_language != self._current_language:
             self.set_language(config.ui_language)
 
-        self._populate_provider_combo(select_provider=config.model_provider)
+        preferred_provider = config.model_provider
+        pref_cfg = config.model_providers.get(preferred_provider)
+        if pref_cfg is not None and not pref_cfg.show_in_chat:
+            visible_providers = [
+                pid for pid, pcfg in config.model_providers.items() if pcfg.show_in_chat
+            ]
+            if visible_providers:
+                preferred_provider = visible_providers[0]
+
+        self._populate_provider_combo(select_provider=preferred_provider)
         if config.model:
             self._model_input.setText(config.model)
 
