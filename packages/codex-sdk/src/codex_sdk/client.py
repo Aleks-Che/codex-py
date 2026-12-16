@@ -55,6 +55,20 @@ from codex_protocol import (
     TurnStartResult,
     TurnSteerParams,
     TurnSteerResult,
+    WorkflowApprovePlanParams,
+    WorkflowApprovePlanResult,
+    WorkflowAttachReferenceParams,
+    WorkflowAttachReferenceResult,
+    WorkflowConfig,
+    WorkflowControlParams,
+    WorkflowControlResult,
+    WorkflowMilestone,
+    WorkflowRollbackParams,
+    WorkflowRollbackResult,
+    WorkflowState,
+    WorkflowStateChangedEvent,
+    WorkflowStatusParams,
+    WorkflowStatusResult,
     WorkMode,
     make_client_request_id,
 )
@@ -221,6 +235,7 @@ class AsyncCodex:
         self._pending_turn_starts: dict[str, int] = {}
         self._early_events: dict[str, list[ProtocolEvent]] = {}
         self._early_event_threads: dict[str, str] = {}
+        self._early_thread_events: dict[str, list[ProtocolEvent]] = {}
 
     def set_approval_handler(self, handler: ApprovalHandler | None) -> None:
         """Attach or detach the async handler for server-initiated approval requests."""
@@ -266,6 +281,7 @@ class AsyncCodex:
         self._pending_turn_starts.clear()
         self._early_events.clear()
         self._early_event_threads.clear()
+        self._early_thread_events.clear()
         self._transport.set_request_handler(None)
         self._transport.set_notification_handler(None)
         await self._transport.close()
@@ -429,6 +445,9 @@ class AsyncCodex:
         reasoning_effort: ReasoningEffort | None = None,
         idempotency_key: str | None = None,
         output_schema: dict[str, Any] | None = None,
+        goal_verify_command: str | None = None,
+        max_goal_rounds: int = 3,
+        workflow_config: WorkflowConfig | None = None,
     ) -> TurnHandle:
         normalized_inputs: list[InputItem] = (
             [TextInput(text=inputs)] if isinstance(inputs, str) else list(inputs)
@@ -442,6 +461,9 @@ class AsyncCodex:
             reasoning_effort=reasoning_effort,
             idempotency_key=idempotency_key,
             output_schema=output_schema,
+            goal_verify_command=goal_verify_command,
+            max_goal_rounds=max_goal_rounds,
+            workflow_config=workflow_config,
         )
 
         self._pending_turn_starts[thread_id] = self._pending_turn_starts.get(thread_id, 0) + 1
@@ -451,6 +473,9 @@ class AsyncCodex:
             turn = TurnStartResult.model_validate(raw).turn
             early = self._early_events.pop(turn.id, [])
             self._early_event_threads.pop(turn.id, None)
+            early_thread = self._early_thread_events.pop(thread_id, [])
+            if early_thread:
+                early = sorted([*early, *early_thread], key=lambda ev: ev.seq)
             handle = TurnHandle(self, turn, initial_events=early)
             if not handle._is_closed:
                 self._turn_handles[turn.id] = handle
@@ -469,6 +494,7 @@ class AsyncCodex:
                     for tid in stale_turn_ids:
                         self._early_events.pop(tid, None)
                         self._early_event_threads.pop(tid, None)
+                    self._early_thread_events.pop(thread_id, None)
             else:
                 self._pending_turn_starts[thread_id] = remaining
 
@@ -480,8 +506,12 @@ class AsyncCodex:
         mode: WorkMode = WorkMode.DEFAULT,
         provider: str | None = None,
         model: str | None = None,
+        reasoning_effort: ReasoningEffort | None = None,
         idempotency_key: str | None = None,
         output_schema: dict[str, Any] | None = None,
+        goal_verify_command: str | None = None,
+        max_goal_rounds: int = 3,
+        workflow_config: WorkflowConfig | None = None,
     ) -> TurnCompletedEvent:
         handle = await self.turn_start(
             thread_id,
@@ -489,10 +519,73 @@ class AsyncCodex:
             mode=mode,
             provider=provider,
             model=model,
+            reasoning_effort=reasoning_effort,
             idempotency_key=idempotency_key,
             output_schema=output_schema,
+            goal_verify_command=goal_verify_command,
+            max_goal_rounds=max_goal_rounds,
+            workflow_config=workflow_config,
         )
         return await handle.wait()
+
+    async def workflow_status(self, thread_id: str) -> WorkflowState | None:
+        params = WorkflowStatusParams(thread_id=thread_id)
+        raw = await self.request("workflow/status", params.model_dump(mode="json"))
+        return WorkflowStatusResult.model_validate(raw).state
+
+    async def workflow_approve_plan(
+        self,
+        thread_id: str,
+        *,
+        approved: bool = True,
+        feedback: str = "",
+        updated_spec: str | None = None,
+        updated_milestones: list[WorkflowMilestone] | None = None,
+    ) -> WorkflowState | None:
+        params = WorkflowApprovePlanParams(
+            thread_id=thread_id,
+            approved=approved,
+            feedback=feedback,
+            updated_spec=updated_spec,
+            updated_milestones=updated_milestones,
+        )
+        raw = await self.request("workflow/approve_plan", params.model_dump(mode="json"))
+        return WorkflowApprovePlanResult.model_validate(raw).state
+
+    async def workflow_pause(self, thread_id: str) -> WorkflowState | None:
+        params = WorkflowControlParams(thread_id=thread_id, action="pause")
+        raw = await self.request("workflow/control", params.model_dump(mode="json"))
+        return WorkflowControlResult.model_validate(raw).state
+
+    async def workflow_resume(self, thread_id: str) -> WorkflowState | None:
+        params = WorkflowControlParams(thread_id=thread_id, action="resume")
+        raw = await self.request("workflow/control", params.model_dump(mode="json"))
+        return WorkflowControlResult.model_validate(raw).state
+
+    async def workflow_cancel(self, thread_id: str) -> WorkflowState | None:
+        params = WorkflowControlParams(thread_id=thread_id, action="cancel")
+        raw = await self.request("workflow/control", params.model_dump(mode="json"))
+        return WorkflowControlResult.model_validate(raw).state
+
+    async def workflow_rollback(
+        self,
+        thread_id: str,
+        checkpoint_id: str,
+    ) -> tuple[bool, WorkflowState | None]:
+        params = WorkflowRollbackParams(thread_id=thread_id, checkpoint_id=checkpoint_id)
+        raw = await self.request("workflow/rollback", params.model_dump(mode="json"))
+        result = WorkflowRollbackResult.model_validate(raw)
+        return result.restored, result.state
+
+    async def workflow_attach_reference(
+        self,
+        thread_id: str,
+        path: str,
+    ) -> tuple[str, WorkflowState | None]:
+        params = WorkflowAttachReferenceParams(thread_id=thread_id, path=path)
+        raw = await self.request("workflow/attach_reference", params.model_dump(mode="json"))
+        result = WorkflowAttachReferenceResult.model_validate(raw)
+        return result.attached_path, result.state
 
     async def turn_steer(
         self,
@@ -560,6 +653,14 @@ class AsyncCodex:
         turn_id = getattr(event, "turn_id", None)
         thread_id = getattr(event, "thread_id", None)
         if not isinstance(turn_id, str):
+            if isinstance(event, WorkflowStateChangedEvent):
+                matched_handle = False
+                for active_handle in list(self._turn_handles.values()):
+                    if active_handle.thread_id == event.thread_id:
+                        await active_handle._push(event)
+                        matched_handle = True
+                if not matched_handle and self._pending_turn_starts.get(event.thread_id, 0) > 0:
+                    self._early_thread_events.setdefault(event.thread_id, []).append(event)
             return
 
         handle = self._turn_handles.get(turn_id)

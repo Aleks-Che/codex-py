@@ -19,11 +19,15 @@ from codex_protocol import (
     InitializeResult,
     InputItem,
     ProtocolEvent,
+    ReasoningEffort,
     Thread,
     ThreadResumeResult,
     ThreadRevertResult,
     Turn,
     TurnCompletedEvent,
+    WorkflowConfig,
+    WorkflowMilestone,
+    WorkflowState,
     WorkMode,
 )
 from codex_sdk.client import ApprovalHandler, AsyncCodex, EventCallback, TurnHandle
@@ -368,16 +372,28 @@ class Codex:
         inputs: list[InputItem] | str,
         *,
         mode: WorkMode = WorkMode.DEFAULT,
+        provider: str | None = None,
+        model: str | None = None,
+        reasoning_effort: ReasoningEffort | None = None,
         idempotency_key: str | None = None,
         output_schema: dict[str, Any] | None = None,
+        goal_verify_command: str | None = None,
+        max_goal_rounds: int = 3,
+        workflow_config: WorkflowConfig | None = None,
     ) -> SyncTurnHandle:
         handle = self._run(
             self._async_client.turn_start(
                 thread_id,
                 inputs,
                 mode=mode,
+                provider=provider,
+                model=model,
+                reasoning_effort=reasoning_effort,
                 idempotency_key=idempotency_key,
                 output_schema=output_schema,
+                goal_verify_command=goal_verify_command,
+                max_goal_rounds=max_goal_rounds,
+                workflow_config=workflow_config,
             )
         )
         return SyncTurnHandle(self, handle)
@@ -388,18 +404,75 @@ class Codex:
         inputs: list[InputItem] | str,
         *,
         mode: WorkMode = WorkMode.DEFAULT,
+        provider: str | None = None,
+        model: str | None = None,
+        reasoning_effort: ReasoningEffort | None = None,
         idempotency_key: str | None = None,
         output_schema: dict[str, Any] | None = None,
+        goal_verify_command: str | None = None,
+        max_goal_rounds: int = 3,
+        workflow_config: WorkflowConfig | None = None,
     ) -> TurnCompletedEvent:
         return self._run(
             self._async_client.run_turn(
                 thread_id,
                 inputs,
                 mode=mode,
+                provider=provider,
+                model=model,
+                reasoning_effort=reasoning_effort,
                 idempotency_key=idempotency_key,
                 output_schema=output_schema,
+                goal_verify_command=goal_verify_command,
+                max_goal_rounds=max_goal_rounds,
+                workflow_config=workflow_config,
             )
         )
+
+    def workflow_status(self, thread_id: str) -> WorkflowState | None:
+        return self._run(self._async_client.workflow_status(thread_id))
+
+    def workflow_approve_plan(
+        self,
+        thread_id: str,
+        *,
+        approved: bool = True,
+        feedback: str = "",
+        updated_spec: str | None = None,
+        updated_milestones: list[WorkflowMilestone] | None = None,
+    ) -> WorkflowState | None:
+        return self._run(
+            self._async_client.workflow_approve_plan(
+                thread_id,
+                approved=approved,
+                feedback=feedback,
+                updated_spec=updated_spec,
+                updated_milestones=updated_milestones,
+            )
+        )
+
+    def workflow_pause(self, thread_id: str) -> WorkflowState | None:
+        return self._run(self._async_client.workflow_pause(thread_id))
+
+    def workflow_resume(self, thread_id: str) -> WorkflowState | None:
+        return self._run(self._async_client.workflow_resume(thread_id))
+
+    def workflow_cancel(self, thread_id: str) -> WorkflowState | None:
+        return self._run(self._async_client.workflow_cancel(thread_id))
+
+    def workflow_rollback(
+        self,
+        thread_id: str,
+        checkpoint_id: str,
+    ) -> tuple[bool, WorkflowState | None]:
+        return self._run(self._async_client.workflow_rollback(thread_id, checkpoint_id))
+
+    def workflow_attach_reference(
+        self,
+        thread_id: str,
+        path: str,
+    ) -> tuple[str, WorkflowState | None]:
+        return self._run(self._async_client.workflow_attach_reference(thread_id, path))
 
     def turn_steer(
         self,

@@ -48,6 +48,17 @@ from codex_protocol import (
     TurnStartResult,
     TurnSteerParams,
     TurnSteerResult,
+    WorkflowApprovePlanParams,
+    WorkflowApprovePlanResult,
+    WorkflowAttachReferenceParams,
+    WorkflowAttachReferenceResult,
+    WorkflowControlParams,
+    WorkflowControlResult,
+    WorkflowRollbackParams,
+    WorkflowRollbackResult,
+    WorkflowState,
+    WorkflowStatusParams,
+    WorkflowStatusResult,
     make_server_request_id,
 )
 from codex_server.automations import AutomationScheduler, AutomationSecurityError
@@ -463,6 +474,11 @@ class CodexAppServer:
             "turn/start": self._handle_turn_start,
             "turn/steer": self._handle_turn_steer,
             "turn/interrupt": self._handle_turn_interrupt,
+            "workflow/status": self._handle_workflow_status,
+            "workflow/approve_plan": self._handle_workflow_approve_plan,
+            "workflow/control": self._handle_workflow_control,
+            "workflow/rollback": self._handle_workflow_rollback,
+            "workflow/attach_reference": self._handle_workflow_attach_reference,
             "terminal/start": self._handle_terminal_start,
             "terminal/input": self._handle_terminal_input,
             "terminal/resize": self._handle_terminal_resize,
@@ -634,6 +650,7 @@ class CodexAppServer:
                 supports_pty=True,
                 supports_worktrees=True,
                 supports_subagents=True,
+                supports_workflow=True,
             )
         )
         return result.model_dump(mode="json")
@@ -788,11 +805,73 @@ class CodexAppServer:
             reasoning_effort=parsed.reasoning_effort,
             idempotency_key=parsed.idempotency_key,
             output_schema=parsed.output_schema,
+            goal_verify_command=parsed.goal_verify_command,
+            max_goal_rounds=parsed.max_goal_rounds,
+            workflow_config=parsed.workflow_config,
             on_event=self._emit_event,
         )
         self._turn_tasks.add(task)
         task.add_done_callback(self._on_turn_task_done)
         return TurnStartResult(turn=turn).model_dump(mode="json")
+
+    async def _handle_workflow_status(self, params: dict[str, Any]) -> dict[str, Any]:
+        parsed = WorkflowStatusParams.model_validate(params)
+        state = self.engine.workflow_runner.get_state(parsed.thread_id)
+        return WorkflowStatusResult(state=state).model_dump(mode="json")
+
+    async def _handle_workflow_approve_plan(self, params: dict[str, Any]) -> dict[str, Any]:
+        parsed = WorkflowApprovePlanParams.model_validate(params)
+        self._mark_thread_subscribed(parsed.thread_id)
+        state = await self.engine.workflow_runner.approve_plan_and_start(
+            parsed.thread_id,
+            approved=parsed.approved,
+            feedback=parsed.feedback,
+            updated_spec=parsed.updated_spec,
+            updated_milestones=parsed.updated_milestones,
+            on_event=self._emit_event,
+        )
+        return WorkflowApprovePlanResult(accepted=True, state=state).model_dump(mode="json")
+
+    async def _handle_workflow_control(self, params: dict[str, Any]) -> dict[str, Any]:
+        parsed = WorkflowControlParams.model_validate(params)
+        self._mark_thread_subscribed(parsed.thread_id)
+        runner = self.engine.workflow_runner
+        state: WorkflowState | None
+        if parsed.action == "pause":
+            state = await runner.pause(parsed.thread_id, on_event=self._emit_event)
+        elif parsed.action == "resume":
+            state = await runner.resume(parsed.thread_id, on_event=self._emit_event)
+        else:
+            state = await runner.cancel(parsed.thread_id, on_event=self._emit_event)
+        return WorkflowControlResult(ok=state is not None, state=state).model_dump(mode="json")
+
+    async def _handle_workflow_rollback(self, params: dict[str, Any]) -> dict[str, Any]:
+        parsed = WorkflowRollbackParams.model_validate(params)
+        self._mark_thread_subscribed(parsed.thread_id)
+        runner = self.engine.workflow_runner
+        restore_res = await runner.rollback(
+            parsed.thread_id,
+            parsed.checkpoint_id,
+            on_event=self._emit_event,
+        )
+        state = runner.get_state(parsed.thread_id)
+        return WorkflowRollbackResult(
+            restored=bool(restore_res.checkpoint_id),
+            state=state,
+        ).model_dump(mode="json")
+
+    async def _handle_workflow_attach_reference(self, params: dict[str, Any]) -> dict[str, Any]:
+        parsed = WorkflowAttachReferenceParams.model_validate(params)
+        self._mark_thread_subscribed(parsed.thread_id)
+        dest, state = await self.engine.workflow_runner.attach_reference(
+            parsed.thread_id,
+            parsed.path,
+            on_event=self._emit_event,
+        )
+        return WorkflowAttachReferenceResult(
+            attached_path=str(dest),
+            state=state,
+        ).model_dump(mode="json")
 
     async def _handle_turn_steer(self, params: dict[str, Any]) -> dict[str, Any]:
         parsed = TurnSteerParams.model_validate(params)

@@ -1,7 +1,7 @@
 # Long-Horizon Agent Workflow — Architecture & Implementation Plan
 
-> **Status:** In Progress (Stages 1–3 completed; Stage 4 Server & SDK starting)
-> **Updated:** 2026-12-15
+> **Status:** In Progress (Stages 1–4 completed; Stage 5B-2 final Desktop UI wiring starting)
+> **Updated:** 2026-12-16
 > **Scope:** `codex-protocol`, `codex-core`, `codex-server`, `codex-sdk`, `codex-desktop` (CLI intentionally deferred until desktop & core workflow modes are battle-tested).
 > **Storage root:** `~/.codex-py/workflows/<thread_id>/` (colocated with `~/.codex-py/sessions/` so project repositories stay clean).
 
@@ -73,9 +73,9 @@ flowchart TD
 |---|---|---|---|
 | **Stage 1** | Protocol schemas (`WorkMode.WORKFLOW`, strategies, failover queues, workflow items/RPCs) + `FailoverModelProvider` | ✅ Done | `6bedaf6` |
 | **Stage 2** | `WorkflowStore` (`~/.codex-py/workflows/`), plan/progress/evidence tools, compaction `MOIM` injection, `CheckpointManager` wiring, `SubagentManager` worktree & roles | ✅ Done | `9c40e89` |
-| **Stage 3** | `LongHorizonRunner` orchestrator (all 3 strategies + Phase 0 Human Gate + Independent Evaluator + Quality Gate + Best-of-N) + `visual_qa.py` | ✅ Done | pending commit |
-| **Stage 4** | `codex-server` RPC handlers & `codex-sdk` (`AsyncCodex` / `Codex`) client methods + `WorkMode.GOAL` full wiring | 🔄 In Progress | — |
-| **Stage 5** | Desktop UI: Settings **Workflow & Failover** tab, `Long-Horizon` mode & config bar, inline Plan Approval card, Mid-turn Steer, right-pane **Mission Inspector** tab | ⏳ Pending | — |
+| **Stage 3** | `LongHorizonRunner` orchestrator (all 3 strategies + Phase 0 Human Gate + Independent Evaluator + Quality Gate + Best-of-N) + `visual_qa.py` | ✅ Done | `fe14fec` |
+| **Stage 4** | `codex-server` RPC handlers & `codex-sdk` (`AsyncCodex` / `Codex`) client methods + `WorkMode.GOAL` full wiring | ✅ Done | pending commit |
+| **Stage 5** | Desktop UI: Settings **Workflow & Failover** tab, `Long-Horizon` mode & config bar, inline Plan Approval card, Mid-turn Steer, right-pane **Mission Inspector** tab | 🔄 In Progress (Settings, Mission Panel, Controller ✅; ChatPanel + Window starting) | — |
 | **Stage 6** | End-to-End & offscreen Qt tests (Dark/Light themes, all 3 strategies, failover, rollback, visual QA), full lint/typecheck/pytest verification | ⏳ Pending | — |
 
 ---
@@ -129,21 +129,21 @@ flowchart TD
 - [x] Unit tests (`tests/unit/test_long_horizon_workflow.py` — 11 passed)
 
 ### Stage 4: Server RPCs & SDK Integration
-- [ ] `packages/codex-server/src/codex_server/server.py`:
-  - [ ] Forward `goal_verify_command`, `max_goal_rounds`, `workflow_config` in `turn/start`
-  - [ ] Register RPC handlers: `workflow/status`, `workflow/approve_plan`, `workflow/pause`, `workflow/resume`, `workflow/cancel`, `workflow/rollback`, `workflow/attach_reference`
-- [ ] `packages/codex-sdk/src/codex_sdk/client.py` & `sync_client.py`:
-  - [ ] Forward `goal_verify_command`, `max_goal_rounds`, `workflow_config` in `turn_start` / `run_turn`
-  - [ ] Expose typed workflow lifecycle methods on `AsyncCodex` & `Codex`
-- [ ] Unit tests (`tests/unit/test_workflow_rpc_and_sdk.py`)
+- [x] `packages/codex-server/src/codex_server/server.py`:
+  - [x] Forward `goal_verify_command`, `max_goal_rounds`, `workflow_config` in `turn/start`
+  - [x] Register RPC handlers: `workflow/status`, `workflow/approve_plan`, `workflow/control` (`pause`/`resume`/`cancel`), `workflow/rollback`, `workflow/attach_reference`
+- [x] `packages/codex-sdk/src/codex_sdk/client.py` & `sync_client.py`:
+  - [x] Forward `goal_verify_command`, `max_goal_rounds`, `workflow_config` in `turn_start` / `run_turn`
+  - [x] Expose typed workflow lifecycle methods on `AsyncCodex` & `Codex`
+- [x] Unit tests (`tests/unit/test_workflow_rpc_and_sdk.py` — 4 passed)
 
 ### Stage 5: Desktop UI (Settings, Mode Bar, Plan Gate, Steer, Mission Inspector)
-- [ ] `packages/codex-desktop/src/codex_desktop/widgets/settings_dialog.py`:
-  - [ ] Add 4th tab **«Workflow & Failover»**: priority failover queue editors (Default, Lead/Strong, Worker, Evaluator) + default strategy, fix policy, budgets, approval/worktree/visual-QA toggles
-- [ ] `packages/codex-desktop/src/codex_desktop/state.py` & `controller.py`:
-  - [ ] Track `workflow_state: WorkflowState | None`, handle `WorkflowStateChangedEvent` & `WorkflowUpdateItem`, expose `send_prompt(..., workflow_config=...)`, `steer_active_turn`, `approve_workflow_plan`, `pause/resume/cancel/rollback_workflow`, `attach_workflow_reference`
-- [ ] `packages/codex-desktop/src/codex_desktop/widgets/mission_panel.py`:
-  - [ ] Live **Mission Inspector** widget (phase badge, strategy/fix-policy badges, active Lead/Worker/Evaluator + failover notice, milestone checklist, Evaluator verdict & issues, checkpoints list with Best ★ badge + Rollback, Pause/Resume/Stop controls)
+- [x] `packages/codex-desktop/src/codex_desktop/widgets/settings_dialog.py`:
+  - [x] Add 4th tab **«Workflow & Failover»**: priority failover queue editors (Default, Lead/Strong, Worker, Evaluator) + default strategy, fix policy, budgets, approval/worktree/visual-QA toggles (`tests/unit/test_desktop_workflow_settings.py`)
+- [x] `packages/codex-desktop/src/codex_desktop/state.py` & `controller.py`:
+  - [x] Track `workflow_state: WorkflowState | None`, handle `WorkflowStateChangedEvent` & `WorkflowUpdateItem`, expose `send_prompt(..., workflow_config=...)`, `steer_active_turn`, `approve_workflow_plan`, `pause/resume/cancel/rollback_workflow`, `attach_workflow_reference` (`tests/unit/test_desktop_workflow_controller.py`)
+- [x] `packages/codex-desktop/src/codex_desktop/widgets/mission_panel.py`:
+  - [x] Live **Mission Inspector** widget (phase badge, strategy/fix-policy badges, active Lead/Worker/Evaluator + failover notice, milestone checklist, Evaluator verdict & issues, checkpoints list with Best ★ badge + Rollback, Pause/Resume/Stop controls) (`tests/unit/test_desktop_mission_panel.py`)
 - [ ] `packages/codex-desktop/src/codex_desktop/widgets/chat_panel.py` & `window.py`:
   - [ ] Add `Long-Horizon` (`WorkMode.WORKFLOW`) to `mode_combo` + compact Workflow Config Bar (strategy selector, fix policy, verify command, worktree/approval/visual-QA toggles, attach reference)
   - [ ] Inline **Plan Approval & Clarification Card** (Approve & Execute / Revise Plan / Cancel)
