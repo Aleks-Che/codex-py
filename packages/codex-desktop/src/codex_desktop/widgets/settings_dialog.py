@@ -65,6 +65,7 @@ from codex_protocol import (
     WireApi,
     WorkflowConfig,
     WorkflowContextStrategy,
+    default_system_prompt_for_language,
 )
 
 ProbeFn = Callable[[ModelProviderConfig, str | None], Awaitable[ProviderProbeResult]]
@@ -1213,14 +1214,34 @@ class SettingsDialog(QDialog):
 
         outer.addLayout(form)
 
-        # Editable System Prompt section
+        # Editable System Prompt section (per-language EN/RU selector + separate drafts)
+        self._active_system_prompt_lang: Language = "en"
+        self._system_prompt_drafts: dict[Language, str] = {
+            "en": DEFAULT_SYSTEM_PROMPT,
+            "ru": default_system_prompt_for_language("ru"),
+        }
+
         prompt_header = QHBoxLayout()
         prompt_header.setContentsMargins(0, 6, 0, 0)
         prompt_header.setSpacing(8)
         prompt_title = self._make_label("settings.general.system_prompt_label", tab)
         prompt_title.setProperty("secondary", True)
         prompt_header.addWidget(prompt_title)
+
         prompt_header.addStretch(1)
+
+        prompt_lang_lbl = self._make_label("settings.general.system_prompt_lang_label", tab)
+        prompt_lang_lbl.setProperty("muted", True)
+        prompt_header.addWidget(prompt_lang_lbl)
+
+        self.system_prompt_language_combo = QComboBox(tab)
+        self.system_prompt_language_combo.setObjectName("systemPromptLanguageCombo")
+        for display_name, lang_code in SUPPORTED_LANGUAGES:
+            self.system_prompt_language_combo.addItem(display_name, lang_code)
+        self.system_prompt_language_combo.setToolTip(
+            tr("settings.general.system_prompt_lang_tooltip")
+        )
+        prompt_header.addWidget(self.system_prompt_language_combo)
 
         self.reset_system_prompt_button = QPushButton(
             tr("settings.general.system_prompt_reset_btn"),
@@ -1578,8 +1599,11 @@ class SettingsDialog(QDialog):
         self.add_discovered_model_button.clicked.connect(self._on_add_discovered_model_clicked)
         self.use_default_model_button.clicked.connect(self._on_use_default_model_clicked)
         self.unlimited_iterations_checkbox.toggled.connect(self._on_unlimited_iterations_toggled)
+        self.system_prompt_language_combo.currentIndexChanged.connect(
+            self._on_system_prompt_language_changed
+        )
         self.reset_system_prompt_button.clicked.connect(self._on_reset_system_prompt_clicked)
-        self.system_prompt_edit.textChanged.connect(self._update_reset_system_prompt_button)
+        self.system_prompt_edit.textChanged.connect(self._on_system_prompt_text_changed)
 
         self.skills_list.currentItemChanged.connect(self._on_skill_list_changed)
         self.skills_list.itemChanged.connect(self._on_skill_item_check_changed)
@@ -1805,6 +1829,9 @@ class SettingsDialog(QDialog):
         )
         self.debug_logging_checkbox.setText(tr("settings.general.debug_logging"))
         self.debug_logging_checkbox.setToolTip(tr("settings.general.debug_logging_tooltip"))
+        self.system_prompt_language_combo.setToolTip(
+            tr("settings.general.system_prompt_lang_tooltip")
+        )
         self.reset_system_prompt_button.setText(tr("settings.general.system_prompt_reset_btn"))
         self.reset_system_prompt_button.setToolTip(
             tr("settings.general.system_prompt_reset_tooltip")
@@ -2020,11 +2047,19 @@ class SettingsDialog(QDialog):
         updated.max_turn_iterations = int(self.max_turn_iterations_spin.value())
         updated.unlimited_turn_iterations = self.unlimited_iterations_checkbox.isChecked()
         updated.debug_logging = self.debug_logging_checkbox.isChecked()
-        raw_sys_prompt = self.system_prompt_edit.toPlainText().strip()
-        if not raw_sys_prompt or raw_sys_prompt == DEFAULT_SYSTEM_PROMPT.strip():
-            updated.system_prompt = None
-        else:
-            updated.system_prompt = raw_sys_prompt
+        active_prompt_lang = self._selected_system_prompt_language()
+        self._system_prompt_drafts[active_prompt_lang] = self.system_prompt_edit.toPlainText()
+        updated.system_prompt_language = active_prompt_lang
+
+        saved_prompts: dict[str, str] = {}
+        for lang_code in ("en", "ru"):
+            lang_key: Language = "ru" if lang_code == "ru" else "en"
+            draft = self._system_prompt_drafts.get(lang_key, "").strip()
+            default_txt = default_system_prompt_for_language(lang_key).strip()
+            if draft and draft != default_txt:
+                saved_prompts[lang_key] = draft
+        updated.system_prompts = saved_prompts
+        updated.system_prompt = saved_prompts.get(active_prompt_lang)
         updated.disabled_skills = sorted(self._disabled_skills)
 
         raw_strategy = self._wf_strategy_combo.currentData()
@@ -2206,21 +2241,66 @@ class SettingsDialog(QDialog):
         self.unlimited_iterations_checkbox.setChecked(unlimited)
         self.max_turn_iterations_spin.setEnabled(not unlimited)
         self.debug_logging_checkbox.setChecked(bool(self._original_config.debug_logging))
+        prompt_lang = normalize_language(self._original_config.system_prompt_language)
+        self._active_system_prompt_lang = prompt_lang
+        self._system_prompt_drafts = {
+            "en": self._original_config.effective_system_prompt("en"),
+            "ru": self._original_config.effective_system_prompt("ru"),
+        }
+        self.system_prompt_language_combo.blockSignals(True)
+        try:
+            pl_idx = self.system_prompt_language_combo.findData(prompt_lang)
+            if pl_idx >= 0:
+                self.system_prompt_language_combo.setCurrentIndex(pl_idx)
+        finally:
+            self.system_prompt_language_combo.blockSignals(False)
+
         self.system_prompt_edit.blockSignals(True)
         try:
-            self.system_prompt_edit.setPlainText(self._original_config.effective_system_prompt())
+            self.system_prompt_edit.setPlainText(self._system_prompt_drafts[prompt_lang])
         finally:
             self.system_prompt_edit.blockSignals(False)
         self._update_reset_system_prompt_button()
 
+    def _selected_system_prompt_language(self) -> Language:
+        raw = self.system_prompt_language_combo.currentData()
+        return normalize_language(raw if isinstance(raw, str) else None)
+
+    def _on_system_prompt_language_changed(self, _index: int) -> None:
+        new_lang = self._selected_system_prompt_language()
+        prev_lang = self._active_system_prompt_lang
+        if new_lang == prev_lang:
+            return
+        self._system_prompt_drafts[prev_lang] = self.system_prompt_edit.toPlainText()
+        self._active_system_prompt_lang = new_lang
+        self.system_prompt_edit.blockSignals(True)
+        try:
+            self.system_prompt_edit.setPlainText(
+                self._system_prompt_drafts.get(
+                    new_lang, default_system_prompt_for_language(new_lang)
+                )
+            )
+        finally:
+            self.system_prompt_edit.blockSignals(False)
+        self._update_reset_system_prompt_button()
+
+    def _on_system_prompt_text_changed(self) -> None:
+        self._system_prompt_drafts[self._active_system_prompt_lang] = (
+            self.system_prompt_edit.toPlainText()
+        )
+        self._update_reset_system_prompt_button()
+
     def _on_reset_system_prompt_clicked(self) -> None:
-        self.system_prompt_edit.setPlainText(DEFAULT_SYSTEM_PROMPT)
+        lang = self._selected_system_prompt_language()
+        default_text = default_system_prompt_for_language(lang)
+        self._system_prompt_drafts[lang] = default_text
+        self.system_prompt_edit.setPlainText(default_text)
 
     def _update_reset_system_prompt_button(self) -> None:
+        lang = self._selected_system_prompt_language()
         current = self.system_prompt_edit.toPlainText().strip()
-        self.reset_system_prompt_button.setEnabled(
-            bool(current) and current != DEFAULT_SYSTEM_PROMPT.strip()
-        )
+        default_text = default_system_prompt_for_language(lang).strip()
+        self.reset_system_prompt_button.setEnabled(bool(current) and current != default_text)
 
     def _on_language_changed(self, _index: int) -> None:
         if self._loading_form:

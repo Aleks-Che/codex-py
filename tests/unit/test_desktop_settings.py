@@ -583,48 +583,86 @@ async def test_provider_show_in_chat_hides_from_chat_and_model_menu(
 
 
 async def test_settings_dialog_and_engine_custom_system_prompt(tmp_path: Path) -> None:
-    """System prompt is editable in Settings, persists to config.toml, and applies live."""
+    """System prompt EN/RU versions edit independently, persist to config.toml, and apply live."""
     from collections.abc import AsyncIterator
     from typing import Any
 
     from codex_core import CodexEngine, JsonlRolloutStore, ModelChunk, ToolRegistry
-    from codex_protocol import DEFAULT_SYSTEM_PROMPT, ProviderCapabilities, TextInput
+    from codex_protocol import (
+        DEFAULT_SYSTEM_PROMPT,
+        DEFAULT_SYSTEM_PROMPT_RU,
+        ProviderCapabilities,
+        TextInput,
+    )
 
     app = _ensure_qapp()
     codex_home = tmp_path / "codex_home"
 
-    # 1. Default config shows DEFAULT_SYSTEM_PROMPT with Reset disabled and yields None on save.
+    # 1. Default config shows DEFAULT_SYSTEM_PROMPT (EN) with Reset disabled and yields None.
     dialog = SettingsDialog(CodexConfig())
     try:
         assert dialog.system_prompt_edit.toPlainText().strip() == DEFAULT_SYSTEM_PROMPT.strip()
         assert dialog.reset_system_prompt_button.isEnabled() is False
         assert dialog.result_config().system_prompt is None
+        assert dialog.result_config().system_prompt_language == "en"
+        assert dialog.result_config().system_prompts == {}
 
-        # 2. Editing system prompt enables Reset and persists cleanly across save/load.
-        custom_prompt = "You are a concise Russian-speaking Python architect.\nAlways add tests."
-        dialog.system_prompt_edit.setPlainText(custom_prompt)
+        # 2. Edit EN prompt, then switch to RU -> loads RU default without losing EN edits!
+        custom_en = "You are a concise English Python architect.\nAlways add tests."
+        dialog.system_prompt_edit.setPlainText(custom_en)
         app.processEvents()
         assert dialog.reset_system_prompt_button.isEnabled() is True
 
+        ru_idx = dialog.system_prompt_language_combo.findData("ru")
+        en_idx = dialog.system_prompt_language_combo.findData("en")
+        assert ru_idx >= 0 and en_idx >= 0
+
+        dialog.system_prompt_language_combo.setCurrentIndex(ru_idx)
+        app.processEvents()
+        assert dialog.system_prompt_edit.toPlainText().strip() == DEFAULT_SYSTEM_PROMPT_RU.strip()
+        assert dialog.reset_system_prompt_button.isEnabled() is False
+
+        # Edit RU prompt too -> both EN and RU persist independently!
+        custom_ru = "Ты строгий Python-архитектор. Работай только в закрытой сети."
+        dialog.system_prompt_edit.setPlainText(custom_ru)
+        app.processEvents()
+        assert dialog.reset_system_prompt_button.isEnabled() is True
+
+        # Switch back to EN -> EN edit is still intact; switch back to RU -> RU edit is intact!
+        dialog.system_prompt_language_combo.setCurrentIndex(en_idx)
+        app.processEvents()
+        assert dialog.system_prompt_edit.toPlainText().strip() == custom_en
+        dialog.system_prompt_language_combo.setCurrentIndex(ru_idx)
+        app.processEvents()
+        assert dialog.system_prompt_edit.toPlainText().strip() == custom_ru
+
         saved_cfg = dialog.result_config()
-        assert saved_cfg.system_prompt == custom_prompt
+        assert saved_cfg.system_prompt_language == "ru"
+        assert saved_cfg.system_prompts == {"en": custom_en, "ru": custom_ru}
+        assert saved_cfg.system_prompt == custom_ru
         save_user_config(saved_cfg, home=codex_home)
 
         reloaded = load_config(home=codex_home).config
-        assert reloaded.system_prompt == custom_prompt
-        assert reloaded.effective_system_prompt() == custom_prompt
+        assert reloaded.system_prompt_language == "ru"
+        assert reloaded.system_prompts == {"en": custom_en, "ru": custom_ru}
+        assert reloaded.effective_system_prompt() == custom_ru
+        assert reloaded.effective_system_prompt("en") == custom_en
 
-        # 3. Reset button restores DEFAULT_SYSTEM_PROMPT and clears custom override.
+        # 3. Reset button resets ONLY the currently selected language (RU), keeping EN intact!
         dialog.reset_system_prompt_button.click()
         app.processEvents()
-        assert dialog.system_prompt_edit.toPlainText().strip() == DEFAULT_SYSTEM_PROMPT.strip()
+        assert dialog.system_prompt_edit.toPlainText().strip() == DEFAULT_SYSTEM_PROMPT_RU.strip()
         assert dialog.reset_system_prompt_button.isEnabled() is False
-        assert dialog.result_config().system_prompt is None
+        after_ru_reset = dialog.result_config()
+        assert after_ru_reset.system_prompt_language == "ru"
+        assert after_ru_reset.system_prompts == {"en": custom_en}
+        assert after_ru_reset.effective_system_prompt() == DEFAULT_SYSTEM_PROMPT_RU
+        assert after_ru_reset.effective_system_prompt("en") == custom_en
     finally:
         dialog.close()
         app.processEvents()
 
-    # 4. CodexEngine uses the custom system prompt and updates it live on existing threads.
+    # 4. CodexEngine uses the active language prompt and updates live on existing threads.
     class _CapturingProvider:
         name = "fake-sys"
         capabilities = ProviderCapabilities(streaming_tools=True)
@@ -651,7 +689,10 @@ async def test_settings_dialog_and_engine_custom_system_prompt(tmp_path: Path) -
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     provider = _CapturingProvider()
-    cfg = CodexConfig(system_prompt="Custom Rule Alpha")
+    cfg = CodexConfig(
+        system_prompt_language="ru",
+        system_prompts={"en": "English Rule Alpha", "ru": "Русское правило Бета"},
+    )
     engine = CodexEngine(
         provider=provider,
         store=JsonlRolloutStore(sessions_dir=tmp_path / "sessions"),
@@ -660,11 +701,16 @@ async def test_settings_dialog_and_engine_custom_system_prompt(tmp_path: Path) -
     )
     thread = await engine.start_thread(cwd=str(workspace), provider="fake-sys")
     await engine.run_turn(thread_id=thread.id, inputs=[TextInput(text="Hello")])
-    assert "Custom Rule Alpha" in provider.system_messages[0]
+    assert "Русское правило Бета" in provider.system_messages[0]
     assert f"Workspace: {workspace}" in provider.system_messages[0]
 
-    # Live config update applies immediately on the next turn of the same thread!
-    engine.update_config(CodexConfig(system_prompt="Updated Rule Beta"))
+    # Switching active prompt language to EN applies immediately on the next turn!
+    engine.update_config(
+        CodexConfig(
+            system_prompt_language="en",
+            system_prompts={"en": "English Rule Alpha", "ru": "Русское правило Бета"},
+        )
+    )
     await engine.run_turn(thread_id=thread.id, inputs=[TextInput(text="Next")])
-    assert "Updated Rule Beta" in provider.system_messages[1]
-    assert "Custom Rule Alpha" not in provider.system_messages[1]
+    assert "English Rule Alpha" in provider.system_messages[1]
+    assert "Русское правило Бета" not in provider.system_messages[1]

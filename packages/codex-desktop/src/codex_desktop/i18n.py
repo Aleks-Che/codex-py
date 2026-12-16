@@ -709,6 +709,11 @@ _EN: dict[str, str] = {
         "Write application diagnostics and uncaught exceptions to desktop.log (off by default)"
     ),
     "settings.general.system_prompt_label": "System Prompt:",
+    "settings.general.system_prompt_lang_label": "Prompt language:",
+    "settings.general.system_prompt_lang_tooltip": (
+        "Choose which language version of the system prompt is sent to the model. "
+        "English and Russian edits are stored separately so switching never overwrites them."
+    ),
     "settings.general.system_prompt_hint": (
         "Base instructions sent to the model at the start of every chat. "
         "Workspace path, OS/shell environment, AGENTS.md, and enabled skills are appended "
@@ -1488,6 +1493,11 @@ _RU: dict[str, str] = {
         "(по умолчанию выключено)"
     ),
     "settings.general.system_prompt_label": "Системный промт:",
+    "settings.general.system_prompt_lang_label": "Язык промта:",
+    "settings.general.system_prompt_lang_tooltip": (
+        "Выберите языковую версию системного промта, которая отправляется модели. "
+        "Русская и английская версии хранятся отдельно — переключение не затирает ваши правки."
+    ),
     "settings.general.system_prompt_hint": (
         "Базовые инструкции, отправляемые модели в начале каждого чата. "
         "Путь проекта, ОС/шелл, AGENTS.md и активные скиллы добавляются автоматически."

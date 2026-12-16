@@ -318,9 +318,22 @@ def save_user_config(config: CodexConfig, *, home: Path | None = None) -> Path:
         f"project_doc_max_bytes = {_toml_value(config.project_doc_max_bytes)}",
         f"disabled_skills = {_toml_value(sorted(set(config.disabled_skills)))}",
         f"deleted_providers = {_toml_value(sorted(set(config.deleted_providers)))}",
+        f"system_prompt_language = {_toml_value(config.system_prompt_language)}",
     ]
     if config.system_prompt is not None and config.system_prompt.strip():
         lines.append(f"system_prompt = {_toml_value(config.system_prompt)}")
+    non_empty_prompts = {
+        k.strip().lower(): v
+        for k, v in config.system_prompts.items()
+        if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()
+    }
+    if non_empty_prompts:
+        lines.append("")
+        lines.append("[system_prompts]")
+        for lang_key in sorted(non_empty_prompts):
+            lines.append(
+                f"{_toml_key(lang_key)} = {_toml_value(non_empty_prompts[lang_key])}"
+            )
     lines.extend(
         [
             "",

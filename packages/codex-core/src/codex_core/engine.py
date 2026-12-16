@@ -1213,7 +1213,7 @@ class CodexEngine:
                 "content": _build_system_prompt(
                     effective_cwd,
                     instructions,
-                    system_prompt=cfg.system_prompt,
+                    system_prompt=cfg.effective_system_prompt(),
                 ),
             }
         ]
@@ -1706,7 +1706,7 @@ class CodexEngine:
                     "content": _build_system_prompt(
                         thread.cwd,
                         instructions,
-                        system_prompt=cfg.system_prompt,
+                        system_prompt=cfg.effective_system_prompt(),
                     ),
                 }
             ]
@@ -1851,7 +1851,7 @@ class CodexEngine:
                     "content": _build_system_prompt(
                         thread.cwd,
                         instructions,
-                        system_prompt=cfg.system_prompt,
+                        system_prompt=cfg.effective_system_prompt(),
                     ),
                 },
             )
@@ -1859,7 +1859,7 @@ class CodexEngine:
             messages[0]["content"] = _build_system_prompt(
                 thread.cwd,
                 instructions,
-                system_prompt=cfg.system_prompt,
+                system_prompt=cfg.effective_system_prompt(),
             )
         return messages, cfg, approval_policy
 

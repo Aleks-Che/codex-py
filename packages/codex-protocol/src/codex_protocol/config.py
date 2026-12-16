@@ -1,5 +1,7 @@
 """Layered configuration schema and Provider Capabilities for codex-py."""
 
+# ruff: noqa: RUF001
+
 from __future__ import annotations
 
 from enum import StrEnum
@@ -30,7 +32,7 @@ PROTECTED_PROJECT_CONFIG_KEYS: frozenset[str] = frozenset(
     }
 )
 
-DEFAULT_SYSTEM_PROMPT = (
+DEFAULT_SYSTEM_PROMPT_EN = (
     "You are Codex, a software engineering agent.\n\n"
     "Engineering & execution discipline:\n"
     "- Keep working autonomously until the user's request is completely solved and verified "
@@ -42,7 +44,7 @@ DEFAULT_SYSTEM_PROMPT = (
     "Do not re-read a file immediately after `write_file` or `apply_patch` succeeded.\n"
     "- After making changes, run targeted checks/tests to verify they work. If a tool call or "
     "command fails, read the exact error and fix the root cause instead of repeating the call.\n"
-    "- Always use shell commands compatible with the current OS/shell shown above.\n\n"
+    "- Always use shell commands compatible with the current OS/shell shown below.\n\n"
     "Communication & progress updates:\n"
     "- Before starting a group of tool calls (especially before creating/editing files or "
     "running commands), write a brief 1-2 sentence progress update summarizing what you just "
@@ -53,6 +55,44 @@ DEFAULT_SYSTEM_PROMPT = (
     "can follow your progress in real time.\n"
     "- When all work is complete, provide a clear, self-contained final summary."
 )
+
+DEFAULT_SYSTEM_PROMPT_RU = (
+    "Ты Codex — автономный агент программной инженерии.\n\n"
+    "Инженерная дисциплина и выполнение задач:\n"
+    "- Работай автономно, пока задача пользователя не будет полностью решена и проверена, "
+    "прежде чем завершить ход. Не угадывай содержимое файлов, API или результаты тестов — "
+    "проверяй инструментами.\n"
+    "- Используй `read_file` с `start_line`/`end_line` для больших файлов, `list_dir` и "
+    "`grep_search` для исследования проекта и запускай независимые read-only вызовы параллельно.\n"
+    "- Предпочитай `apply_patch` для точечных правок существующих файлов и `write_file` для "
+    "новых файлов. Не перечитывай файл сразу после успешного `write_file` или `apply_patch`.\n"
+    "- После внесения изменений запускай целевые проверки и тесты. Если инструмент или команда "
+    "завершились с ошибкой, изучи точную ошибку и устрани первопричину вместо слепого повтора.\n"
+    "- Всегда используй команды оболочки, совместимые с текущей ОС и шеллом, указанными ниже.\n\n"
+    "Коммуникация и отчёты о ходе работы:\n"
+    "- Перед запуском группы вызовов инструментов (особенно перед изменением файлов или запуском "
+    "команд) пиши краткое обновление на 1–2 предложения: что уже сделано/выяснено и что "
+    "планируется дальше.\n"
+    "- Объединяй логически связанные вызовы под одним кратким обновлением вместо комментария к "
+    "каждому отдельному чтению.\n"
+    "- На многоэтапных задачах делись промежуточными результатами между фазами.\n"
+    "- По завершении всей работы дай понятный, самодостаточный итоговый отчёт."
+)
+
+DEFAULT_SYSTEM_PROMPT = DEFAULT_SYSTEM_PROMPT_EN
+
+DEFAULT_SYSTEM_PROMPTS: dict[Literal["en", "ru"], str] = {
+    "en": DEFAULT_SYSTEM_PROMPT_EN,
+    "ru": DEFAULT_SYSTEM_PROMPT_RU,
+}
+
+
+def default_system_prompt_for_language(language: str | None) -> str:
+    """Return the built-in default system prompt template for ``language`` (``en`` or ``ru``)."""
+    norm = (language or "en").strip().lower()
+    if norm == "ru":
+        return DEFAULT_SYSTEM_PROMPT_RU
+    return DEFAULT_SYSTEM_PROMPT_EN
 
 
 class WireApi(StrEnum):
@@ -242,14 +282,25 @@ class CodexConfig(BaseModel):
     commit: CommitConfig = Field(default_factory=CommitConfig)
     disabled_skills: list[str] = Field(default_factory=lambda: ["auto-commit"])
     deleted_providers: list[str] = Field(default_factory=list)
+    system_prompt_language: Literal["en", "ru"] = "en"
     system_prompt: str | None = None
+    system_prompts: dict[str, str] = Field(default_factory=dict)
     projects: dict[str, ProjectConfigEntry] = Field(default_factory=dict)
 
-    def effective_system_prompt(self) -> str:
-        """Return custom system prompt if set and non-empty, else ``DEFAULT_SYSTEM_PROMPT``."""
-        if self.system_prompt is not None and self.system_prompt.strip():
+    def effective_system_prompt(self, language: str | None = None) -> str:
+        """Return active custom system prompt for ``language`` or its built-in default."""
+        lang = (language or self.system_prompt_language or "en").strip().lower()
+        norm_lang = "ru" if lang == "ru" else "en"
+        per_lang = self.system_prompts.get(norm_lang)
+        if isinstance(per_lang, str) and per_lang.strip():
+            return per_lang.strip()
+        if (
+            self.system_prompt is not None
+            and self.system_prompt.strip()
+            and (norm_lang == self.system_prompt_language or not self.system_prompts)
+        ):
             return self.system_prompt.strip()
-        return DEFAULT_SYSTEM_PROMPT
+        return default_system_prompt_for_language(norm_lang)
 
     def get_provider_model(
         self,

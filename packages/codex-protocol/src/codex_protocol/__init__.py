@@ -3,6 +3,9 @@
 from codex_protocol.config import (
     DEFAULT_COMMIT_PROMPT,
     DEFAULT_SYSTEM_PROMPT,
+    DEFAULT_SYSTEM_PROMPT_EN,
+    DEFAULT_SYSTEM_PROMPT_RU,
+    DEFAULT_SYSTEM_PROMPTS,
     PROTECTED_PROJECT_CONFIG_KEYS,
     CodexConfig,
     CommitConfig,
@@ -11,6 +14,7 @@ from codex_protocol.config import (
     ProviderCapabilities,
     ProviderModelConfig,
     WireApi,
+    default_system_prompt_for_language,
 )
 from codex_protocol.events import (
     ApprovalRequestedEvent,
@@ -140,6 +144,9 @@ from codex_protocol.security import (
 __all__ = [
     "DEFAULT_COMMIT_PROMPT",
     "DEFAULT_SYSTEM_PROMPT",
+    "DEFAULT_SYSTEM_PROMPTS",
+    "DEFAULT_SYSTEM_PROMPT_EN",
+    "DEFAULT_SYSTEM_PROMPT_RU",
     "PROTECTED_PROJECT_CONFIG_KEYS",
     "PROTOCOL_VERSION",
     "ROLLOUT_SCHEMA_VERSION",
@@ -262,6 +269,7 @@ __all__ = [
     "WorkflowStatusResult",
     "WorkflowTerminalStatus",
     "WorkflowUpdateItem",
+    "default_system_prompt_for_language",
     "make_client_request_id",
     "make_server_request_id",
 ]
