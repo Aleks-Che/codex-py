@@ -445,6 +445,8 @@ class CodexAppServer:
         automations: AutomationScheduler | None = None,
     ) -> None:
         self._engine: CodexEngine | None = engine
+        if self._engine is not None:
+            self._engine.set_global_event_listener(self._emit_event)
         self._config: CodexConfig | None = config
         self._notification_sink: NotificationSink | None = notification_sink
         self._request_sink: RequestSink | None = request_sink
@@ -514,6 +516,7 @@ class CodexAppServer:
                 config=self._config,
                 approval_gate=self._approval_gate,
             )
+            self._engine.set_global_event_listener(self._emit_event)
         return self._engine
 
     @property

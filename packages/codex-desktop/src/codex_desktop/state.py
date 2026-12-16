@@ -104,6 +104,10 @@ class ThreadUiModel:
         """Estimated context window utilization in the range ``[0.0, 100.0]``."""
         return min(100.0, (self.active_context_tokens / max(1, self.context_window)) * 100.0)
 
+    def ordered_items(self) -> list[ThreadItem]:
+        """Return timeline items in chronological first-seen order."""
+        return [self.items[iid] for iid in self.item_order if iid in self.items]
+
     def upsert_item(self, item: ThreadItem, *, turn_id: str | None = None) -> None:
         """Insert or update a timeline item while preserving first-seen ordering."""
         if item.id not in self.items:

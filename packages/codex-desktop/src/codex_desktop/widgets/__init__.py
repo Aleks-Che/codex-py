@@ -18,6 +18,7 @@ from codex_desktop.widgets.settings_dialog import (
     SettingsDialog,
 )
 from codex_desktop.widgets.sidebar import ProjectDialog, ProjectSidebarWidget
+from codex_desktop.widgets.subagents_panel import SubagentsPanelWidget, SubagentSummary
 from codex_desktop.widgets.worktree_dialog import ForkSessionDialog, WorktreesDialog
 
 __all__ = [
@@ -35,6 +36,8 @@ __all__ = [
     "ProjectDialog",
     "ProjectSidebarWidget",
     "SettingsDialog",
+    "SubagentSummary",
+    "SubagentsPanelWidget",
     "WorkStepGroupWidget",
     "WorktreesDialog",
 ]

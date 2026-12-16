@@ -765,11 +765,17 @@ class SubagentManager:
                 worktree_path=child_worktree_path,
                 model=child_model,
                 provider=child_provider,
+                subagent_role=role_spec.name,
             )
             child_thread.parent_thread_id = parent_thread_id
+            child_thread.subagent_role = role_spec.name
             if resolved_effort is not None:
                 child_thread.reasoning_effort = resolved_effort
             await self._engine.store.save_thread(child_thread)
+            if not child_thread.ephemeral:
+                await self._engine.notify_global_listener(
+                    ThreadStartedEvent(seq=1, thread=child_thread.model_copy(deep=True))
+                )
         else:
             child_thread = await self._engine.start_thread(
                 cwd=child_cwd,
@@ -778,18 +784,11 @@ class SubagentManager:
                 reasoning_effort=resolved_effort,
                 title=resolved_title,
                 worktree_path=child_worktree_path,
+                parent_thread_id=parent_thread_id,
+                subagent_role=role_spec.name,
                 ephemeral=parent_thread.ephemeral,
                 approval_policy=child_policy,
             )
-            child_thread.parent_thread_id = parent_thread_id
-            if not child_thread.ephemeral:
-                await self._engine.store.replace_events(
-                    child_thread.id,
-                    [ThreadStartedEvent(seq=1, thread=child_thread.model_copy(deep=True))],
-                )
-            await self._engine.store.save_thread(child_thread)
-            if self._engine.index is not None and not child_thread.ephemeral:
-                await self._engine.index.upsert_thread(child_thread, body_text="")
 
         if child_worktree_path is not None and wt_manager is not None:
             with contextlib.suppress(Exception):

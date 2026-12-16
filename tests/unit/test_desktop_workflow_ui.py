@@ -320,12 +320,15 @@ def test_main_window_right_pane_mission_tab_and_theme_switching(
     ctrl = DesktopBackendController(persist_state=False)
     window = CodexMainWindow(controller=ctrl, cwd=str(tmp_path))
     try:
-        # Right pane tabs: Diff (0) and Mission (1), diff_viewer preserved
-        assert window.right_tabs.count() == 2
+        # Right pane tabs: Diff (0), Mission (1), and Subagents (2, disabled by default)
+        assert window.right_tabs.count() == 3
         assert window.right_tabs.tabText(0) == "Diff"
         assert window.right_tabs.tabText(1) == "Mission"
+        assert window.right_tabs.tabText(2) == "Subagents"
         assert window.right_tabs.widget(0) is window.diff_viewer
         assert window.right_tabs.widget(1) is window.mission_inspector
+        assert window.right_tabs.widget(2) is window.subagents_panel
+        assert window.right_tabs.isTabEnabled(2) is False
         assert window.right_tabs.currentIndex() == 0
 
         # Register a thread in controller and update its workflow_state

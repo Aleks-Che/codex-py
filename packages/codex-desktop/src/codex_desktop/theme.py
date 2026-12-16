@@ -984,6 +984,48 @@ QTabWidget#rightPaneTabs QTabBar::tab:selected {{
     font-weight: 600;
 }}
 
+QTabWidget#rightPaneTabs QTabBar::tab:disabled {{
+    background-color: {p.bg_canvas};
+    color: {p.fg_muted};
+    border-color: {p.border_subtle};
+}}
+
+QListWidget#subagentsList {{
+    background-color: {p.bg_elevated};
+    border: 1px solid {p.border_subtle};
+    border-radius: 6px;
+    padding: 2px;
+    outline: none;
+}}
+
+QListWidget#subagentsList::item {{
+    padding: 5px 8px;
+    border-radius: 4px;
+}}
+
+QListWidget#subagentsList::item:selected {{
+    background-color: {p.bg_selected};
+    color: {p.fg_primary};
+}}
+
+QListWidget#subagentsList::item:hover:!selected {{
+    background-color: {p.bg_hover};
+}}
+
+QTextBrowser#subagentActivityViewer {{
+    background-color: {p.bg_canvas};
+    color: {p.fg_primary};
+    border: 1px solid {p.border_subtle};
+    border-radius: 6px;
+    padding: 8px;
+}}
+
+QFrame#subagentMetaCard {{
+    background-color: {p.bg_elevated};
+    border: 1px solid {p.border_subtle};
+    border-radius: 6px;
+}}
+
 QMenu {{
     background-color: {p.bg_surface};
     color: {p.fg_primary};

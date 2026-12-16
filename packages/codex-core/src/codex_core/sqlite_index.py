@@ -115,6 +115,7 @@ def _build_fts5_match(query: str) -> str:
 
 
 def _row_to_thread(row: Any) -> Thread:
+    subagent_role = str(row[10]) if len(row) > 10 and row[10] is not None else None
     return Thread(
         id=str(row[0]),
         title=str(row[1]),
@@ -122,6 +123,7 @@ def _row_to_thread(row: Any) -> Thread:
         model=str(row[3]),
         provider=str(row[4]),
         parent_thread_id=str(row[5]) if row[5] is not None else None,
+        subagent_role=subagent_role,
         last_seq=int(row[6]),
         archived=bool(row[7]),
         created_at=datetime.fromisoformat(str(row[8])),
@@ -163,6 +165,7 @@ class SqliteThreadIndex:
                 model TEXT NOT NULL,
                 provider TEXT NOT NULL,
                 parent_thread_id TEXT,
+                subagent_role TEXT,
                 last_seq INTEGER NOT NULL,
                 archived INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
@@ -171,6 +174,11 @@ class SqliteThreadIndex:
             )
             """
         )
+        cursor = await db.execute("PRAGMA table_info(threads)")
+        columns = {str(col[1]) for col in await cursor.fetchall()}
+        await cursor.close()
+        if "subagent_role" not in columns:
+            await db.execute("ALTER TABLE threads ADD COLUMN subagent_role TEXT")
         try:
             await db.execute(
                 """
@@ -203,15 +211,16 @@ class SqliteThreadIndex:
             """
             INSERT INTO threads (
                 id, title, cwd, model, provider, parent_thread_id,
-                last_seq, archived, created_at, updated_at, body_text
+                subagent_role, last_seq, archived, created_at, updated_at, body_text
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 cwd = excluded.cwd,
                 model = excluded.model,
                 provider = excluded.provider,
                 parent_thread_id = excluded.parent_thread_id,
+                subagent_role = excluded.subagent_role,
                 last_seq = excluded.last_seq,
                 archived = excluded.archived,
                 created_at = excluded.created_at,
@@ -225,6 +234,7 @@ class SqliteThreadIndex:
                 thread.model,
                 thread.provider,
                 thread.parent_thread_id,
+                thread.subagent_role,
                 thread.last_seq,
                 1 if thread.archived else 0,
                 thread.created_at.isoformat(),
@@ -258,7 +268,7 @@ class SqliteThreadIndex:
                 cursor = await db.execute(
                     """
                     SELECT id, title, cwd, model, provider, parent_thread_id,
-                           last_seq, archived, created_at, updated_at
+                           last_seq, archived, created_at, updated_at, subagent_role
                     FROM threads
                     WHERE id = ?
                     """,
@@ -282,7 +292,7 @@ class SqliteThreadIndex:
         if include_archived:
             sql = """
                 SELECT id, title, cwd, model, provider, parent_thread_id,
-                       last_seq, archived, created_at, updated_at
+                       last_seq, archived, created_at, updated_at, subagent_role
                 FROM threads
                 WHERE title LIKE ? OR body_text LIKE ? OR cwd LIKE ?
                 ORDER BY updated_at DESC
@@ -292,7 +302,7 @@ class SqliteThreadIndex:
         else:
             sql = """
                 SELECT id, title, cwd, model, provider, parent_thread_id,
-                       last_seq, archived, created_at, updated_at
+                       last_seq, archived, created_at, updated_at, subagent_role
                 FROM threads
                 WHERE archived = 0 AND (title LIKE ? OR body_text LIKE ? OR cwd LIKE ?)
                 ORDER BY updated_at DESC
@@ -322,7 +332,7 @@ class SqliteThreadIndex:
                     if include_archived:
                         sql = """
                             SELECT id, title, cwd, model, provider, parent_thread_id,
-                                   last_seq, archived, created_at, updated_at
+                                   last_seq, archived, created_at, updated_at, subagent_role
                             FROM threads
                             ORDER BY updated_at DESC
                             LIMIT ?
@@ -331,7 +341,7 @@ class SqliteThreadIndex:
                     else:
                         sql = """
                             SELECT id, title, cwd, model, provider, parent_thread_id,
-                                   last_seq, archived, created_at, updated_at
+                                   last_seq, archived, created_at, updated_at, subagent_role
                             FROM threads
                             WHERE archived = 0
                             ORDER BY updated_at DESC
@@ -350,7 +360,7 @@ class SqliteThreadIndex:
                             if include_archived:
                                 sql = """
                                     SELECT id, title, cwd, model, provider, parent_thread_id,
-                                           last_seq, archived, created_at, updated_at
+                                           last_seq, archived, created_at, updated_at, subagent_role
                                     FROM threads
                                     WHERE id IN (
                                         SELECT thread_id FROM threads_fts WHERE threads_fts MATCH ?
@@ -362,7 +372,7 @@ class SqliteThreadIndex:
                             else:
                                 sql = """
                                     SELECT id, title, cwd, model, provider, parent_thread_id,
-                                           last_seq, archived, created_at, updated_at
+                                           last_seq, archived, created_at, updated_at, subagent_role
                                     FROM threads
                                     WHERE archived = 0 AND id IN (
                                         SELECT thread_id FROM threads_fts WHERE threads_fts MATCH ?

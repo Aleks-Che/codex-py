@@ -777,6 +777,7 @@ class CodexEngine:
         self._subagent_depths: dict[str, int] = {}
         self._subagents: SubagentManager | None = None
         self._workflow_runner: LongHorizonRunner | None = None
+        self._global_event_listener: EventCallback | None = None
 
         for workflow_tool in (
             UpdatePlanTool(self._workflow_store, _CURRENT_THREAD_ID.get),
@@ -878,6 +879,15 @@ class CodexEngine:
     @property
     def execpolicy(self) -> ExecPolicyEngine | None:
         return self._execpolicy
+
+    def set_global_event_listener(self, listener: EventCallback | None) -> None:
+        """Attach an optional fallback event listener for background/subagent threads."""
+        self._global_event_listener = listener
+
+    async def notify_global_listener(self, event: ProtocolEvent) -> None:
+        """Forward an external/lifecycle event to the global listener, if attached."""
+        if self._global_event_listener is not None:
+            await self._global_event_listener(event)
 
     def _next_seq(self, thread_id: str) -> int:
         current = self._seq.get(thread_id, 0) + 1
@@ -1140,6 +1150,8 @@ class CodexEngine:
                 await self._sync_index(thread)
             if on_event is not None:
                 await on_event(stamped)
+            elif not thread.ephemeral and self._global_event_listener is not None:
+                await self._global_event_listener(stamped)
             return stamped
 
     async def emit_thread_event(
@@ -1167,6 +1179,8 @@ class CodexEngine:
         reasoning_effort: ReasoningEffort | None = None,
         title: str = "New thread",
         worktree_path: str | None = None,
+        parent_thread_id: str | None = None,
+        subagent_role: str | None = None,
         ephemeral: bool = False,
         approval_policy: ApprovalPolicy | None = None,
         on_event: EventCallback | None = None,
@@ -1193,6 +1207,8 @@ class CodexEngine:
             reasoning_effort=reasoning_effort,
             title=title,
             worktree_path=worktree_path,
+            parent_thread_id=parent_thread_id,
+            subagent_role=subagent_role,
             ephemeral=ephemeral,
             last_seq=1,
         )
@@ -1215,6 +1231,8 @@ class CodexEngine:
             await self._sync_index(thread, body_text="")
         if on_event is not None:
             await on_event(event)
+        elif not ephemeral and self._global_event_listener is not None:
+            await self._global_event_listener(event)
         return thread
 
     async def get_thread(self, thread_id: str) -> Thread | None:
@@ -1365,6 +1383,7 @@ class CodexEngine:
         worktree_path: str | None = None,
         model: str | None = None,
         provider: str | None = None,
+        subagent_role: str | None = None,
     ) -> Thread:
         """Fork completed history into a new thread (optionally into an isolated worktree)."""
         source = await self._store.get_thread(thread_id)
@@ -1420,6 +1439,7 @@ class CodexEngine:
             reasoning_effort=source.reasoning_effort,
             worktree_path=target_worktree,
             parent_thread_id=source.id,
+            subagent_role=subagent_role,
             last_seq=1,
             ephemeral=source.ephemeral,
         )

@@ -36,6 +36,7 @@ from codex_protocol import (
     ApprovalPolicy,
     ApprovalRequestedEvent,
     CodexConfig,
+    CollabToolCallItem,
     CommandExecutionItem,
     ContextCompactionItem,
     ErrorEvent,
@@ -62,6 +63,7 @@ from codex_protocol import (
     TurnStartedEvent,
     TurnStatus,
     UserMessageItem,
+    WebSearchItem,
     WorkflowConfig,
     WorkflowMilestone,
     WorkflowPhase,
@@ -174,6 +176,11 @@ def _describe_item_activity(item: ThreadItem) -> str | None:
         return f"Running tool: {item.tool_name}..."
     if isinstance(item, McpToolCallItem):
         return f"Calling MCP: {item.server}/{item.tool}..."
+    if isinstance(item, WebSearchItem):
+        detail = item.query or item.url or ""
+        return f"Searching web: {detail}" if detail else "Searching web..."
+    if isinstance(item, CollabToolCallItem):
+        return f"Subagent: {item.agent_role}..."
     if isinstance(item, WorkflowUpdateItem):
         return f"[{item.phase.value}] {item.summary}" if item.summary else f"[{item.phase.value}]"
     return None
@@ -1422,6 +1429,93 @@ class DesktopBackendController:
     def get_thread_model(self, thread_id: str) -> ThreadUiModel | None:
         """Return the ``ThreadUiModel`` for ``thread_id``, or ``None`` if unknown."""
         return self._threads.get(thread_id)
+
+    def _referenced_subagent_parents(self) -> dict[str, str]:
+        """Map ``child_thread_id -> parent_thread_id`` from threads and collab items."""
+        mapping: dict[str, str] = {}
+        for tid, model in self._threads.items():
+            if model.thread.subagent_role and model.thread.parent_thread_id:
+                mapping[tid] = model.thread.parent_thread_id
+            for item in model.items.values():
+                if isinstance(item, CollabToolCallItem) and item.child_thread_id:
+                    mapping.setdefault(item.child_thread_id, tid)
+        return mapping
+
+    def is_subagent_thread(self, thread_id: str) -> bool:
+        """Return ``True`` if ``thread_id`` is a subagent child thread (not a normal/fork chat)."""
+        model = self._threads.get(thread_id)
+        if model is not None and model.thread.subagent_role is not None:
+            return True
+        return thread_id in self._referenced_subagent_parents()
+
+    def parent_for_subagent(self, child_thread_id: str) -> str | None:
+        """Return the direct parent thread ID for a subagent child thread, if known."""
+        return self._referenced_subagent_parents().get(child_thread_id)
+
+    def root_parent_for_subagent(self, child_thread_id: str) -> str | None:
+        """Walk ancestor links to find the top-level non-subagent parent thread ID."""
+        mapping = self._referenced_subagent_parents()
+        current = mapping.get(child_thread_id)
+        visited: set[str] = {child_thread_id}
+        while current is not None and current not in visited:
+            visited.add(current)
+            nxt = mapping.get(current)
+            if nxt is None:
+                return current
+            current = nxt
+        return current
+
+    def get_subagents_for_thread(
+        self,
+        parent_thread_id: str,
+    ) -> list[tuple[str, ThreadUiModel | None, list[CollabToolCallItem]]]:
+        """Return ordered ``(child_thread_id, child_model, collab_items)`` for a parent thread.
+
+        Combines both direct/nested child ``ThreadUiModel`` records (``subagent_role != None``)
+        and ``CollabToolCallItem`` entries persisted on ``parent_thread_id`` so both live and
+        historical subagents are always discovered.
+        """
+        collab_by_child: dict[str, list[CollabToolCallItem]] = {}
+        ordered_ids: list[str] = []
+
+        def _register_id(cid: str) -> None:
+            if cid and cid not in ordered_ids:
+                ordered_ids.append(cid)
+
+        parent_model = self._threads.get(parent_thread_id)
+        if parent_model is not None:
+            for item in parent_model.ordered_items():
+                if isinstance(item, CollabToolCallItem) and item.child_thread_id:
+                    _register_id(item.child_thread_id)
+                    collab_by_child.setdefault(item.child_thread_id, []).append(item)
+
+        # Include direct and nested subagent child threads spawned under parent_thread_id.
+        descendant_candidates: list[ThreadUiModel] = []
+        mapping = self._referenced_subagent_parents()
+        for tid, model in self._threads.items():
+            if tid == parent_thread_id:
+                continue
+            # Walk up parent links to see if this subagent descends from parent_thread_id.
+            cur = mapping.get(tid)
+            seen: set[str] = {tid}
+            is_descendant = False
+            while cur is not None and cur not in seen:
+                if cur == parent_thread_id:
+                    is_descendant = True
+                    break
+                seen.add(cur)
+                cur = mapping.get(cur)
+            if is_descendant:
+                descendant_candidates.append(model)
+
+        descendant_candidates.sort(key=lambda m: m.thread.created_at)
+        for child_model in descendant_candidates:
+            _register_id(child_model.thread.id)
+
+        result: list[tuple[str, ThreadUiModel | None, list[CollabToolCallItem]]] = []
+        for cid in ordered_ids:
+            result.append((cid, self._threads.get(cid), collab_by_child.get(cid, [])))
+        return result
 
     def _require_client(self) -> AsyncCodex:
         if not self._started or self._client is None:

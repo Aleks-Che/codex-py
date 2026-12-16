@@ -469,6 +469,7 @@ class Thread(BaseModel):
     reasoning_effort: ReasoningEffort | None = None
     worktree_path: str | None = None
     parent_thread_id: str | None = None
+    subagent_role: str | None = None
     last_seq: int = 0
     archived: bool = False
     ephemeral: bool = False

@@ -71,18 +71,23 @@ from codex_desktop.widgets import (
     NativeDiffPanelWidget,
     ProjectSidebarWidget,
     SettingsDialog,
+    SubagentsPanelWidget,
+    SubagentSummary,
     WorktreesDialog,
 )
 from codex_protocol import (
     ApprovalDecision,
     ApprovalRequestedEvent,
     CodexConfig,
+    CollabToolCallItem,
     FileChangeEntry,
     InputItem,
+    ItemStatus,
     LocalImageInput,
     MentionInput,
     ReasoningEffort,
     SupervisorFixPolicy,
+    ToolExecutionStatus,
     WorkflowConfig,
     WorkflowContextStrategy,
     WorkflowPhase,
@@ -311,6 +316,10 @@ class CodexMainWindow(QMainWindow):
         return self._mission_inspector
 
     @property
+    def subagents_panel(self) -> SubagentsPanelWidget:
+        return self._subagents_panel
+
+    @property
     def right_tabs(self) -> QTabWidget:
         return self._right_tabs
 
@@ -504,8 +513,14 @@ class CodexMainWindow(QMainWindow):
             self._right_tabs,
             theme=self._current_theme,
         )
+        self._subagents_panel = SubagentsPanelWidget(
+            self._right_tabs,
+            theme=self._current_theme,
+        )
         self._right_tabs.addTab(self._diff_viewer, tr("window.tab.diff"))
         self._right_tabs.addTab(self._mission_inspector, tr("window.tab.mission"))
+        self._right_tabs.addTab(self._subagents_panel, tr("window.tab.subagents"))
+        self._right_tabs.setTabEnabled(2, False)
 
         # Chat-scoped Provider + Cascading Model/Reasoning selector inside the chat composer
         self._provider_combo = QComboBox(self._chat_panel)
@@ -646,6 +661,10 @@ class CodexMainWindow(QMainWindow):
         self._diff_viewer.refresh_git_requested.connect(self._on_refresh_git_changes)
         self._diff_viewer.generate_commit_requested.connect(self._on_generate_commit_requested)
         self._diff_viewer.commit_requested.connect(self._on_commit_requested)
+
+        # Subagents tab -> lazy history hydration & refresh
+        self._subagents_panel.subagent_selected.connect(self._on_subagent_selected)
+        self._subagents_panel.refresh_requested.connect(self._on_subagent_refresh_requested)
 
     def selected_provider(self) -> str:
         return self._provider_combo.currentText().strip() or "ollama"
@@ -1105,6 +1124,129 @@ class CodexMainWindow(QMainWindow):
         if new_phase in _MISSION_AUTO_FOCUS_PHASES and new_phase != prev_phase:
             self._right_tabs.setCurrentWidget(self._mission_inspector)
 
+    @staticmethod
+    def _build_subagent_summary(
+        child_id: str,
+        child_model: ThreadUiModel | None,
+        collab_items: list[CollabToolCallItem],
+    ) -> SubagentSummary:
+        role = ""
+        title = ""
+        prompt = ""
+        result = ""
+        provider = ""
+        model_name = ""
+        worktree_path: str | None = None
+        activity_text = ""
+        last_error: str | None = None
+        run_state: ThreadRunState = "idle"
+
+        for ci in collab_items:
+            if not role and ci.agent_role not in {
+                "wait_agent",
+                "send_input",
+                "close_agent",
+                "list_agents",
+            }:
+                role = ci.agent_role
+            if not prompt and ci.prompt.strip():
+                prompt = ci.prompt.strip()
+            if ci.result.strip():
+                result = ci.result.strip()
+
+        if child_model is not None:
+            role = child_model.thread.subagent_role or role or "default"
+            title = child_model.thread.title.strip()
+            provider = child_model.thread.provider
+            model_name = child_model.thread.model
+            worktree_path = child_model.thread.worktree_path
+            activity_text = child_model.activity_text
+            last_error = child_model.last_error
+            run_state = child_model.run_state
+        else:
+            role = role or "default"
+            if collab_items:
+                last_ci = collab_items[-1]
+                if last_ci.status == ItemStatus.FAILED or (
+                    last_ci.execution_status == ToolExecutionStatus.FAILED
+                ):
+                    run_state = "error"
+                elif last_ci.status == ItemStatus.IN_PROGRESS or last_ci.execution_status in {
+                    ToolExecutionStatus.PLANNED,
+                    ToolExecutionStatus.RUNNING,
+                }:
+                    run_state = "running"
+
+        if not title:
+            prompt_preview = " ".join(prompt.split())[:52] if prompt else child_id
+            title = f"[{role}] {prompt_preview}"
+
+        return SubagentSummary(
+            child_thread_id=child_id,
+            role=role,
+            title=title,
+            prompt=prompt,
+            result=result,
+            run_state=run_state,
+            provider=provider,
+            model=model_name,
+            worktree_path=worktree_path,
+            activity_text=activity_text,
+            last_error=last_error,
+        )
+
+    def _sync_subagents_panel(self, active_model: ThreadUiModel | None) -> None:
+        if active_model is None:
+            self._subagents_panel.set_subagents([])
+            if self._right_tabs.currentIndex() == 2:
+                self._right_tabs.setCurrentIndex(0)
+            self._right_tabs.setTabEnabled(2, False)
+            self._right_tabs.setTabText(2, tr("window.tab.subagents"))
+            return
+
+        raw_subagents = self._controller.get_subagents_for_thread(active_model.thread.id)
+        summaries: list[SubagentSummary] = []
+        child_models: dict[str, ThreadUiModel] = {}
+        for child_id, child_model, collab_items in raw_subagents:
+            summaries.append(self._build_subagent_summary(child_id, child_model, collab_items))
+            if child_model is not None:
+                child_models[child_id] = child_model
+
+        has_subagents = len(summaries) > 0
+        if not has_subagents and self._right_tabs.currentIndex() == 2:
+            self._right_tabs.setCurrentIndex(0)
+        self._right_tabs.setTabEnabled(2, has_subagents)
+        self._right_tabs.setTabText(
+            2,
+            tr("window.tab.subagents_count", count=len(summaries))
+            if has_subagents
+            else tr("window.tab.subagents"),
+        )
+        self._subagents_panel.set_subagents(summaries, child_models=child_models)
+
+    def _on_subagent_selected(self, child_thread_id: str) -> None:
+        child_model = self._controller.get_thread_model(child_thread_id)
+        if child_model is not None:
+            self._subagents_panel.set_selected_child_model(child_model)
+            if (
+                not child_model.items
+                and child_model.thread.last_seq > 1
+                and self._controller.is_started
+            ):
+                self._schedule_task(self._controller.load_thread_history(child_thread_id))
+        elif self._controller.is_started:
+            self._schedule_task(self._controller.load_thread_history(child_thread_id))
+
+    def _on_subagent_refresh_requested(self, child_thread_id: str) -> None:
+        if self._controller.is_started:
+            self._schedule_task(
+                self._controller.load_thread_history(child_thread_id, force=True)
+            )
+        else:
+            child_model = self._controller.get_thread_model(child_thread_id)
+            if child_model is not None:
+                self._subagents_panel.set_selected_child_model(child_model)
+
     def set_theme(self, theme: ThemeName) -> None:
         """Apply dark or light palette, Qt color scheme, QSS, and titlebar theme."""
         self._current_theme = theme
@@ -1128,6 +1270,7 @@ class CodexMainWindow(QMainWindow):
         self._chat_panel.set_theme_mode(theme)
         self._diff_viewer.set_theme_mode(theme)
         self._mission_inspector.set_theme_mode(theme)
+        self._subagents_panel.set_theme_mode(theme)
         style = self.style()
         if style is not None:
             style.unpolish(self)
@@ -1191,6 +1334,13 @@ class CodexMainWindow(QMainWindow):
         # Right pane tabs
         self._right_tabs.setTabText(0, tr("window.tab.diff"))
         self._right_tabs.setTabText(1, tr("window.tab.mission"))
+        sub_count = self._subagents_panel.subagents_list.count()
+        self._right_tabs.setTabText(
+            2,
+            tr("window.tab.subagents_count", count=sub_count)
+            if sub_count > 0
+            else tr("window.tab.subagents"),
+        )
 
         # Composer provider & model picker
         self._provider_combo.setToolTip(tr("window.provider_tooltip"))
@@ -1235,6 +1385,7 @@ class CodexMainWindow(QMainWindow):
         self._chat_panel.retranslate_ui()
         self._diff_viewer.retranslate_ui()
         self._mission_inspector.retranslate_ui()
+        self._subagents_panel.retranslate_ui()
 
     def set_available_models(self, models: list[str]) -> None:
         """Update autocomplete suggestions for ``model_input`` from discovered models."""
@@ -1528,6 +1679,7 @@ class CodexMainWindow(QMainWindow):
         self._chat_panel.render_thread(model, parent_title=self._parent_title_for(model))
         self._diff_viewer.set_changes(model.changed_files)
         self._sync_mission_inspector(model)
+        self._sync_subagents_panel(model)
         self._schedule_git_diff_refresh(model.thread.worktree_path or model.thread.cwd)
         self._update_context_status(model)
         if not model.items and model.thread.last_seq > 1 and self._controller.is_started:
@@ -2256,6 +2408,7 @@ class CodexMainWindow(QMainWindow):
                 self._chat_panel.render_thread(model, parent_title=self._parent_title_for(model))
                 self._diff_viewer.set_changes(model.changed_files)
                 self._sync_mission_inspector(model)
+                self._sync_subagents_panel(model)
                 self._update_context_status(model)
                 if model.run_state == "running" and model.activity_text:
                     self._status_message.setText(model.activity_text)
@@ -2278,6 +2431,14 @@ class CodexMainWindow(QMainWindow):
                     self._schedule_git_diff_refresh(
                         model.thread.worktree_path or model.thread.cwd
                     )
+        elif self._active_thread_id is not None:
+            active_model = self._controller.get_thread_model(self._active_thread_id)
+            if active_model is not None and (
+                self._controller.root_parent_for_subagent(thread_id) == self._active_thread_id
+                or self._controller.parent_for_subagent(thread_id) == self._active_thread_id
+                or thread_id == self._subagents_panel.selected_child_id
+            ):
+                self._sync_subagents_panel(active_model)
 
     # ------------------------------------------------------------------
     # Git Workspace Diffs & AI Commit Integration
@@ -2466,6 +2627,13 @@ class CodexMainWindow(QMainWindow):
 
     def _on_backend_delta_flush(self, deltas: dict[tuple[str, str, str], str]) -> None:
         self._chat_panel.apply_delta_batch(deltas, self._active_thread_id)
+        selected_sub_id = self._subagents_panel.selected_child_id
+        if selected_sub_id is not None and any(
+            tid == selected_sub_id for (tid, _iid, _field) in deltas
+        ):
+            child_model = self._controller.get_thread_model(selected_sub_id)
+            if child_model is not None:
+                self._subagents_panel.set_selected_child_model(child_model)
         if self._active_thread_id is None:
             return
         has_diff_delta = any(
@@ -2491,12 +2659,18 @@ class CodexMainWindow(QMainWindow):
             self._chat_panel.clear_approval(request_id)
 
     def _visible_thread_ids(self) -> list[str]:
+        non_subagent_ids = [
+            tid
+            for tid in self._thread_order
+            if self._controller.get_thread_model(tid) is not None
+            and not self._controller.is_subagent_thread(tid)
+        ]
         if self._sidebar.show_all_chats:
-            return [tid for tid in self._thread_order if self._controller.get_thread_model(tid)]
+            return non_subagent_ids
         selected_project = self._sidebar.selected_project()
         selected_cwd = self._sidebar.selected_project_cwd()
         if selected_project is None and not selected_cwd:
-            return [tid for tid in self._thread_order if self._controller.get_thread_model(tid)]
+            return non_subagent_ids
         project_folders = (
             list(selected_project.folders)
             if selected_project is not None and selected_project.folders
@@ -2507,7 +2681,7 @@ class CodexMainWindow(QMainWindow):
             for f in project_folders
         }
         visible: list[str] = []
-        for tid in self._thread_order:
+        for tid in non_subagent_ids:
             model = self._controller.get_thread_model(tid)
             if model is None:
                 continue
