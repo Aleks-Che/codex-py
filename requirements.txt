@@ -1,0 +1,39 @@
+# Runtime dependencies for codex-py (Core, Server, SDK, CLI, and PySide6 Desktop)
+# Install without uv:
+#   python3 -m venv .venv
+#   source .venv/bin/activate
+#   pip install -r requirements.txt
+#
+# Launch Desktop:
+#   codex-py-desktop
+#   (or: python -m codex_desktop.main)
+#
+# Launch CLI:
+#   codex-py --help
+
+# Build backend (included so offline --no-build-isolation installs work cleanly)
+hatchling>=1.25.0
+
+# Core / Protocol / Server / SDK
+pydantic>=2.10.0
+aiosqlite>=0.20.0
+httpx>=0.28.0
+keyring>=25.5.0
+websockets>=14.0
+
+# CLI / TUI
+rich>=13.9.0
+textual>=1.0.0
+typer>=0.15.0
+
+# Desktop GUI (PySide6 + asyncio Qt integration)
+PySide6>=6.8.0
+qasync>=0.27.1
+
+# Local monorepo packages (in dependency order)
+-e ./packages/codex-protocol
+-e ./packages/codex-core
+-e ./packages/codex-server
+-e ./packages/codex-sdk
+-e ./packages/codex-cli
+-e ./packages/codex-desktop
