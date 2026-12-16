@@ -39,6 +39,7 @@ from codex_core.failover import (
 from codex_core.fake_provider import FakeModelProvider
 from codex_core.instructions import load_agents_instructions
 from codex_core.interfaces import ApprovalGate, ModelChunk, ModelProvider, ToolResult
+from codex_core.paths import resolve_chat_storage_root
 from codex_core.process import run_command_bounded
 from codex_core.providers import (
     ProviderError,
@@ -705,13 +706,28 @@ class CodexEngine:
         self._explicit_provider: ModelProvider | None = provider
         self._has_custom_provider_factory: bool = provider_factory is not None
         self._provider_factory: ProviderFactory = provider_factory or create_provider
-        self._store: JsonlRolloutStore = store if store is not None else JsonlRolloutStore()
-        self._index: SqliteThreadIndex | None = (
-            index if index is not None else (SqliteThreadIndex() if store is None else None)
-        )
-        self._compactor: ContextCompactor = ContextCompactor()
+        self._explicit_store: bool = store is not None
+        self._explicit_index: bool = index is not None
+        self._explicit_workflow_store: bool = workflow_store is not None
         self._explicit_config: CodexConfig | None = config
         self._config: CodexConfig = config if config is not None else CodexConfig()
+
+        storage_root = resolve_chat_storage_root(self._config)
+        self._store: JsonlRolloutStore = (
+            store
+            if store is not None
+            else JsonlRolloutStore(sessions_dir=storage_root / "sessions")
+        )
+        self._index: SqliteThreadIndex | None = (
+            index
+            if index is not None
+            else (
+                SqliteThreadIndex(db_path=storage_root / "state.sqlite")
+                if store is None
+                else None
+            )
+        )
+        self._compactor: ContextCompactor = ContextCompactor()
         self._tools: ToolRegistry = (
             tools if tools is not None else ToolRegistry.default(config=self._config)
         )
@@ -725,7 +741,7 @@ class CodexEngine:
         elif isinstance(sessions_dir, Path):
             self._workflow_store = WorkflowStore(sessions_dir.parent / "workflows")
         else:
-            self._workflow_store = WorkflowStore()
+            self._workflow_store = WorkflowStore(storage_root / "workflows")
 
         self._checkpoint_manager: CheckpointManager | None = checkpoint_manager
         self._checkpoints_root: Path | None = (
@@ -853,13 +869,31 @@ class CodexEngine:
         return load_config().config
 
     def update_config(self, config: CodexConfig) -> None:
-        """Update active configuration and invalidate cached thread providers."""
+        """Update active configuration, invalidate cached providers, and sync storage root."""
         copied = config.model_copy(deep=True)
         self._explicit_config = copied
         self._config = copied
         for thread_id in list(self._thread_configs):
             self._thread_configs[thread_id] = copied.model_copy(deep=True)
         self._thread_providers.clear()
+
+        if not self._explicit_store:
+            new_root = resolve_chat_storage_root(copied)
+            current_root = self._store.sessions_dir.parent
+            if new_root != current_root:
+                self._store = JsonlRolloutStore(sessions_dir=new_root / "sessions")
+                if not self._explicit_index and self._index is not None:
+                    self._index = SqliteThreadIndex(db_path=new_root / "state.sqlite")
+                if not self._explicit_workflow_store:
+                    self._workflow_store = WorkflowStore(new_root / "workflows")
+                    self._workflow_runner = None
+                self._seq.clear()
+                self._thread_messages.clear()
+                self._thread_body_parts.clear()
+                self._thread_task_state_loaded.clear()
+                self._thread_open_task_id.clear()
+                self._thread_last_task_id.clear()
+                self._thread_open_task_prompt.clear()
 
     @property
     def approval_gate(self) -> ApprovalGate | None:

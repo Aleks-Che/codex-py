@@ -285,6 +285,8 @@ class CodexConfig(BaseModel):
     system_prompt_language: Literal["en", "ru"] = "en"
     system_prompt: str | None = None
     system_prompts: dict[str, str] = Field(default_factory=dict)
+    chat_storage_in_app_dir: bool = False
+    chat_storage_dir: str | None = None
     projects: dict[str, ProjectConfigEntry] = Field(default_factory=dict)
 
     def effective_system_prompt(self, language: str | None = None) -> str:

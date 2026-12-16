@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
     QGridLayout,
     QGroupBox,
@@ -39,8 +40,11 @@ from codex_core import (
     SkillMetadata,
     delete_user_skill,
     discover_skills,
+    get_app_data_dir,
+    get_codex_home,
     has_api_key,
     load_skill_body,
+    resolve_chat_storage_root,
     save_user_skill,
     test_provider_connection,
 )
@@ -1212,6 +1216,55 @@ class SettingsDialog(QDialog):
             self.debug_logging_checkbox,
         )
 
+        # Chat storage location (default: home directory, custom folder, or app directory)
+        self._custom_chat_storage_dir: str = ""
+        storage_box = QVBoxLayout()
+        storage_box.setContentsMargins(0, 0, 0, 0)
+        storage_box.setSpacing(4)
+
+        storage_row = QHBoxLayout()
+        storage_row.setContentsMargins(0, 0, 0, 0)
+        storage_row.setSpacing(6)
+        self.chat_storage_dir_edit = QLineEdit(tab)
+        self.chat_storage_dir_edit.setObjectName("chatStorageDirEdit")
+        self.chat_storage_dir_edit.setClearButtonEnabled(True)
+        self.chat_storage_dir_edit.setPlaceholderText(
+            tr("settings.general.chat_storage_placeholder", path=get_codex_home())
+        )
+        storage_row.addWidget(self.chat_storage_dir_edit, stretch=1)
+
+        self.browse_chat_storage_button = QPushButton(
+            tr("settings.general.chat_storage_browse_btn"),
+            tab,
+        )
+        self.browse_chat_storage_button.setObjectName("browseChatStorageButton")
+        storage_row.addWidget(self.browse_chat_storage_button)
+        storage_box.addLayout(storage_row)
+
+        self.chat_storage_in_app_dir_checkbox = QCheckBox(
+            tr("settings.general.chat_storage_in_app_dir"),
+            tab,
+        )
+        self.chat_storage_in_app_dir_checkbox.setObjectName("chatStorageInAppDirCheckbox")
+        self.chat_storage_in_app_dir_checkbox.setToolTip(
+            tr(
+                "settings.general.chat_storage_in_app_dir_tooltip",
+                path=get_app_data_dir(),
+            )
+        )
+        storage_box.addWidget(self.chat_storage_in_app_dir_checkbox)
+
+        self.chat_storage_path_label = QLabel("", tab)
+        self.chat_storage_path_label.setObjectName("chatStoragePathLabel")
+        self.chat_storage_path_label.setProperty("muted", True)
+        self.chat_storage_path_label.setWordWrap(True)
+        storage_box.addWidget(self.chat_storage_path_label)
+
+        form.addRow(
+            self._make_label("settings.general.chat_storage_label", tab),
+            storage_box,
+        )
+
         outer.addLayout(form)
 
         # Editable System Prompt section (per-language EN/RU selector + separate drafts)
@@ -1599,6 +1652,11 @@ class SettingsDialog(QDialog):
         self.add_discovered_model_button.clicked.connect(self._on_add_discovered_model_clicked)
         self.use_default_model_button.clicked.connect(self._on_use_default_model_clicked)
         self.unlimited_iterations_checkbox.toggled.connect(self._on_unlimited_iterations_toggled)
+        self.chat_storage_in_app_dir_checkbox.toggled.connect(
+            self._on_chat_storage_in_app_dir_toggled
+        )
+        self.chat_storage_dir_edit.textChanged.connect(self._on_chat_storage_dir_changed)
+        self.browse_chat_storage_button.clicked.connect(self._on_browse_chat_storage_clicked)
         self.system_prompt_language_combo.currentIndexChanged.connect(
             self._on_system_prompt_language_changed
         )
@@ -1829,6 +1887,20 @@ class SettingsDialog(QDialog):
         )
         self.debug_logging_checkbox.setText(tr("settings.general.debug_logging"))
         self.debug_logging_checkbox.setToolTip(tr("settings.general.debug_logging_tooltip"))
+        self.chat_storage_dir_edit.setPlaceholderText(
+            tr("settings.general.chat_storage_placeholder", path=get_codex_home())
+        )
+        self.browse_chat_storage_button.setText(tr("settings.general.chat_storage_browse_btn"))
+        self.chat_storage_in_app_dir_checkbox.setText(
+            tr("settings.general.chat_storage_in_app_dir")
+        )
+        self.chat_storage_in_app_dir_checkbox.setToolTip(
+            tr(
+                "settings.general.chat_storage_in_app_dir_tooltip",
+                path=get_app_data_dir(),
+            )
+        )
+        self._refresh_chat_storage_preview()
         self.system_prompt_language_combo.setToolTip(
             tr("settings.general.system_prompt_lang_tooltip")
         )
@@ -2047,6 +2119,14 @@ class SettingsDialog(QDialog):
         updated.max_turn_iterations = int(self.max_turn_iterations_spin.value())
         updated.unlimited_turn_iterations = self.unlimited_iterations_checkbox.isChecked()
         updated.debug_logging = self.debug_logging_checkbox.isChecked()
+        in_app_dir = self.chat_storage_in_app_dir_checkbox.isChecked()
+        updated.chat_storage_in_app_dir = in_app_dir
+        custom_storage = (
+            self._custom_chat_storage_dir.strip()
+            if in_app_dir
+            else self.chat_storage_dir_edit.text().strip()
+        )
+        updated.chat_storage_dir = custom_storage or None
         active_prompt_lang = self._selected_system_prompt_language()
         self._system_prompt_drafts[active_prompt_lang] = self.system_prompt_edit.toPlainText()
         updated.system_prompt_language = active_prompt_lang
@@ -2241,6 +2321,22 @@ class SettingsDialog(QDialog):
         self.unlimited_iterations_checkbox.setChecked(unlimited)
         self.max_turn_iterations_spin.setEnabled(not unlimited)
         self.debug_logging_checkbox.setChecked(bool(self._original_config.debug_logging))
+        self._custom_chat_storage_dir = (self._original_config.chat_storage_dir or "").strip()
+        in_app_dir = bool(self._original_config.chat_storage_in_app_dir)
+        self.chat_storage_in_app_dir_checkbox.blockSignals(True)
+        self.chat_storage_dir_edit.blockSignals(True)
+        try:
+            self.chat_storage_in_app_dir_checkbox.setChecked(in_app_dir)
+            self.chat_storage_dir_edit.setText(
+                str(get_app_data_dir()) if in_app_dir else self._custom_chat_storage_dir
+            )
+            self.chat_storage_dir_edit.setEnabled(not in_app_dir)
+            self.browse_chat_storage_button.setEnabled(not in_app_dir)
+        finally:
+            self.chat_storage_in_app_dir_checkbox.blockSignals(False)
+            self.chat_storage_dir_edit.blockSignals(False)
+        self._refresh_chat_storage_preview()
+
         prompt_lang = normalize_language(self._original_config.system_prompt_language)
         self._active_system_prompt_lang = prompt_lang
         self._system_prompt_drafts = {
@@ -2310,6 +2406,54 @@ class SettingsDialog(QDialog):
 
     def _on_unlimited_iterations_toggled(self, checked: bool) -> None:
         self.max_turn_iterations_spin.setEnabled(not checked)
+
+    def _on_chat_storage_in_app_dir_toggled(self, checked: bool) -> None:
+        self.chat_storage_dir_edit.blockSignals(True)
+        try:
+            if checked:
+                self._custom_chat_storage_dir = self.chat_storage_dir_edit.text().strip()
+                self.chat_storage_dir_edit.setText(str(get_app_data_dir()))
+            else:
+                self.chat_storage_dir_edit.setText(self._custom_chat_storage_dir)
+            self.chat_storage_dir_edit.setEnabled(not checked)
+            self.browse_chat_storage_button.setEnabled(not checked)
+        finally:
+            self.chat_storage_dir_edit.blockSignals(False)
+        self._refresh_chat_storage_preview()
+
+    def _on_chat_storage_dir_changed(self, text: str) -> None:
+        if not self.chat_storage_in_app_dir_checkbox.isChecked():
+            self._custom_chat_storage_dir = text.strip()
+        self._refresh_chat_storage_preview()
+
+    def _on_browse_chat_storage_clicked(self) -> None:
+        start_dir = (
+            self.chat_storage_dir_edit.text().strip()
+            or str(get_codex_home())
+        )
+        chosen = QFileDialog.getExistingDirectory(
+            self,
+            tr("settings.general.chat_storage_browse_title"),
+            start_dir,
+        )
+        if chosen:
+            self.chat_storage_dir_edit.setText(chosen)
+
+    def _refresh_chat_storage_preview(self) -> None:
+        in_app_dir = self.chat_storage_in_app_dir_checkbox.isChecked()
+        custom = (
+            self._custom_chat_storage_dir.strip()
+            if in_app_dir
+            else self.chat_storage_dir_edit.text().strip()
+        )
+        probe_cfg = CodexConfig(
+            chat_storage_in_app_dir=in_app_dir,
+            chat_storage_dir=custom or None,
+        )
+        sessions_path = resolve_chat_storage_root(probe_cfg) / "sessions"
+        self.chat_storage_path_label.setText(
+            tr("settings.general.chat_storage_active_path", path=sessions_path)
+        )
 
     # ------------------------------------------------------------------
     # Workflow & Failover Settings

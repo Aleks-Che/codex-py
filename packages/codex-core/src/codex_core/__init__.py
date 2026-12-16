@@ -95,11 +95,14 @@ from codex_core.mcp_client import (
 from codex_core.memories import MemoryEntry, MemoryStore, redact_secrets
 from codex_core.network_proxy import DomainMatcher, LocalNetworkProxy
 from codex_core.paths import (
+    get_app_data_dir,
+    get_app_dir,
     get_codex_home,
     get_sessions_dir,
     get_state_db_path,
     get_workflows_dir,
     get_worktrees_dir,
+    resolve_chat_storage_root,
 )
 from codex_core.permissions import (
     BUILTIN_PERMISSION_PROFILES,
@@ -350,6 +353,8 @@ __all__ = [
     "format_roles_summary",
     "format_web_search_detail",
     "generate_commit_message",
+    "get_app_data_dir",
+    "get_app_dir",
     "get_codex_home",
     "get_sessions_dir",
     "get_state_db_path",
@@ -379,6 +384,7 @@ __all__ = [
     "read_workspace_git_files",
     "redact_secrets",
     "resolve_api_key",
+    "resolve_chat_storage_root",
     "resolve_permission_profile",
     "run_command_bounded",
     "save_api_key",

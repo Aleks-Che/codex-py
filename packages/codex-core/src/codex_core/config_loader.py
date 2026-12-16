@@ -319,7 +319,10 @@ def save_user_config(config: CodexConfig, *, home: Path | None = None) -> Path:
         f"disabled_skills = {_toml_value(sorted(set(config.disabled_skills)))}",
         f"deleted_providers = {_toml_value(sorted(set(config.deleted_providers)))}",
         f"system_prompt_language = {_toml_value(config.system_prompt_language)}",
+        f"chat_storage_in_app_dir = {_toml_value(config.chat_storage_in_app_dir)}",
     ]
+    if config.chat_storage_dir is not None and config.chat_storage_dir.strip():
+        lines.append(f"chat_storage_dir = {_toml_value(config.chat_storage_dir.strip())}")
     if config.system_prompt is not None and config.system_prompt.strip():
         lines.append(f"system_prompt = {_toml_value(config.system_prompt)}")
     non_empty_prompts = {

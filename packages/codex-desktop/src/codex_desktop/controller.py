@@ -20,6 +20,7 @@ from codex_core import (
     WorktreeManager,
     get_codex_home,
     load_config,
+    resolve_chat_storage_root,
     save_user_config,
 )
 from codex_desktop.state import (
@@ -519,6 +520,7 @@ class DesktopBackendController:
         persist: bool = True,
     ) -> CodexConfig:
         """Apply a new ``CodexConfig`` live (and optionally persist to ``config.toml``)."""
+        prev_storage_root = resolve_chat_storage_root(self._config)
         if self._started and self._client is not None:
             updated = await self._client.config_update(config, persist=persist)
             self._config = updated.model_copy(deep=True)
@@ -531,6 +533,13 @@ class DesktopBackendController:
             if self._engine is not None:
                 self._engine.update_config(updated)
             self._config_dirty = True
+
+        new_storage_root = resolve_chat_storage_root(self._config)
+        if new_storage_root != prev_storage_root:
+            self._threads.clear()
+            self._hydrated_threads.clear()
+            if self._started and self._client is not None:
+                await self.refresh_threads()
 
         for model in self._threads.values():
             model.context_window = self._config.effective_context_window(model.thread.provider)

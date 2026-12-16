@@ -708,6 +708,16 @@ _EN: dict[str, str] = {
     "settings.general.debug_logging_tooltip": (
         "Write application diagnostics and uncaught exceptions to desktop.log (off by default)"
     ),
+    "settings.general.chat_storage_label": "Chat Storage:",
+    "settings.general.chat_storage_placeholder": "Default: home directory ({path})",
+    "settings.general.chat_storage_browse_btn": "Browse...",
+    "settings.general.chat_storage_browse_title": "Select Chat Storage Folder",
+    "settings.general.chat_storage_in_app_dir": "Store chats in application directory",
+    "settings.general.chat_storage_in_app_dir_tooltip": (
+        "Store chat sessions, SQLite index, and workflow state inside the application folder "
+        "({path}) instead of the user home directory."
+    ),
+    "settings.general.chat_storage_active_path": "Active sessions folder: {path}",
     "settings.general.system_prompt_label": "System Prompt:",
     "settings.general.system_prompt_lang_label": "Prompt language:",
     "settings.general.system_prompt_lang_tooltip": (
@@ -1492,6 +1502,16 @@ _RU: dict[str, str] = {
         "Записывать диагностику приложения и неперехваченные ошибки в desktop.log "
         "(по умолчанию выключено)"
     ),
+    "settings.general.chat_storage_label": "Хранилище чатов:",
+    "settings.general.chat_storage_placeholder": "По умолчанию: домашний каталог ({path})",
+    "settings.general.chat_storage_browse_btn": "Обзор...",
+    "settings.general.chat_storage_browse_title": "Выберите папку для хранения чатов",
+    "settings.general.chat_storage_in_app_dir": "Хранить в каталоге с приложением",
+    "settings.general.chat_storage_in_app_dir_tooltip": (
+        "Хранить историю чатов, индекс SQLite и данные воркфлоу в каталоге с приложением "
+        "({path}) вместо домашнего каталога пользователя."
+    ),
+    "settings.general.chat_storage_active_path": "Папка чатов: {path}",
     "settings.general.system_prompt_label": "Системный промт:",
     "settings.general.system_prompt_lang_label": "Язык промта:",
     "settings.general.system_prompt_lang_tooltip": (

@@ -45,6 +45,7 @@ from codex_core import (
     is_git_repository,
     read_file_diff_pair,
     read_workspace_git_files,
+    resolve_chat_storage_root,
     save_api_key,
     subprocess_no_window_kwargs,
 )
@@ -1537,6 +1538,28 @@ class CodexMainWindow(QMainWindow):
             )
         )
 
+    async def _sync_threads_after_storage_change(self) -> None:
+        if self._controller.is_started:
+            threads = await self._controller.refresh_threads()
+            self._thread_order = [t.id for t in threads]
+        else:
+            self._thread_order = []
+        self._refresh_sidebar_threads()
+        if (
+            self._active_thread_id is not None
+            and self._controller.get_thread_model(self._active_thread_id) is None
+        ):
+            self._active_thread_id = None
+            self._controller.set_active_thread_id(None)
+            visible_ids = self._visible_thread_ids()
+            if visible_ids:
+                self.select_thread(visible_ids[0])
+            else:
+                self._chat_panel.clear_conversation()
+                self._diff_viewer.set_changes({})
+                self._mission_inspector.set_workflow_state(None)
+                self._sync_subagents_panel(None)
+
     async def apply_settings(
         self,
         new_config: CodexConfig,
@@ -1547,6 +1570,7 @@ class CodexMainWindow(QMainWindow):
         persist: bool = True,
     ) -> CodexConfig:
         """Persist keyring changes + config, live-reload controller, and refresh window UI."""
+        prev_storage_root = resolve_chat_storage_root(self._controller.config)
         self._apply_keyring_changes(
             new_config,
             pending_api_keys=pending_api_keys,
@@ -1554,6 +1578,8 @@ class CodexMainWindow(QMainWindow):
         )
         updated = await self._controller.update_config(new_config, persist=persist)
         self._apply_config_to_ui(updated, discovered_models=discovered_models)
+        if resolve_chat_storage_root(updated) != prev_storage_root:
+            await self._sync_threads_after_storage_change()
         return updated
 
     def open_settings_dialog(
@@ -1601,8 +1627,11 @@ class CodexMainWindow(QMainWindow):
         *,
         discovered_models: list[str] | None = None,
     ) -> None:
+        prev_storage_root = resolve_chat_storage_root(self._controller.config)
         updated = await self._controller.update_config(new_config, persist=True)
         self._apply_config_to_ui(updated, discovered_models=discovered_models)
+        if resolve_chat_storage_root(updated) != prev_storage_root:
+            await self._sync_threads_after_storage_change()
 
     async def start_backend(self) -> None:
         """Start the local backend controller, restore projects, and hydrate saved chats."""

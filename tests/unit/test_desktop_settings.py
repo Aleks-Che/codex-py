@@ -714,3 +714,78 @@ async def test_settings_dialog_and_engine_custom_system_prompt(tmp_path: Path) -
     await engine.run_turn(thread_id=thread.id, inputs=[TextInput(text="Next")])
     assert "English Rule Alpha" in provider.system_messages[1]
     assert "Русское правило Бета" not in provider.system_messages[1]
+
+
+async def test_chat_storage_location_setting_and_live_engine_switch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Chat storage supports default home, custom dir, and app-dir checkbox with live switching."""
+    from codex_core import CodexEngine, FakeModelProvider, resolve_chat_storage_root
+
+    app = _ensure_qapp()
+    fake_home = tmp_path / "codex_home"
+    fake_app_dir = tmp_path / "app_root"
+    custom_dir = tmp_path / "my_chats"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    monkeypatch.setenv("CODEX_PY_HOME", str(fake_home))
+    monkeypatch.setenv("CODEX_PY_APP_DIR", str(fake_app_dir))
+
+    # 1. Default -> home directory; custom dir -> custom; checkbox -> <app_dir>/.codex-py.
+    dialog = SettingsDialog(CodexConfig())
+    try:
+        assert dialog.chat_storage_in_app_dir_checkbox.isChecked() is False
+        assert dialog.chat_storage_dir_edit.isEnabled() is True
+        assert dialog.browse_chat_storage_button.isEnabled() is True
+        assert str(fake_home / "sessions") in dialog.chat_storage_path_label.text()
+
+        # Enter custom folder
+        dialog.chat_storage_dir_edit.setText(str(custom_dir))
+        app.processEvents()
+        cfg_custom = dialog.result_config()
+        assert cfg_custom.chat_storage_in_app_dir is False
+        assert cfg_custom.chat_storage_dir == str(custom_dir)
+        assert resolve_chat_storage_root(cfg_custom) == custom_dir.resolve()
+        assert str(custom_dir / "sessions") in dialog.chat_storage_path_label.text()
+
+        # Check "Store in application directory" -> disables path edit/browse & resolves app dir
+        dialog.chat_storage_in_app_dir_checkbox.setChecked(True)
+        app.processEvents()
+        assert dialog.chat_storage_dir_edit.isEnabled() is False
+        assert dialog.browse_chat_storage_button.isEnabled() is False
+        assert str(fake_app_dir / ".codex-py" / "sessions") in dialog.chat_storage_path_label.text()
+
+        cfg_app = dialog.result_config()
+        assert cfg_app.chat_storage_in_app_dir is True
+        assert resolve_chat_storage_root(cfg_app) == (fake_app_dir / ".codex-py").resolve()
+        save_user_config(cfg_app, home=fake_home)
+
+        reloaded = load_config(home=fake_home).config
+        assert reloaded.chat_storage_in_app_dir is True
+        assert reloaded.chat_storage_dir == str(custom_dir)
+        assert resolve_chat_storage_root(reloaded) == (fake_app_dir / ".codex-py").resolve()
+
+        # Unchecking restores previously entered custom path cleanly
+        dialog.chat_storage_in_app_dir_checkbox.setChecked(False)
+        app.processEvents()
+        assert dialog.chat_storage_dir_edit.isEnabled() is True
+        assert dialog.chat_storage_dir_edit.text() == str(custom_dir)
+    finally:
+        dialog.close()
+        app.processEvents()
+
+    # 2. CodexEngine uses resolved storage root and hot-swaps store + index live on update_config.
+    engine = CodexEngine(provider=FakeModelProvider(), config=CodexConfig())
+    t_home = await engine.start_thread(cwd=str(workspace), provider="fake", title="Home Chat")
+    assert (fake_home / "sessions" / f"{t_home.id}.jsonl").is_file()
+
+    engine.update_config(CodexConfig(chat_storage_in_app_dir=True))
+    t_app = await engine.start_thread(cwd=str(workspace), provider="fake", title="App Dir Chat")
+    assert (fake_app_dir / ".codex-py" / "sessions" / f"{t_app.id}.jsonl").is_file()
+    assert not (fake_home / "sessions" / f"{t_app.id}.jsonl").exists()
+
+    engine.update_config(CodexConfig(chat_storage_dir=str(custom_dir)))
+    t_custom = await engine.start_thread(cwd=str(workspace), provider="fake", title="Custom Chat")
+    assert (custom_dir / "sessions" / f"{t_custom.id}.jsonl").is_file()
