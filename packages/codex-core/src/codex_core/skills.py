@@ -137,6 +137,44 @@ BUILTIN_SKILLS: dict[str, BuiltinSkillSpec] = {
         always_apply=False,
         default_enabled=True,
     ),
+    "web-search": BuiltinSkillSpec(
+        name="web-search",
+        description=(
+            "Search the live internet, open web pages, and find text inside documentation with "
+            "cited Markdown links (toggle in Settings -> Skills)."
+        ),
+        body=(
+            "You have access to the `web_search` tool for live internet research.\n\n"
+            "## Tool usage\n"
+            "- `web_search(action=\"search\", query=\"...\", allowed_domains=[...])` — search the "
+            "web (or pass `queries=[...]` with up to 4 related queries in one call).\n"
+            "- `web_search(action=\"open_page\", url=\"https://...\", start_char=0)` — fetch and "
+            "read the extracted text of a page (paginate with `start_char` if truncated).\n"
+            "- `web_search(action=\"find_in_page\", url=\"https://...\", pattern=\"...\")` — find "
+            "a keyword or regex inside a specific page.\n\n"
+            "## Decision boundary\n"
+            "Always obey explicit user requests to search or not search.\n"
+            "Browse the web when completing the request requires current facts, external research, "
+            "sources, or verification:\n"
+            "- Official documentation, library APIs, release notes, version changes, and "
+            "deprecations.\n"
+            "- Recent events, news, prices, schedules, or other time-sensitive facts.\n"
+            "- Referenced URLs, papers, repositories, or specs whose contents were not provided.\n"
+            "- High-stakes or uncertain facts where verifying against authoritative sources "
+            "prevents errors.\n"
+            "Do not browse when the task can be solved purely from the local workspace or static "
+            "knowledge.\n\n"
+            "## Citations\n"
+            "- Cite claims supported by web sources using inline Markdown links: "
+            "`[descriptive source title](https://example.com/page)` placed right after the claim.\n"
+            "- Link directly to the page supporting the claim (avoid bare URLs or search-result "
+            "pages, and never place citations inside code fences).\n"
+            "- Prefer primary and authoritative sources; paraphrase rather than quoting long "
+            "verbatim passages."
+        ),
+        always_apply=True,
+        default_enabled=True,
+    ),
 }
 
 

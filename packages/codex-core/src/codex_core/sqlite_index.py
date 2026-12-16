@@ -34,6 +34,7 @@ from codex_protocol import (
     ThreadStartedEvent,
     TurnCompletedEvent,
     UserMessageItem,
+    WebSearchItem,
 )
 
 
@@ -83,6 +84,9 @@ def extract_event_text(event: ProtocolEvent) -> str:
             return "\n".join(piece for piece in pieces if piece)
         if isinstance(item, CollabToolCallItem):
             pieces = [item.agent_role, item.prompt, item.result]
+            return "\n".join(piece for piece in pieces if piece)
+        if isinstance(item, WebSearchItem):
+            pieces = [item.query, item.url or "", item.pattern or "", item.output]
             return "\n".join(piece for piece in pieces if piece)
     elif isinstance(event, TurnCompletedEvent) and event.final_response:
         return event.final_response

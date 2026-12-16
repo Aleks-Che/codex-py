@@ -362,10 +362,26 @@ class CollabToolCallItem(BaseThreadItem):
     result: str = ""
 
 
+class WebSearchActionType(StrEnum):
+    """Action performed by a web search tool call (mirrors Codex ``WebSearchAction``)."""
+
+    SEARCH = "search"
+    OPEN_PAGE = "open_page"
+    FIND_IN_PAGE = "find_in_page"
+    OTHER = "other"
+
+
 class WebSearchItem(BaseThreadItem):
     type: Literal["webSearch"] = "webSearch"
-    query: str
+    tool_call_id: str = Field(default_factory=lambda: _new_id("call"))
+    execution_status: ToolExecutionStatus = ToolExecutionStatus.PLANNED
+    action: WebSearchActionType = WebSearchActionType.SEARCH
+    query: str = ""
+    queries: list[str] = Field(default_factory=list)
+    url: str | None = None
+    pattern: str | None = None
     results: list[dict[str, Any]] = Field(default_factory=list)
+    output: str = ""
 
 
 class ContextCompactionItem(BaseThreadItem):

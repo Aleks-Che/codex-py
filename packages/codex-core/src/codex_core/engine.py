@@ -57,6 +57,14 @@ from codex_core.skills import (
 from codex_core.sqlite_index import SqliteThreadIndex, extract_body_text, extract_event_text
 from codex_core.tools import ToolRegistry
 from codex_core.visual_qa import CaptureVisualQATool, VisualQARunner
+from codex_core.web_search import (
+    WEB_SEARCH_SKILL_NAME,
+    WEB_SEARCH_TOOL_NAME,
+    WEB_SEARCH_TOOL_NAMES,
+    WebSearchTool,
+    format_web_search_detail,
+    infer_web_search_action,
+)
 from codex_core.workflow_store import (
     RecordEvidenceTool,
     UpdatePlanTool,
@@ -104,6 +112,8 @@ from codex_protocol import (
     TurnStartedEvent,
     TurnStatus,
     UserMessageItem,
+    WebSearchActionType,
+    WebSearchItem,
     WorkflowConfig,
     WorkMode,
 )
@@ -111,7 +121,11 @@ from codex_protocol import (
 EventCallback = Callable[[ProtocolEvent], Awaitable[None]]
 ProviderFactory = Callable[[str, CodexConfig], ModelProvider]
 ToolThreadItem = (
-    CommandExecutionItem | FileChangeItem | CollabToolCallItem | FunctionCallOutputItem
+    CommandExecutionItem
+    | FileChangeItem
+    | CollabToolCallItem
+    | WebSearchItem
+    | FunctionCallOutputItem
 )
 
 _CURRENT_THREAD_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
@@ -350,6 +364,42 @@ def _build_tool_item(
         )
         return item, "mcpToolCall", summary
 
+    if tool_name == WEB_SEARCH_TOOL_NAME:
+        ws_action = infer_web_search_action(arguments)
+        raw_query = arguments.get("query")
+        query_str = raw_query.strip() if isinstance(raw_query, str) else ""
+        raw_queries = arguments.get("queries")
+        queries_list = (
+            [str(q).strip() for q in raw_queries if isinstance(q, str) and q.strip()]
+            if isinstance(raw_queries, list)
+            else []
+        )
+        raw_url = arguments.get("url")
+        url_str = raw_url.strip() if isinstance(raw_url, str) and raw_url.strip() else None
+        raw_pattern = arguments.get("pattern")
+        pattern_str = (
+            raw_pattern.strip() if isinstance(raw_pattern, str) and raw_pattern.strip() else None
+        )
+        detail = format_web_search_detail(
+            action=ws_action,
+            query=query_str,
+            queries=queries_list,
+            url=url_str,
+            pattern=pattern_str,
+        )
+        item = WebSearchItem(
+            tool_call_id=tool_call_id,
+            execution_status=ToolExecutionStatus.PLANNED,
+            action=ws_action,
+            query=detail,
+            queries=queries_list,
+            url=url_str,
+            pattern=pattern_str,
+            status=ItemStatus.IN_PROGRESS,
+        )
+        summary = f"Web search: {detail}" if detail else "Web search"
+        return item, "mcpToolCall", summary
+
     item = FunctionCallOutputItem(
         tool_call_id=tool_call_id,
         tool_name=tool_name,
@@ -360,7 +410,10 @@ def _build_tool_item(
 
 
 def _set_execution_status(item: ToolThreadItem, status: ToolExecutionStatus) -> None:
-    if isinstance(item, CommandExecutionItem | FileChangeItem | CollabToolCallItem):
+    if isinstance(
+        item,
+        CommandExecutionItem | FileChangeItem | CollabToolCallItem | WebSearchItem,
+    ):
         item.execution_status = status
 
 
@@ -412,6 +465,28 @@ def _populate_completed_tool_item(
         if isinstance(raw_child, str) and raw_child.strip():
             item.child_thread_id = raw_child.strip()
         item.result = result.output
+    elif isinstance(item, WebSearchItem):
+        meta = result.metadata
+        raw_action = meta.get("action")
+        if isinstance(raw_action, str):
+            with contextlib.suppress(ValueError):
+                item.action = WebSearchActionType(raw_action)
+        raw_q = meta.get("query")
+        if isinstance(raw_q, str) and raw_q.strip():
+            item.query = raw_q.strip()
+        raw_qs = meta.get("queries")
+        if isinstance(raw_qs, list):
+            item.queries = [str(q) for q in raw_qs if isinstance(q, str) and q.strip()]
+        raw_u = meta.get("url")
+        if isinstance(raw_u, str) and raw_u.strip():
+            item.url = raw_u.strip()
+        raw_pat = meta.get("pattern")
+        if isinstance(raw_pat, str) and raw_pat.strip():
+            item.pattern = raw_pat.strip()
+        raw_results = meta.get("results")
+        if isinstance(raw_results, list):
+            item.results = [r for r in raw_results if isinstance(r, dict)]
+        item.output = result.output
     else:
         item.output = result.output
 
@@ -438,7 +513,8 @@ def _extract_item_tool_call_id(item: Any) -> str | None:
         | FileChangeItem
         | FunctionCallOutputItem
         | McpToolCallItem
-        | CollabToolCallItem,
+        | CollabToolCallItem
+        | WebSearchItem,
     ):
         return item.tool_call_id
     return None
@@ -453,6 +529,8 @@ def _extract_item_tool_name(item: Any) -> str:
         return item.tool_name
     if isinstance(item, McpToolCallItem):
         return item.tool
+    if isinstance(item, WebSearchItem):
+        return WEB_SEARCH_TOOL_NAME
     if isinstance(item, CollabToolCallItem):
         if item.agent_role in {"wait_agent", "send_input", "close_agent", "list_agents"}:
             return item.agent_role
@@ -708,6 +786,9 @@ class CodexEngine:
         ):
             if self._tools.get(workflow_tool.name) is None:
                 self._tools.register(workflow_tool)
+
+        if self._tools.get(WEB_SEARCH_TOOL_NAME) is None:
+            self._tools.register(WebSearchTool())
 
         if enable_subagents:
             from codex_core.subagents import (
@@ -1208,7 +1289,8 @@ class CodexEngine:
                         CommandExecutionItem
                         | FileChangeItem
                         | McpToolCallItem
-                        | CollabToolCallItem,
+                        | CollabToolCallItem
+                        | WebSearchItem,
                     ):
                         init_status = ev.item.execution_status
                     else:
@@ -1224,7 +1306,8 @@ class CodexEngine:
                         CommandExecutionItem
                         | FileChangeItem
                         | McpToolCallItem
-                        | CollabToolCallItem,
+                        | CollabToolCallItem
+                        | WebSearchItem,
                     ):
                         completed_exec = ev.item.execution_status
                         if completed_exec not in _TERMINAL_TOOL_STATUSES:
@@ -1314,7 +1397,8 @@ class CodexEngine:
                         CommandExecutionItem
                         | FileChangeItem
                         | McpToolCallItem
-                        | CollabToolCallItem,
+                        | CollabToolCallItem
+                        | WebSearchItem,
                     ):
                         exec_status = ev.item.execution_status
                         if exec_status not in _TERMINAL_TOOL_STATUSES:
@@ -1413,7 +1497,7 @@ class CodexEngine:
                 next_seq += 1
             elif isinstance(
                 item,
-                FunctionCallOutputItem | CommandExecutionItem | FileChangeItem,
+                FunctionCallOutputItem | CommandExecutionItem | FileChangeItem | WebSearchItem,
             ):
                 if item.status != ItemStatus.COMPLETED:
                     continue
@@ -1421,7 +1505,7 @@ class CodexEngine:
                 if last_exec is not None and last_exec != ToolExecutionStatus.COMPLETED:
                     continue
                 if (
-                    isinstance(item, CommandExecutionItem | FileChangeItem)
+                    isinstance(item, CommandExecutionItem | FileChangeItem | WebSearchItem)
                     and item.execution_status != ToolExecutionStatus.COMPLETED
                 ):
                     continue
@@ -1701,6 +1785,24 @@ class CodexEngine:
                             replayed_name,
                             replayed_args,
                             item.result,
+                        )
+                    elif isinstance(item, WebSearchItem):
+                        ws_args: dict[str, Any] = {"action": item.action.value}
+                        if item.query:
+                            ws_args["query"] = item.query
+                        if item.url:
+                            ws_args["url"] = item.url
+                        if item.pattern:
+                            ws_args["pattern"] = item.pattern
+                        ws_content = item.output or (
+                            json.dumps(item.results, ensure_ascii=False) if item.results else ""
+                        )
+                        _append_replayed_tool(
+                            messages,
+                            item.tool_call_id,
+                            WEB_SEARCH_TOOL_NAME,
+                            ws_args,
+                            ws_content,
                         )
                 elif (
                     isinstance(ev, ItemStatusChangedEvent)
@@ -2026,7 +2128,7 @@ class CodexEngine:
     ) -> tuple[ToolThreadItem, dict[str, Any]]:
         _set_execution_status(item, ToolExecutionStatus.DECLINED)
         item.status = ItemStatus.DECLINED
-        if isinstance(item, FunctionCallOutputItem):
+        if isinstance(item, FunctionCallOutputItem | WebSearchItem):
             item.output = message
         elif isinstance(item, CommandExecutionItem):
             item.stderr = message
@@ -2066,6 +2168,7 @@ class CodexEngine:
         tool_call: dict[str, Any],
         approval_policy: ApprovalPolicy,
         on_event: EventCallback | None,
+        web_search_enabled: bool = True,
     ) -> tuple[ToolThreadItem, dict[str, Any]]:
         tool_call_id, tool_name, arguments, parse_error = _extract_tool_call_fields(tool_call)
         item, approval_kind, summary = _build_tool_item(
@@ -2087,6 +2190,19 @@ class CodexEngine:
 
         tool = self._tools.get(tool_name)
         is_mutating = self._tools.is_mutating(tool_name)
+
+        if tool_name in WEB_SEARCH_TOOL_NAMES and not web_search_enabled:
+            return await self._decline_tool_call(
+                thread=thread,
+                turn=turn,
+                item=item,
+                tool_call_id=tool_call_id,
+                tool_name=tool_name,
+                message=(
+                    "Web search is disabled (enable the 'web-search' skill in Settings -> Skills)."
+                ),
+                on_event=on_event,
+            )
 
         # Strict Plan/Review Mode enforcement: never approve or execute any mutating tool.
         if turn.mode in _READ_ONLY_WORK_MODES and is_mutating:
@@ -2650,6 +2766,14 @@ class CodexEngine:
             except OSError:
                 enabled_skills = []
 
+            web_search_enabled = any(s.name == WEB_SEARCH_SKILL_NAME for s in enabled_skills)
+            if not web_search_enabled:
+                tool_schemas = [
+                    schema
+                    for schema in tool_schemas
+                    if str(schema.get("name", "")) not in WEB_SEARCH_TOOL_NAMES
+                ]
+
             if enabled_skills:
                 skill_blocks: list[str] = []
                 index_prompt = build_skills_index_prompt(enabled_skills)
@@ -3182,6 +3306,7 @@ class CodexEngine:
                                 tool_call=tc,
                                 approval_policy=thread_approval_policy,
                                 on_event=on_event,
+                                web_search_enabled=web_search_enabled,
                             )
                             for tc in tool_calls
                         )
@@ -3199,6 +3324,7 @@ class CodexEngine:
                                 tool_call=tc,
                                 approval_policy=thread_approval_policy,
                                 on_event=on_event,
+                                web_search_enabled=web_search_enabled,
                             )
                             turn.items.append(completed_item)
                             messages.append(tool_message)

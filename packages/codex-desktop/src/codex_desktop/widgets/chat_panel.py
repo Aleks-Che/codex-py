@@ -55,6 +55,7 @@ from codex_protocol import (
     ReasoningItem,
     ThreadItem,
     UserMessageItem,
+    WebSearchActionType,
     WebSearchItem,
     WorkflowPhase,
     WorkflowState,
@@ -587,6 +588,7 @@ def _describe_work_group(items: list[ThreadItem]) -> str:
     edited = 0
     commands = 0
     subagents = 0
+    web_searches = 0
     workflow_updates = 0
     other_tools = 0
     reasoning = 0
@@ -603,9 +605,11 @@ def _describe_work_group(items: list[ThreadItem]) -> str:
             commands += 1
         elif isinstance(item, CollabToolCallItem):
             subagents += 1
+        elif isinstance(item, WebSearchItem):
+            web_searches += 1
         elif isinstance(item, WorkflowUpdateItem):
             workflow_updates += 1
-        elif isinstance(item, (McpToolCallItem, WebSearchItem)):
+        elif isinstance(item, McpToolCallItem):
             other_tools += 1
         elif isinstance(item, ReasoningItem):
             reasoning += 1
@@ -639,6 +643,13 @@ def _describe_work_group(items: list[ThreadItem]) -> str:
             tr(
                 "chat.work.subagent_one" if subagents == 1 else "chat.work.subagent_many",
                 n=subagents,
+            )
+        )
+    if web_searches:
+        parts.append(
+            tr(
+                "chat.work.web_search_one" if web_searches == 1 else "chat.work.web_search_many",
+                n=web_searches,
             )
         )
     if workflow_updates:
@@ -918,11 +929,33 @@ def _summarize_step(item: ThreadItem) -> tuple[str, str, bool]:
         body = f"prompt:\n{item.prompt}\n\nresult:\n{item.result}".strip()
         return (tr("chat.step.subagent", role=item.agent_role), body, False)
     if isinstance(item, WebSearchItem):
-        return (
-            tr("chat.step.search", query=item.query),
-            json.dumps(item.results, indent=2),
-            True,
-        )
+        if item.action == WebSearchActionType.OPEN_PAGE and item.url:
+            title = tr("chat.step.search_open", url=item.url)
+        elif item.action == WebSearchActionType.FIND_IN_PAGE and item.pattern and item.url:
+            title = tr("chat.step.search_find", pattern=item.pattern, url=item.url)
+        elif item.query:
+            title = tr("chat.step.search", query=item.query)
+        else:
+            title = tr("chat.step.search_generic")
+
+        if item.output.strip():
+            body = item.output.strip()
+        elif item.results:
+            formatted_lines: list[str] = []
+            for idx, res in enumerate(item.results, start=1):
+                r_title = str(res.get("title") or res.get("url") or f"Result {idx}")
+                r_url = str(res.get("url") or "")
+                r_snippet = str(res.get("snippet") or "")
+                line = f"{idx}. {r_title}"
+                if r_url and r_url != r_title:
+                    line += f"\n   {r_url}"
+                if r_snippet:
+                    line += f"\n   {r_snippet}"
+                formatted_lines.append(line)
+            body = "\n\n".join(formatted_lines)
+        else:
+            body = ""
+        return (title, body, False)
     if isinstance(item, ContextCompactionItem):
         return (
             tr(

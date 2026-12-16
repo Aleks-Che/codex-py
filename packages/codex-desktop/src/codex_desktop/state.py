@@ -23,6 +23,7 @@ from codex_protocol import (
     ThreadItem,
     TokenUsage,
     ToolExecutionStatus,
+    WebSearchItem,
     WorkflowState,
 )
 
@@ -155,7 +156,11 @@ class ThreadUiModel:
         item = self.items.get(item_id)
         if isinstance(
             item,
-            CommandExecutionItem | FileChangeItem | McpToolCallItem | CollabToolCallItem,
+            CommandExecutionItem
+            | FileChangeItem
+            | McpToolCallItem
+            | CollabToolCallItem
+            | WebSearchItem,
         ):
             item.execution_status = execution_status
             return True
