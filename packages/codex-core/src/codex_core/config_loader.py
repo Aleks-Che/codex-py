@@ -318,17 +318,23 @@ def save_user_config(config: CodexConfig, *, home: Path | None = None) -> Path:
         f"project_doc_max_bytes = {_toml_value(config.project_doc_max_bytes)}",
         f"disabled_skills = {_toml_value(sorted(set(config.disabled_skills)))}",
         f"deleted_providers = {_toml_value(sorted(set(config.deleted_providers)))}",
-        "",
-        "[commit]",
-        f"language = {_toml_value(config.commit.language)}",
-        f"preset = {_toml_value(config.commit.preset)}",
-        f"prompt = {_toml_value(config.commit.prompt)}",
-        f"include_branch_name = {_toml_value(config.commit.include_branch_name)}",
-        f"branch_in_summary = {_toml_value(config.commit.branch_in_summary)}",
-        f"branch_in_description = {_toml_value(config.commit.branch_in_description)}",
-        f"max_diff_chars = {_toml_value(config.commit.max_diff_chars)}",
-        "",
     ]
+    if config.system_prompt is not None and config.system_prompt.strip():
+        lines.append(f"system_prompt = {_toml_value(config.system_prompt)}")
+    lines.extend(
+        [
+            "",
+            "[commit]",
+            f"language = {_toml_value(config.commit.language)}",
+            f"preset = {_toml_value(config.commit.preset)}",
+            f"prompt = {_toml_value(config.commit.prompt)}",
+            f"include_branch_name = {_toml_value(config.commit.include_branch_name)}",
+            f"branch_in_summary = {_toml_value(config.commit.branch_in_summary)}",
+            f"branch_in_description = {_toml_value(config.commit.branch_in_description)}",
+            f"max_diff_chars = {_toml_value(config.commit.max_diff_chars)}",
+            "",
+        ]
+    )
 
     wf = config.workflow
     max_retries = _toml_value(wf.max_worker_retries_per_milestone)

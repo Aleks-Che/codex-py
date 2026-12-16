@@ -2,6 +2,7 @@
 
 from codex_protocol.config import (
     DEFAULT_COMMIT_PROMPT,
+    DEFAULT_SYSTEM_PROMPT,
     PROTECTED_PROJECT_CONFIG_KEYS,
     CodexConfig,
     CommitConfig,
@@ -138,6 +139,7 @@ from codex_protocol.security import (
 
 __all__ = [
     "DEFAULT_COMMIT_PROMPT",
+    "DEFAULT_SYSTEM_PROMPT",
     "PROTECTED_PROJECT_CONFIG_KEYS",
     "PROTOCOL_VERSION",
     "ROLLOUT_SCHEMA_VERSION",

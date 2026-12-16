@@ -53,6 +53,7 @@ from codex_desktop.i18n import (
     tr,
 )
 from codex_protocol import (
+    DEFAULT_SYSTEM_PROMPT,
     ApprovalPolicy,
     CodexConfig,
     ModelProviderConfig,
@@ -1211,7 +1212,42 @@ class SettingsDialog(QDialog):
         )
 
         outer.addLayout(form)
-        outer.addStretch(1)
+
+        # Editable System Prompt section
+        prompt_header = QHBoxLayout()
+        prompt_header.setContentsMargins(0, 6, 0, 0)
+        prompt_header.setSpacing(8)
+        prompt_title = self._make_label("settings.general.system_prompt_label", tab)
+        prompt_title.setProperty("secondary", True)
+        prompt_header.addWidget(prompt_title)
+        prompt_header.addStretch(1)
+
+        self.reset_system_prompt_button = QPushButton(
+            tr("settings.general.system_prompt_reset_btn"),
+            tab,
+        )
+        self.reset_system_prompt_button.setObjectName("resetSystemPromptButton")
+        self.reset_system_prompt_button.setToolTip(
+            tr("settings.general.system_prompt_reset_tooltip")
+        )
+        prompt_header.addWidget(self.reset_system_prompt_button)
+        outer.addLayout(prompt_header)
+
+        self.system_prompt_hint_label = self._make_label(
+            "settings.general.system_prompt_hint",
+            tab,
+        )
+        self.system_prompt_hint_label.setProperty("muted", True)
+        self.system_prompt_hint_label.setWordWrap(True)
+        outer.addWidget(self.system_prompt_hint_label)
+
+        self.system_prompt_edit = QPlainTextEdit(tab)
+        self.system_prompt_edit.setObjectName("systemPromptEdit")
+        self.system_prompt_edit.setPlaceholderText(
+            tr("settings.general.system_prompt_placeholder")
+        )
+        self.system_prompt_edit.setMinimumHeight(140)
+        outer.addWidget(self.system_prompt_edit, stretch=1)
         return tab
 
     def _build_skills_tab(self) -> QWidget:
@@ -1542,6 +1578,8 @@ class SettingsDialog(QDialog):
         self.add_discovered_model_button.clicked.connect(self._on_add_discovered_model_clicked)
         self.use_default_model_button.clicked.connect(self._on_use_default_model_clicked)
         self.unlimited_iterations_checkbox.toggled.connect(self._on_unlimited_iterations_toggled)
+        self.reset_system_prompt_button.clicked.connect(self._on_reset_system_prompt_clicked)
+        self.system_prompt_edit.textChanged.connect(self._update_reset_system_prompt_button)
 
         self.skills_list.currentItemChanged.connect(self._on_skill_list_changed)
         self.skills_list.itemChanged.connect(self._on_skill_item_check_changed)
@@ -1767,6 +1805,13 @@ class SettingsDialog(QDialog):
         )
         self.debug_logging_checkbox.setText(tr("settings.general.debug_logging"))
         self.debug_logging_checkbox.setToolTip(tr("settings.general.debug_logging_tooltip"))
+        self.reset_system_prompt_button.setText(tr("settings.general.system_prompt_reset_btn"))
+        self.reset_system_prompt_button.setToolTip(
+            tr("settings.general.system_prompt_reset_tooltip")
+        )
+        self.system_prompt_edit.setPlaceholderText(
+            tr("settings.general.system_prompt_placeholder")
+        )
 
         # Tab 2: Skills
         self.add_skill_button.setText(tr("settings.skills.new_btn"))
@@ -1975,6 +2020,11 @@ class SettingsDialog(QDialog):
         updated.max_turn_iterations = int(self.max_turn_iterations_spin.value())
         updated.unlimited_turn_iterations = self.unlimited_iterations_checkbox.isChecked()
         updated.debug_logging = self.debug_logging_checkbox.isChecked()
+        raw_sys_prompt = self.system_prompt_edit.toPlainText().strip()
+        if not raw_sys_prompt or raw_sys_prompt == DEFAULT_SYSTEM_PROMPT.strip():
+            updated.system_prompt = None
+        else:
+            updated.system_prompt = raw_sys_prompt
         updated.disabled_skills = sorted(self._disabled_skills)
 
         raw_strategy = self._wf_strategy_combo.currentData()
@@ -2156,6 +2206,21 @@ class SettingsDialog(QDialog):
         self.unlimited_iterations_checkbox.setChecked(unlimited)
         self.max_turn_iterations_spin.setEnabled(not unlimited)
         self.debug_logging_checkbox.setChecked(bool(self._original_config.debug_logging))
+        self.system_prompt_edit.blockSignals(True)
+        try:
+            self.system_prompt_edit.setPlainText(self._original_config.effective_system_prompt())
+        finally:
+            self.system_prompt_edit.blockSignals(False)
+        self._update_reset_system_prompt_button()
+
+    def _on_reset_system_prompt_clicked(self) -> None:
+        self.system_prompt_edit.setPlainText(DEFAULT_SYSTEM_PROMPT)
+
+    def _update_reset_system_prompt_button(self) -> None:
+        current = self.system_prompt_edit.toPlainText().strip()
+        self.reset_system_prompt_button.setEnabled(
+            bool(current) and current != DEFAULT_SYSTEM_PROMPT.strip()
+        )
 
     def _on_language_changed(self, _index: int) -> None:
         if self._loading_form:

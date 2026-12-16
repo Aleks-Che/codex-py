@@ -708,6 +708,17 @@ _EN: dict[str, str] = {
     "settings.general.debug_logging_tooltip": (
         "Write application diagnostics and uncaught exceptions to desktop.log (off by default)"
     ),
+    "settings.general.system_prompt_label": "System Prompt:",
+    "settings.general.system_prompt_hint": (
+        "Base instructions sent to the model at the start of every chat. "
+        "Workspace path, OS/shell environment, AGENTS.md, and enabled skills are appended "
+        "automatically."
+    ),
+    "settings.general.system_prompt_placeholder": "Enter custom system prompt instructions...",
+    "settings.general.system_prompt_reset_btn": "Reset to Default",
+    "settings.general.system_prompt_reset_tooltip": (
+        "Restore the built-in default Codex system prompt"
+    ),
     "settings.skills.list_header": "Skills (check to enable)",
     "settings.skills.new_btn": "+ New Skill",
     "settings.skills.name_label": "Skill Name:",
@@ -1475,6 +1486,16 @@ _RU: dict[str, str] = {
     "settings.general.debug_logging_tooltip": (
         "Записывать диагностику приложения и неперехваченные ошибки в desktop.log "
         "(по умолчанию выключено)"
+    ),
+    "settings.general.system_prompt_label": "Системный промт:",
+    "settings.general.system_prompt_hint": (
+        "Базовые инструкции, отправляемые модели в начале каждого чата. "
+        "Путь проекта, ОС/шелл, AGENTS.md и активные скиллы добавляются автоматически."
+    ),
+    "settings.general.system_prompt_placeholder": "Введите свой системный промт...",
+    "settings.general.system_prompt_reset_btn": "Сбросить по умолчанию",
+    "settings.general.system_prompt_reset_tooltip": (
+        "Восстановить стандартный системный промт Codex"
     ),
     "settings.skills.list_header": "Скиллы (отметьте для включения)",
     "settings.skills.new_btn": "+ Новый скилл",

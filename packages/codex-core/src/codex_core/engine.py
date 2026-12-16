@@ -72,6 +72,7 @@ from codex_core.workflow_store import (
     WorkflowStore,
 )
 from codex_protocol import (
+    DEFAULT_SYSTEM_PROMPT,
     AgentMessageItem,
     ApprovalDecision,
     ApprovalPolicy,
@@ -172,28 +173,7 @@ def _normalize_workspace_key(cwd: str | Path) -> str:
     return os.path.normcase(os.path.realpath(cwd))
 
 
-_CODEX_AGENT_GUIDANCE = (
-    "Engineering & execution discipline:\n"
-    "- Keep working autonomously until the user's request is completely solved and verified "
-    "before ending your turn. Do not guess file contents, APIs, or test results — "
-    "inspect and verify.\n"
-    "- Use `read_file` with `start_line`/`end_line` for large files, `list_dir` and `grep_search` "
-    "to explore, and issue independent read-only calls in parallel.\n"
-    "- Prefer `apply_patch` for targeted edits to existing files and `write_file` for new files. "
-    "Do not re-read a file immediately after `write_file` or `apply_patch` succeeded.\n"
-    "- After making changes, run targeted checks/tests to verify they work. If a tool call or "
-    "command fails, read the exact error and fix the root cause instead of repeating the call.\n"
-    "- Always use shell commands compatible with the current OS/shell shown above.\n\n"
-    "Communication & progress updates:\n"
-    "- Before starting a group of tool calls (especially before creating/editing files or "
-    "running commands), write a brief 1-2 sentence progress update summarizing what you just "
-    "completed/learned and what you are about to do next.\n"
-    "- Group logically related tool calls under one concise update instead of narrating every "
-    "individual read.\n"
-    "- For multi-step tasks, share intermediate milestone updates between phases so the user "
-    "can follow your progress in real time.\n"
-    "- When all work is complete, provide a clear, self-contained final summary."
-)
+_CODEX_AGENT_GUIDANCE = DEFAULT_SYSTEM_PROMPT
 
 
 def _runtime_environment_summary() -> str:
@@ -202,13 +182,22 @@ def _runtime_environment_summary() -> str:
     return f"OS: {os_name} ({platform.machine() or 'unknown'}) | Shell: {shell_hint}"
 
 
-def _build_system_prompt(cwd: str, instructions: str) -> str:
-    """Assemble the initial system prompt with workspace, OS/shell context, and AGENTS.md."""
+def _build_system_prompt(
+    cwd: str,
+    instructions: str,
+    *,
+    system_prompt: str | None = None,
+) -> str:
+    """Assemble the initial system prompt with custom/default base, workspace, OS, and AGENTS.md."""
+    prompt_body = (
+        system_prompt.strip()
+        if isinstance(system_prompt, str) and system_prompt.strip()
+        else DEFAULT_SYSTEM_PROMPT
+    )
     base = (
-        f"You are Codex, a software engineering agent.\n"
+        f"{prompt_body}\n\n"
         f"Workspace: {cwd}\n"
-        f"Environment: {_runtime_environment_summary()}\n\n"
-        f"{_CODEX_AGENT_GUIDANCE}"
+        f"Environment: {_runtime_environment_summary()}"
     )
     stripped = instructions.strip()
     if stripped:
@@ -1219,7 +1208,14 @@ class CodexEngine:
         if self._explicit_provider is not None:
             self._thread_providers[thread.id] = self._explicit_provider
         self._thread_messages[thread.id] = [
-            {"role": "system", "content": _build_system_prompt(effective_cwd, instructions)}
+            {
+                "role": "system",
+                "content": _build_system_prompt(
+                    effective_cwd,
+                    instructions,
+                    system_prompt=cfg.system_prompt,
+                ),
+            }
         ]
         self._thread_body_parts[thread.id] = []
 
@@ -1705,7 +1701,14 @@ class CodexEngine:
         messages = self._thread_messages.get(thread.id)
         if messages is None:
             messages = [
-                {"role": "system", "content": _build_system_prompt(thread.cwd, instructions)}
+                {
+                    "role": "system",
+                    "content": _build_system_prompt(
+                        thread.cwd,
+                        instructions,
+                        system_prompt=cfg.system_prompt,
+                    ),
+                }
             ]
             prior_events = await self._store.read_events(thread.id, after_seq=0)
             tool_names: dict[str, str] = {}
@@ -1843,7 +1846,20 @@ class CodexEngine:
         elif not messages or messages[0].get("role") != "system":
             messages.insert(
                 0,
-                {"role": "system", "content": _build_system_prompt(thread.cwd, instructions)},
+                {
+                    "role": "system",
+                    "content": _build_system_prompt(
+                        thread.cwd,
+                        instructions,
+                        system_prompt=cfg.system_prompt,
+                    ),
+                },
+            )
+        else:
+            messages[0]["content"] = _build_system_prompt(
+                thread.cwd,
+                instructions,
+                system_prompt=cfg.system_prompt,
             )
         return messages, cfg, approval_policy
 

@@ -580,3 +580,91 @@ async def test_provider_show_in_chat_hides_from_chat_and_model_menu(
     finally:
         window.close()
         app.processEvents()
+
+
+async def test_settings_dialog_and_engine_custom_system_prompt(tmp_path: Path) -> None:
+    """System prompt is editable in Settings, persists to config.toml, and applies live."""
+    from collections.abc import AsyncIterator
+    from typing import Any
+
+    from codex_core import CodexEngine, JsonlRolloutStore, ModelChunk, ToolRegistry
+    from codex_protocol import DEFAULT_SYSTEM_PROMPT, ProviderCapabilities, TextInput
+
+    app = _ensure_qapp()
+    codex_home = tmp_path / "codex_home"
+
+    # 1. Default config shows DEFAULT_SYSTEM_PROMPT with Reset disabled and yields None on save.
+    dialog = SettingsDialog(CodexConfig())
+    try:
+        assert dialog.system_prompt_edit.toPlainText().strip() == DEFAULT_SYSTEM_PROMPT.strip()
+        assert dialog.reset_system_prompt_button.isEnabled() is False
+        assert dialog.result_config().system_prompt is None
+
+        # 2. Editing system prompt enables Reset and persists cleanly across save/load.
+        custom_prompt = "You are a concise Russian-speaking Python architect.\nAlways add tests."
+        dialog.system_prompt_edit.setPlainText(custom_prompt)
+        app.processEvents()
+        assert dialog.reset_system_prompt_button.isEnabled() is True
+
+        saved_cfg = dialog.result_config()
+        assert saved_cfg.system_prompt == custom_prompt
+        save_user_config(saved_cfg, home=codex_home)
+
+        reloaded = load_config(home=codex_home).config
+        assert reloaded.system_prompt == custom_prompt
+        assert reloaded.effective_system_prompt() == custom_prompt
+
+        # 3. Reset button restores DEFAULT_SYSTEM_PROMPT and clears custom override.
+        dialog.reset_system_prompt_button.click()
+        app.processEvents()
+        assert dialog.system_prompt_edit.toPlainText().strip() == DEFAULT_SYSTEM_PROMPT.strip()
+        assert dialog.reset_system_prompt_button.isEnabled() is False
+        assert dialog.result_config().system_prompt is None
+    finally:
+        dialog.close()
+        app.processEvents()
+
+    # 4. CodexEngine uses the custom system prompt and updates it live on existing threads.
+    class _CapturingProvider:
+        name = "fake-sys"
+        capabilities = ProviderCapabilities(streaming_tools=True)
+
+        def __init__(self) -> None:
+            self.system_messages: list[str] = []
+
+        async def stream(
+            self,
+            *,
+            model: str,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]] | None = None,
+            reasoning_effort: str | None = None,
+        ) -> AsyncIterator[ModelChunk]:
+            del model, tools, reasoning_effort
+            first_sys = next(
+                (str(m.get("content", "")) for m in messages if m.get("role") == "system"),
+                "",
+            )
+            self.system_messages.append(first_sys)
+            yield ModelChunk(text_delta="OK", finish_reason="stop")
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    provider = _CapturingProvider()
+    cfg = CodexConfig(system_prompt="Custom Rule Alpha")
+    engine = CodexEngine(
+        provider=provider,
+        store=JsonlRolloutStore(sessions_dir=tmp_path / "sessions"),
+        tools=ToolRegistry.default(config=cfg),
+        config=cfg,
+    )
+    thread = await engine.start_thread(cwd=str(workspace), provider="fake-sys")
+    await engine.run_turn(thread_id=thread.id, inputs=[TextInput(text="Hello")])
+    assert "Custom Rule Alpha" in provider.system_messages[0]
+    assert f"Workspace: {workspace}" in provider.system_messages[0]
+
+    # Live config update applies immediately on the next turn of the same thread!
+    engine.update_config(CodexConfig(system_prompt="Updated Rule Beta"))
+    await engine.run_turn(thread_id=thread.id, inputs=[TextInput(text="Next")])
+    assert "Updated Rule Beta" in provider.system_messages[1]
+    assert "Custom Rule Alpha" not in provider.system_messages[1]
