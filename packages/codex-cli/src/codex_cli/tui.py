@@ -333,8 +333,8 @@ class CodexTuiApp(App[None]):
 
     async def _handle_approval(self, event: ApprovalRequestedEvent) -> ApprovalDecision:
         if self.approval_policy == ApprovalPolicy.NEVER:
-            self._log_notice(f"Auto-declined (permissions=never): {event.summary}")
-            return ApprovalDecision.DECLINE
+            self._log_notice(f"Auto-approved (permissions=never): {event.summary}")
+            return ApprovalDecision.ACCEPT
 
         loop = asyncio.get_running_loop()
         future: asyncio.Future[ApprovalDecision] = loop.create_future()

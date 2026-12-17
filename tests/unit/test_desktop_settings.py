@@ -789,3 +789,92 @@ async def test_chat_storage_location_setting_and_live_engine_switch(
     engine.update_config(CodexConfig(chat_storage_dir=str(custom_dir)))
     t_custom = await engine.start_thread(cwd=str(workspace), provider="fake", title="Custom Chat")
     assert (custom_dir / "sessions" / f"{t_custom.id}.jsonl").is_file()
+
+
+async def test_approval_policy_never_allows_file_writes_with_or_without_yolo(
+    tmp_path: Path,
+) -> None:
+    """ApprovalPolicy.NEVER auto-approves mutating tools (never blocks file writes in YOLO)."""
+    from collections.abc import AsyncIterator
+    from typing import Any
+
+    from codex_core import CodexEngine, JsonlRolloutStore, ModelChunk, ToolRegistry
+    from codex_protocol import ProviderCapabilities
+    from codex_server import CodexAppServer
+
+    class _WriteFileProvider:
+        name = "fake-writer"
+        capabilities = ProviderCapabilities(streaming_tools=True)
+
+        def __init__(self, filename: str, content: str) -> None:
+            self._filename = filename
+            self._content = content
+            self._step = 0
+
+        async def stream(
+            self,
+            *,
+            model: str,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]] | None = None,
+            reasoning_effort: str | None = None,
+        ) -> AsyncIterator[ModelChunk]:
+            del model, messages, tools, reasoning_effort
+            if self._step == 0:
+                self._step += 1
+                yield ModelChunk(
+                    tool_calls=[
+                        {
+                            "id": "call_write_1",
+                            "name": "write_file",
+                            "arguments": {
+                                "path": self._filename,
+                                "content": self._content,
+                            },
+                        }
+                    ],
+                    finish_reason="tool_calls",
+                )
+                return
+            yield ModelChunk(text_delta="File written.", finish_reason="stop")
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    cfg = CodexConfig(approval_policy=ApprovalPolicy.NEVER)
+    provider = _WriteFileProvider("hello.txt", "created with never + yolo")
+    server = CodexAppServer(config=cfg)
+    engine = CodexEngine(
+        provider=provider,
+        store=JsonlRolloutStore(sessions_dir=tmp_path / "sessions"),
+        tools=ToolRegistry.default(config=cfg),
+        config=cfg,
+        approval_gate=server.approval_gate,
+    )
+    server._engine = engine
+    engine.set_global_event_listener(server._emit_event)
+
+    approval_prompts: list[Any] = []
+    async with DesktopBackendController(
+        engine=engine,
+        config=cfg,
+        on_approval_requested=approval_prompts.append,
+        persist_state=False,
+    ) as controller:
+        controller.set_auto_approve(True)
+        thread_ui = await controller.create_thread(
+            cwd=str(workspace),
+            provider="fake-writer",
+            model="fake-model",
+            approval_policy=ApprovalPolicy.NEVER,
+        )
+        handle = await controller.send_prompt(
+            thread_ui.thread.id,
+            "Write hello.txt",
+            provider="fake-writer",
+            model="fake-model",
+        )
+        await handle.wait()
+
+    assert (workspace / "hello.txt").read_text(encoding="utf-8") == "created with never + yolo"
+    assert approval_prompts == []

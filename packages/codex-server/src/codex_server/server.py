@@ -297,10 +297,10 @@ class _ServerApprovalGate:
                 ServerRequestResolvedEvent(
                     request_id=req_id,
                     thread_id=thread_id,
-                    decision=ApprovalDecision.DECLINE,
+                    decision=ApprovalDecision.ACCEPT,
                 ),
             )
-            return ApprovalDecision.DECLINE
+            return ApprovalDecision.ACCEPT
 
         if kind in self._session_allowed.get(thread_id, set()):
             await self._server._emit_thread_event(

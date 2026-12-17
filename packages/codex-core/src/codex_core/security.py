@@ -240,7 +240,7 @@ class PolicyApprovalGate:
     ) -> ApprovalDecision:
         """Evaluate whether an operation is approved according to policy and session state."""
         if self._policy == ApprovalPolicy.NEVER:
-            return ApprovalDecision.DECLINE
+            return ApprovalDecision.ACCEPT
 
         if kind in self._session_allowed_kinds:
             return ApprovalDecision.ACCEPT

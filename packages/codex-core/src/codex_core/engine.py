@@ -870,11 +870,16 @@ class CodexEngine:
 
     def update_config(self, config: CodexConfig) -> None:
         """Update active configuration, invalidate cached providers, and sync storage root."""
+        prev_policy = self._config.approval_policy
         copied = config.model_copy(deep=True)
         self._explicit_config = copied
         self._config = copied
         for thread_id in list(self._thread_configs):
             self._thread_configs[thread_id] = copied.model_copy(deep=True)
+        if copied.approval_policy != prev_policy:
+            for thread_id, cur_policy in list(self._thread_approval_policies.items()):
+                if cur_policy == prev_policy:
+                    self._thread_approval_policies[thread_id] = copied.approval_policy
         self._thread_providers.clear()
 
         if not self._explicit_store:

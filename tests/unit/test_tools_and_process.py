@@ -266,7 +266,7 @@ async def test_policy_approval_gate_behaviors() -> None:
         calls.append(str(kwargs["kind"]))
         return ApprovalDecision.ACCEPT
 
-    # NEVER always declines without invoking requester.
+    # NEVER always auto-approves without invoking requester.
     never_gate = PolicyApprovalGate(policy=ApprovalPolicy.NEVER, requester=_accept_requester)
     decision_never = await never_gate.request_approval(
         thread_id="t1",
@@ -276,7 +276,7 @@ async def test_policy_approval_gate_behaviors() -> None:
         summary="Run ls",
         details={},
     )
-    assert decision_never == ApprovalDecision.DECLINE
+    assert decision_never == ApprovalDecision.ACCEPT
     assert calls == []
 
     # Missing requester fails closed with CANCEL.
