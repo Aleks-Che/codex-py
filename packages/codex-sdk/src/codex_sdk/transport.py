@@ -289,6 +289,11 @@ class StdioTransport:
                             proc.kill()
                         with contextlib.suppress(Exception):
                             await proc.wait()
+            transport = getattr(proc, "_transport", None)
+            if transport is not None:
+                with contextlib.suppress(Exception):
+                    transport.close()
+                await asyncio.sleep(0)
 
         for task in (reader_task, stderr_task, *list(self._server_request_tasks)):
             if task is not None:

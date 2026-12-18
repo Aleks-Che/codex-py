@@ -760,6 +760,12 @@ async def test_windows_rust_sandbox_live_execution(tmp_path: Path) -> None:
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+    finally:
+        transport = getattr(proc, "_transport", None)
+        if transport is not None and proc.returncode is not None:
+            with contextlib.suppress(Exception):
+                transport.close()
     assert proc.returncode == 0, f"stderr={stderr.decode(errors='replace')}"
     assert "codex-win-sandbox-live-ok" in stdout.decode(errors="replace")

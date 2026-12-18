@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import fnmatch
 import json
+import logging
 import os
 import shlex
 import shutil
@@ -15,7 +16,7 @@ import tempfile
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Protocol, runtime_checkable
+from typing import NoReturn, Protocol, runtime_checkable
 from uuid import uuid4
 
 from codex_core.network_proxy import (
@@ -28,6 +29,8 @@ from codex_core.permissions import resolve_permission_profile
 from codex_core.process import CommandResult, run_command_bounded
 from codex_protocol import CodexConfig, ExecutionTrustMode, PermissionProfile
 
+logger = logging.getLogger(__name__)
+
 _WIN_SANDBOX_ENV_VAR = "CODEX_WIN_SANDBOX_BIN"
 _WIN_SANDBOX_ALLOW_DEV_ENV_VAR = "CODEX_ALLOW_DEV_SANDBOX_BIN"
 _WIN_SANDBOX_BINARY_NAME = "codex-win-sandbox.exe"
@@ -38,7 +41,6 @@ _WIN_SANDBOX_REL_CANDIDATES: tuple[Path, ...] = (
 _LIVE_PROBE_TIMEOUT_SECONDS = 5.0
 _WIN_LIVE_PROBE_TIMEOUT_SECONDS = 10.0
 _WIN_TIMEOUT_CLEANUP_GRACE_SECONDS = 5.0
-_WIN_HELPER_TIMEOUT_EXIT_CODE = 124
 _MAX_WIN_PROFILE_NAME_LEN = 64
 _SANDBOX_UDS_MOUNT_PATH = "/tmp/codex-proxy.sock"
 
@@ -72,6 +74,7 @@ class SandboxCommandSpec:
     profile_name: str | None = None
     max_processes: int | None = None
     max_memory_mb: int | None = None
+    status_file: Path | None = None
 
 
 @runtime_checkable
@@ -199,19 +202,32 @@ def _prepare_read_only_placeholders(
     read_only_paths: Sequence[str],
     created_dirs: list[Path],
 ) -> None:
-    """Create temporary empty placeholder dirs for nonexistent relative ``read_only_paths``.
+    """Create temporary empty placeholder dirs for nonexistent in-root ``read_only_paths``.
 
-    Only creates directories strictly contained inside existing ``writable_roots``, rejecting
-    ``..`` traversal, absolute paths, and symlink components. Records only newly created
-    directories into ``created_dirs`` so callers can remove them in reverse order on teardown.
+    Supports both relative paths and canonical absolute paths that lie strictly inside any
+    existing ``writable_roots`` directory, rejecting ``..`` traversal and escaping symlinks.
+    Records only newly created directories into ``created_dirs`` so callers can remove them
+    in reverse order on teardown. Any failure creating or validating a required placeholder
+    rolls back directories created in this call and raises ``SandboxUnavailableError``
+    fail-closed before spawning.
     """
+    initial_len = len(created_dirs)
+    locally_created: list[Path] = []
+
+    def _rollback_and_fail(candidate: Path | str, exc: Exception) -> NoReturn:
+        _cleanup_placeholder_dirs(locally_created)
+        del created_dirs[initial_len:]
+        raise SandboxUnavailableError(
+            f"Failed to prepare read-only placeholder for {candidate}: {exc}"
+        ) from exc
+
     resolved_bases: list[Path] = []
     seen_bases: set[str] = set()
     for raw_base in writable_roots:
         try:
             resolved_base = raw_base.resolve()
-        except OSError:
-            continue
+        except (OSError, ValueError) as exc:
+            _rollback_and_fail(raw_base, exc)
         if not resolved_base.is_dir():
             continue
         key = _path_dedup_key(resolved_base)
@@ -219,69 +235,147 @@ def _prepare_read_only_placeholders(
             seen_bases.add(key)
             resolved_bases.append(resolved_base)
 
+    if not resolved_bases:
+        return
+
     for protected in read_only_paths:
         cleaned = protected.strip()
-        if not cleaned or "\x00" in cleaned:
+        if not cleaned:
             continue
+        if "\x00" in cleaned:
+            _rollback_and_fail(protected, ValueError("null byte in path"))
+
         norm = cleaned.replace("\\", "/")
         has_drive_prefix = len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha()
-        if (
+        is_abs = (
             norm.startswith("/")
             or has_drive_prefix
             or PurePosixPath(norm).is_absolute()
             or PureWindowsPath(cleaned).is_absolute()
-        ):
-            continue
-        raw_parts = [part for part in norm.split("/") if part]
-        if ".." in raw_parts:
-            continue
-        parts = [part for part in raw_parts if part != "."]
-        if not parts:
-            continue
+        )
 
-        for base in resolved_bases:
+        targets: list[tuple[Path, list[str]]] = []
+        if is_abs:
+            raw_abs = Path(cleaned)
+            if not raw_abs.is_absolute():
+                # Foreign-platform absolute path cannot lie inside local writable roots.
+                continue
+            try:
+                resolved_abs = raw_abs.resolve()
+            except (OSError, ValueError) as exc:
+                _rollback_and_fail(raw_abs, exc)
+            for base in resolved_bases:
+                if not _is_subpath(resolved_abs, base):
+                    continue
+                try:
+                    rel_parts = [
+                        part
+                        for part in resolved_abs.relative_to(base).parts
+                        if part and part != "."
+                    ]
+                except ValueError as exc:
+                    _rollback_and_fail(resolved_abs, exc)
+                if not rel_parts or ".." in rel_parts:
+                    continue
+                targets.append((base, rel_parts))
+        else:
+            raw_parts = [part for part in norm.split("/") if part]
+            if ".." in raw_parts:
+                continue
+            parts = [part for part in raw_parts if part != "."]
+            if not parts:
+                continue
+            for base in resolved_bases:
+                targets.append((base, parts))
+
+        for base, parts in targets:
+            candidate = base.joinpath(*parts)
             current = base
             for idx, part in enumerate(parts):
                 nxt = current / part
                 if nxt.is_symlink():
-                    break
+                    try:
+                        resolved_nxt = nxt.resolve()
+                    except (OSError, ValueError) as exc:
+                        _rollback_and_fail(candidate, exc)
+                    if not _is_subpath(resolved_nxt, base):
+                        _rollback_and_fail(
+                            candidate,
+                            ValueError(f"symlink {nxt} escapes writable root {base}"),
+                        )
+                    if idx < len(parts) - 1 and not resolved_nxt.is_dir():
+                        _rollback_and_fail(
+                            candidate,
+                            ValueError(f"intermediate symlink {nxt} is not a directory"),
+                        )
+                    current = nxt
+                    continue
+
                 if nxt.exists():
                     try:
                         resolved_nxt = nxt.resolve()
-                    except OSError:
-                        break
+                    except (OSError, ValueError) as exc:
+                        _rollback_and_fail(candidate, exc)
                     if not _is_subpath(resolved_nxt, base):
-                        break
+                        _rollback_and_fail(
+                            candidate,
+                            ValueError(f"path {resolved_nxt} escapes writable root {base}"),
+                        )
                     if idx < len(parts) - 1 and not resolved_nxt.is_dir():
-                        break
+                        _rollback_and_fail(
+                            candidate,
+                            ValueError(f"intermediate path {nxt} is not a directory"),
+                        )
                     current = nxt
                     continue
 
                 try:
                     resolved_parent = current.resolve()
-                except OSError:
-                    break
+                except (OSError, ValueError) as exc:
+                    _rollback_and_fail(candidate, exc)
                 if not _is_subpath(resolved_parent, base):
-                    break
+                    _rollback_and_fail(
+                        candidate,
+                        ValueError(f"parent path {resolved_parent} escapes writable root {base}"),
+                    )
                 try:
                     nxt.mkdir(exist_ok=False)
                 except FileExistsError:
-                    # Another process created it concurrently; do not claim ownership.
-                    if nxt.is_symlink() or not nxt.is_dir():
-                        break
+                    # Another process created it concurrently; verify it is usable and do not
+                    # claim ownership for teardown.
+                    if nxt.is_symlink():
+                        _rollback_and_fail(
+                            candidate,
+                            ValueError(f"concurrently created symlink at {nxt}"),
+                        )
+                    if idx < len(parts) - 1 and not nxt.is_dir():
+                        _rollback_and_fail(
+                            candidate,
+                            ValueError(f"concurrently created non-directory at {nxt}"),
+                        )
                     current = nxt
                     continue
-                except OSError:
-                    break
+                except (OSError, ValueError) as exc:
+                    _rollback_and_fail(candidate, exc)
+
                 created_dirs.append(nxt)
+                locally_created.append(nxt)
                 current = nxt
 
 
 def _cleanup_placeholder_dirs(created_dirs: Sequence[Path]) -> None:
     """Remove temporary placeholder directories in reverse creation order."""
     for placeholder_dir in reversed(created_dirs):
-        with contextlib.suppress(OSError):
+        try:
             placeholder_dir.rmdir()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            logger.warning(
+                "Failed to remove temporary read-only placeholder directory %s: %s",
+                placeholder_dir,
+                exc,
+            )
 
 
 def _network_requires_proxy(profile: PermissionProfile) -> bool:
@@ -549,19 +643,21 @@ class WindowsRustSandboxBackend:
             env_path = Path(env_override)
             return env_path if env_path.is_file() else None
 
-        # Packaged/frozen executables (e.g. Desktop release) ship the helper adjacent
-        # to sys.executable or inside an adjacent `_bin/` directory.
-        exe_parent = Path(sys.executable).resolve().parent
-        for exe_candidate in (
-            exe_parent / _WIN_SANDBOX_BINARY_NAME,
-            exe_parent / "_bin" / _WIN_SANDBOX_BINARY_NAME,
-        ):
-            if exe_candidate.is_file():
-                return exe_candidate
-
         bundled = Path(__file__).resolve().parent / "_bin" / _WIN_SANDBOX_BINARY_NAME
         if bundled.is_file():
             return bundled
+
+        # Packaged/frozen executables (e.g. Desktop release) ship the helper adjacent
+        # to sys.executable or inside an adjacent `_bin/` directory. Never trust an
+        # ordinary Python interpreter or project-local virtualenv (R1/C1).
+        if bool(getattr(sys, "frozen", False)):
+            exe_parent = Path(sys.executable).resolve().parent
+            for exe_candidate in (
+                exe_parent / _WIN_SANDBOX_BINARY_NAME,
+                exe_parent / "_bin" / _WIN_SANDBOX_BINARY_NAME,
+            ):
+                if exe_candidate.is_file():
+                    return exe_candidate
 
         # Development repo checkout lookup is strictly anchored to this package file
         # (never Path.cwd()) and gated behind explicit opt-in CODEX_ALLOW_DEV_SANDBOX_BIN=1.
@@ -886,6 +982,8 @@ class WindowsRustSandboxBackend:
             argv.extend(["--max-processes", str(spec.max_processes)])
         if spec.max_memory_mb is not None:
             argv.extend(["--max-memory-mb", str(spec.max_memory_mb)])
+        if spec.status_file is not None:
+            argv.extend(["--status-file", str(spec.status_file)])
 
         cmd_exe = os.environ.get("COMSPEC") or r"C:\Windows\System32\cmd.exe"
         argv.extend(["--", cmd_exe, "/d", "/s", "/c", spec.command])
@@ -1406,6 +1504,43 @@ def select_sandbox_backend(
     return backend
 
 
+def _recover_windows_acl_journal(exe: Path) -> None:
+    """Execute ``codex-win-sandbox.exe --recover-acl-journal`` and log any failure."""
+    try:
+        proc = subprocess.run(
+            [str(exe), "--recover-acl-journal"],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.error("Failed to run Windows ACL journal recovery (%s): %s", exe, exc)
+        return
+
+    if proc.returncode != 0:
+        logger.error(
+            "Windows ACL journal recovery exited non-zero (rc=%s, stdout=%r, stderr=%r)",
+            proc.returncode,
+            proc.stdout.strip(),
+            proc.stderr.strip(),
+        )
+
+
+def _read_windows_status_timed_out(status_file: Path | None) -> bool:
+    """Parse ``timed_out`` from the Windows helper out-of-band JSON status file when present."""
+    if status_file is None or not status_file.is_file():
+        return False
+    try:
+        payload = json.loads(status_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("Failed to parse Windows sandbox status file %s: %s", status_file, exc)
+        return False
+    if not isinstance(payload, dict):
+        return False
+    return bool(payload.get("timed_out", False))
+
+
 async def execute_sandboxed_command(
     command: str,
     cwd: Path,
@@ -1562,6 +1697,14 @@ async def execute_sandboxed_command(
                         base_env.update(endpoint.proxy_env)
                     effective_env = base_env
 
+            is_win_backend = isinstance(selected_backend, WindowsRustSandboxBackend)
+            status_file_path: Path | None = None
+            if is_win_backend:
+                status_dir = stack.enter_context(
+                    tempfile.TemporaryDirectory(prefix="codex-win-sbx-status-")
+                )
+                status_file_path = Path(status_dir) / "status.json"
+
             spec = SandboxCommandSpec(
                 command=command,
                 cwd=cwd,
@@ -1573,30 +1716,44 @@ async def execute_sandboxed_command(
                 proxy_unix_socket=proxy_unix_socket,
                 proxy_pipe_name=proxy_pipe_name,
                 profile_name=profile_name,
+                status_file=status_file_path,
             )
             wrapped_argv = selected_backend.build_argv(spec)
-            is_win_backend = isinstance(selected_backend, WindowsRustSandboxBackend)
+            win_exe = Path(wrapped_argv[0]) if is_win_backend and wrapped_argv else None
             outer_timeout = (
                 timeout_seconds + _WIN_TIMEOUT_CLEANUP_GRACE_SECONDS
                 if is_win_backend
                 else timeout_seconds
             )
-            result = await run_command_bounded(
-                command,
-                cwd=cwd,
-                env=effective_env,
-                timeout_seconds=outer_timeout,
-                max_output_bytes=effective_max_output,
-                on_stdout=on_stdout,
-                on_stderr=on_stderr,
-                argv=wrapped_argv,
-            )
-            if (
-                is_win_backend
-                and result.exit_code == _WIN_HELPER_TIMEOUT_EXIT_CODE
-                and not result.timed_out
-            ):
-                result.timed_out = True
+            needs_win_recovery = False
+            try:
+                result = await run_command_bounded(
+                    command,
+                    cwd=cwd,
+                    env=effective_env,
+                    timeout_seconds=outer_timeout,
+                    max_output_bytes=effective_max_output,
+                    on_stdout=on_stdout,
+                    on_stderr=on_stderr,
+                    argv=wrapped_argv,
+                )
+                if is_win_backend and result.timed_out:
+                    needs_win_recovery = True
+            except BaseException:
+                if is_win_backend:
+                    needs_win_recovery = True
+                raise
+            finally:
+                if needs_win_recovery and win_exe is not None:
+                    # Synchronous checked recovery runs inside finally AFTER
+                    # run_command_bounded has reaped the helper PID and BEFORE
+                    # returning or re-raising asyncio.CancelledError (R3/H5).
+                    _recover_windows_acl_journal(win_exe)
+
+            if is_win_backend:
+                outer_timed_out = result.timed_out
+                helper_timed_out = _read_windows_status_timed_out(status_file_path)
+                result.timed_out = outer_timed_out or helper_timed_out
             return result
 
     if effective_trust_mode == ExecutionTrustMode.TRUSTED_LOCAL_DEV:

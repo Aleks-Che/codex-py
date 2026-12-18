@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
@@ -65,6 +66,77 @@ def _dedupe_ordered(items: Iterable[str]) -> list[str]:
             seen.add(item)
             result.append(item)
     return result
+
+
+def _root_match_key(raw: str, workspace_root: Path) -> str:
+    """Return a canonical cross-platform comparison key for a permission root path."""
+    stripped = raw.strip()
+    if stripped == "*":
+        return "*"
+    path_obj = Path(stripped).expanduser()
+    if not path_obj.is_absolute():
+        path_obj = workspace_root / path_obj
+    try:
+        resolved = path_obj.resolve()
+    except OSError:
+        resolved = path_obj
+    return os.path.normcase(os.path.normpath(str(resolved)))
+
+
+def _dedupe_paths(items: Iterable[str], workspace_root: Path) -> list[str]:
+    """Return canonically unique root paths preserving first-seen order."""
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in items:
+        key = _root_match_key(item, workspace_root)
+        if key not in seen:
+            seen.add(key)
+            result.append(item)
+    return result
+
+
+def _merge_root_layer(
+    writable_roots: list[str],
+    readable_roots: list[str],
+    layer_writable: list[str],
+    layer_readable: list[str],
+    workspace_root: Path,
+) -> tuple[list[str], list[str]]:
+    """Apply a child/overlay root layer with canonical override precedence.
+
+    - Paths explicitly listed only in ``layer_readable`` downgrade matching inherited
+      ``writable_roots`` to read-only (removing them from ``writable_roots``).
+    - Paths explicitly listed in ``layer_writable`` upgrade matching inherited
+      ``readable_roots`` to read-write (removing ambiguous duplicates from ``readable_roots``).
+    """
+    layer_w_keys = {_root_match_key(item, workspace_root) for item in layer_writable}
+    layer_r_keys = {_root_match_key(item, workspace_root) for item in layer_readable}
+    downgraded_keys = layer_r_keys - layer_w_keys
+
+    if downgraded_keys:
+        writable_roots = [
+            root
+            for root in writable_roots
+            if _root_match_key(root, workspace_root) not in downgraded_keys
+        ]
+    if layer_w_keys:
+        readable_roots = [
+            root
+            for root in readable_roots
+            if _root_match_key(root, workspace_root) not in layer_w_keys
+        ]
+
+    next_writable = _dedupe_paths([*writable_roots, *layer_writable], workspace_root)
+    filtered_layer_readable = [
+        root
+        for root in layer_readable
+        if _root_match_key(root, workspace_root) not in layer_w_keys
+    ]
+    next_readable = _dedupe_paths(
+        [*readable_roots, *filtered_layer_readable],
+        workspace_root,
+    )
+    return next_writable, next_readable
 
 
 def _build_catalog(config: CodexConfig) -> dict[str, PermissionProfile]:
@@ -285,21 +357,32 @@ def resolve_permission_profile(
     network = NetworkPolicy()
 
     for idx, (entry_name, entry) in enumerate(chain):
-        entry_writable = list(entry.writable_roots)
+        entry_writable = [raw.strip() for raw in entry.writable_roots if raw.strip()]
         if entry_name == ":workspace":
             entry_writable = [resolved_ws, *entry_writable]
+        entry_readable = [raw.strip() for raw in entry.readable_roots if raw.strip()]
 
         if idx == 0:
-            writable_roots = _dedupe_ordered(entry_writable)
-            readable_roots = _dedupe_ordered(entry.readable_roots)
+            writable_roots, readable_roots = _merge_root_layer(
+                [],
+                [],
+                entry_writable,
+                entry_readable,
+                effective_ws,
+            )
             read_only_paths = _dedupe_ordered(entry.read_only_paths)
             denied_globs = _dedupe_ordered(entry.denied_globs)
             description = entry.description
             network = entry.network.model_copy(deep=True)
             continue
 
-        writable_roots = _dedupe_ordered([*writable_roots, *entry_writable])
-        readable_roots = _dedupe_ordered([*readable_roots, *entry.readable_roots])
+        writable_roots, readable_roots = _merge_root_layer(
+            writable_roots,
+            readable_roots,
+            entry_writable,
+            entry_readable,
+            effective_ws,
+        )
         if "read_only_paths" in entry.model_fields_set:
             read_only_paths = _dedupe_ordered([*read_only_paths, *entry.read_only_paths])
         if "denied_globs" in entry.model_fields_set:
@@ -315,8 +398,6 @@ def resolve_permission_profile(
         raw.strip() for raw in config.sandbox_extra_writable_roots if raw.strip()
     ]
 
-    readable_roots = _dedupe_ordered([*readable_roots, *extra_readable])
-
     is_strictly_readonly = (
         target_name == ":read-only"
         or config.sandbox_mode == SandboxMode.READ_ONLY
@@ -325,9 +406,19 @@ def resolve_permission_profile(
     if is_strictly_readonly:
         # Never escalate strictly read-only profiles with writable roots;
         # downgrade global extra writable roots to read-only access instead.
-        readable_roots = _dedupe_ordered([*readable_roots, *extra_writable])
-    elif extra_writable:
-        writable_roots = _dedupe_ordered([*writable_roots, *extra_writable])
+        writable_roots = []
+        readable_roots = _dedupe_paths(
+            [*readable_roots, *extra_readable, *extra_writable],
+            effective_ws,
+        )
+    else:
+        writable_roots, readable_roots = _merge_root_layer(
+            writable_roots,
+            readable_roots,
+            extra_writable,
+            extra_readable,
+            effective_ws,
+        )
 
     return PermissionProfile(
         name=target_name,

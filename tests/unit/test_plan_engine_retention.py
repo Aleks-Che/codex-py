@@ -549,3 +549,61 @@ async def test_h8_update_permission_roots_preserves_thread_modes_and_dynamic_con
     assert engine._thread_configs[thread_a.id].sandbox_mode == SandboxMode.READ_ONLY
     assert engine._thread_configs[thread_b.id].permissions["custom"].readable_roots == [extra_ro]
     assert engine._thread_configs[thread_b.id].sandbox_mode == SandboxMode.WORKSPACE_WRITE
+
+
+async def test_r7_same_engine_completed_turn_after_scan_prevents_stale_prune(
+    tmp_path: Path,
+) -> None:
+    """R7: A full turn completing after scan prevents stale-snapshot pruning of the thread."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    engine, store, index = _make_engine(
+        tmp_path,
+        provider=_StaticProvider(reply="fresh-turn-reply"),
+    )
+
+    target_thread = await engine.start_thread(cwd=str(workspace), title="Raced completed turn")
+    first_turn = await engine.run_turn(
+        thread_id=target_thread.id,
+        inputs=[TextInput(text="old turn message")],
+    )
+    assert first_turn.status == TurnStatus.COMPLETED
+
+    _backdate_rollout_file(
+        store.rollout_path(target_thread.id),
+        datetime.now(UTC) - timedelta(days=10),
+    )
+
+    original_reconstruct = store.reconstruct_thread
+    turn_ran = False
+
+    async def _pause_and_complete_turn(thread_id: str) -> Any:
+        nonlocal turn_ran
+        # Return the stale snapshot first so candidate selection marks target_thread eligible,
+        # then run and COMPLETE a brand-new turn before prune enters the deletion guard.
+        stale_thread = await original_reconstruct(thread_id)
+        if thread_id == target_thread.id and not turn_ran:
+            turn_ran = True
+            completed = await engine.run_turn(
+                thread_id=target_thread.id,
+                inputs=[TextInput(text="new turn completed after scan")],
+            )
+            assert completed.status == TurnStatus.COMPLETED
+        return stale_thread
+
+    store.reconstruct_thread = _pause_and_complete_turn  # type: ignore[method-assign]
+
+    report = await engine.prune_threads(retention_days=7)
+
+    assert turn_ran is True
+    assert report.pruned_thread_ids == []
+    assert report.skipped_active_ids == [target_thread.id]
+    assert report.freed_bytes == 0
+    assert store.rollout_path(target_thread.id).exists()
+    assert await index.get_thread(target_thread.id) is not None
+
+    events = await store.read_events(target_thread.id, after_seq=0)
+    assert isinstance(events[0], ThreadStartedEvent)
+    completed_events = [ev for ev in events if isinstance(ev, TurnCompletedEvent)]
+    assert len(completed_events) == 2
+    assert completed_events[-1].final_response == "fresh-turn-reply"

@@ -555,8 +555,81 @@ async def test_os_sandbox_protects_nonexistent_read_only_paths(tmp_path: Path) -
 
 
 # ---------------------------------------------------------------------------
-# 8. H5: Windows Timeout Cleanly Restores All DACLs With Zero Leftover ACEs
+# 7b. R5 / H4: Protects Nonexistent Absolute In-Root read_only_paths
 # ---------------------------------------------------------------------------
+
+
+async def test_os_sandbox_protects_nonexistent_absolute_read_only_path(tmp_path: Path) -> None:
+    _require_live_os_sandbox()
+
+    workspace = tmp_path / "ws_r5_abs_ro"
+    workspace.mkdir()
+    abs_codex = (workspace / ".codex").resolve()
+    assert not abs_codex.exists()
+
+    profile = PermissionProfile(
+        name="r5-abs-read-only-path",
+        writable_roots=[str(workspace.resolve())],
+        readable_roots=[],
+        read_only_paths=[str(abs_codex)],
+        denied_globs=[],
+        network=NetworkPolicy(enabled=False),
+    )
+    cfg = CodexConfig(
+        execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
+        sandbox_mode=SandboxMode.WORKSPACE_WRITE,
+    )
+
+    if sys.platform == "win32":
+        cmd_create = r"mkdir .codex && echo injected>.codex\config.toml"
+        cmd_direct = r"echo injected>.codex\config.toml"
+    else:
+        cmd_create = "mkdir -p .codex && printf injected > .codex/config.toml"
+        cmd_direct = "printf injected > .codex/config.toml"
+
+    res_create = await execute_sandboxed_command(
+        cmd_create,
+        cwd=workspace,
+        config=cfg,
+        profile=profile,
+        timeout_seconds=15.0,
+    )
+    assert res_create.exit_code != 0, (
+        f"Expected nonexistent absolute .codex creation/write to fail, got {res_create}"
+    )
+    assert not abs_codex.exists(), (
+        "Protected absolute path .codex should not exist after sandboxed command!"
+    )
+
+    res_direct = await execute_sandboxed_command(
+        cmd_direct,
+        cwd=workspace,
+        config=cfg,
+        profile=profile,
+        timeout_seconds=15.0,
+    )
+    assert res_direct.exit_code != 0, (
+        f"Expected direct write into absolute .codex/config.toml to fail, got {res_direct}"
+    )
+    assert not abs_codex.exists(), (
+        "Protected absolute placeholder .codex leaked after teardown!"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 8. H5 / R2 / R3 / R12: Windows Timeout, Cancellation, Concurrency & Exit 124
+# ---------------------------------------------------------------------------
+
+
+def _win_icacls(path: Path) -> str:
+    proc = subprocess.run(
+        ["icacls", str(path)],
+        capture_output=True,
+        check=True,
+    )
+    text = proc.stdout.decode("oem", errors="replace")
+    assert text.strip(), f"Empty icacls output for {path}"
+    return text
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows-only AppContainer timeout DACL test")
@@ -571,18 +644,8 @@ async def test_os_sandbox_windows_timeout_restores_dacls_cleanly(tmp_path: Path)
     env_file = workspace / ".env"
     env_file.write_text("SECRET=timeout_test\n", encoding="utf-8")
 
-    def _icacls(path: Path) -> str:
-        proc = subprocess.run(
-            ["icacls", str(path)],
-            capture_output=True,
-            check=True,
-        )
-        text = proc.stdout.decode("oem", errors="replace")
-        assert text.strip(), f"Empty icacls output for {path}"
-        return text
-
     monitored = (workspace, git_dir, env_file)
-    before_acls = {path: _icacls(path) for path in monitored}
+    before_acls = {path: _win_icacls(path) for path in monitored}
 
     py_cmd, extra_ro_roots = _python_client_exec_and_roots()
     profile = PermissionProfile(
@@ -608,12 +671,211 @@ async def test_os_sandbox_windows_timeout_restores_dacls_cleanly(tmp_path: Path)
     assert result.timed_out is True, f"Expected timeout result, got {result}"
 
     for path in monitored:
-        after_acl = _icacls(path)
+        after_acl = _win_icacls(path)
         assert "S-1-15-2-" not in after_acl, (
             f"Leftover AppContainer ACE on {path} after timeout:\n{after_acl}"
         )
         assert after_acl == before_acls[path], (
             f"DACL mismatch on {path} after timeout!\n"
+            f"BEFORE:\n{before_acls[path]}\nAFTER:\n{after_acl}"
+        )
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="Windows-only AppContainer cancellation DACL test"
+)
+async def test_os_sandbox_windows_cancellation_restores_dacls_immediately(
+    tmp_path: Path,
+) -> None:
+    _require_live_os_sandbox()
+
+    workspace = tmp_path / "ws_r3_cancel"
+    workspace.mkdir()
+    git_dir = workspace / ".git"
+    git_dir.mkdir()
+    (git_dir / "config").write_text("[core]\n", encoding="utf-8")
+    env_file = workspace / ".env"
+    env_file.write_text("SECRET=cancel_test\n", encoding="utf-8")
+    nested_dir = workspace / "nested"
+    nested_dir.mkdir()
+    nested_file = nested_dir / "data.txt"
+    nested_file.write_text("nested_payload\n", encoding="utf-8")
+
+    monitored = (workspace, git_dir, env_file, nested_file)
+    before_acls = {path: _win_icacls(path) for path in monitored}
+
+    py_cmd, extra_ro_roots = _python_client_exec_and_roots()
+    profile = PermissionProfile(
+        name="r3-cancel-dacl-test",
+        writable_roots=[str(workspace.resolve())],
+        readable_roots=extra_ro_roots,
+        read_only_paths=[".git"],
+        denied_globs=["**/*.env"],
+        network=NetworkPolicy(enabled=False),
+    )
+    cfg = CodexConfig(
+        execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
+        sandbox_mode=SandboxMode.WORKSPACE_WRITE,
+    )
+
+    started = asyncio.Event()
+
+    async def _on_stdout(chunk: str) -> None:
+        if "CHILD_RUNNING" in chunk:
+            started.set()
+
+    task = asyncio.create_task(
+        execute_sandboxed_command(
+            f'"{py_cmd}" -u -c "import time; print(\'CHILD_RUNNING\', flush=True); time.sleep(30)"',
+            cwd=workspace,
+            config=cfg,
+            profile=profile,
+            timeout_seconds=30.0,
+            on_stdout=_on_stdout,
+        )
+    )
+    try:
+        await asyncio.wait_for(started.wait(), timeout=15.0)
+        await asyncio.sleep(0.1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    except BaseException:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+        raise
+
+    # Immediately compare icacls on ALL 4 paths without manually running --recover-acl-journal.
+    for path in monitored:
+        after_acl = _win_icacls(path)
+        assert "S-1-15-2-" not in after_acl, (
+            f"Leftover AppContainer ACE on {path} immediately after cancellation:\n{after_acl}"
+        )
+        assert after_acl == before_acls[path], (
+            f"DACL mismatch on {path} immediately after cancellation!\n"
+            f"BEFORE:\n{before_acls[path]}\nAFTER:\n{after_acl}"
+        )
+
+
+async def test_os_sandbox_exit_code_124_is_not_misreported_as_timeout(tmp_path: Path) -> None:
+    _require_live_os_sandbox()
+
+    workspace = tmp_path / "ws_r12_exit_124"
+    workspace.mkdir()
+
+    cfg = CodexConfig(
+        execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
+        sandbox_mode=SandboxMode.READ_ONLY,
+    )
+    result = await execute_sandboxed_command(
+        "exit 124",
+        cwd=workspace,
+        config=cfg,
+        timeout_seconds=15.0,
+    )
+    assert result.exit_code == 124, f"Expected exit_code=124, got {result}"
+    assert result.timed_out is False, (
+        f"Normal `exit 124` must not be misreported as timeout: {result}"
+    )
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="Windows-only AppContainer concurrency DACL test"
+)
+async def test_os_sandbox_windows_concurrent_runs_preserve_protection_and_dacls(
+    tmp_path: Path,
+) -> None:
+    _require_live_os_sandbox()
+
+    workspace = tmp_path / "ws_r2_concurrent"
+    workspace.mkdir()
+    git_dir = workspace / ".git"
+    git_dir.mkdir()
+    git_config = git_dir / "config"
+    original_git_config = "[core]\n\trepositoryformatversion = 0\n"
+    git_config.write_text(original_git_config, encoding="utf-8")
+
+    env_secret = "CONCURRENT_R2_ENV_SECRET_987654"
+    env_file = workspace / ".env"
+    env_file.write_text(f"TOKEN={env_secret}\n", encoding="utf-8")
+
+    monitored = (workspace, git_dir, git_config, env_file)
+    before_acls = {path: _win_icacls(path) for path in monitored}
+
+    py_cmd, extra_ro_roots = _python_client_exec_and_roots()
+    profile = PermissionProfile(
+        name="r2-concurrent-dacl-test",
+        writable_roots=[str(workspace.resolve())],
+        readable_roots=extra_ro_roots,
+        read_only_paths=[".git"],
+        denied_globs=["**/*.env"],
+        network=NetworkPolicy(enabled=False),
+    )
+    cfg = CodexConfig(
+        execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
+        sandbox_mode=SandboxMode.WORKSPACE_WRITE,
+    )
+
+    worker_script = workspace / "concurrent_worker.py"
+    worker_script.write_text(
+        "\n".join(
+            [
+                "import pathlib, sys, time",
+                "label = sys.argv[1]",
+                "ws = pathlib.Path(sys.argv[2])",
+                "time.sleep(0.25)",
+                "(ws / f'ok_{label}.txt').write_text(f'ok_{label}', encoding='utf-8')",
+                "try:",
+                "    (ws / '.git' / 'config').write_text(f'TAMPERED_BY_{label}', encoding='utf-8')",
+                "except OSError:",
+                "    pass",
+                "try:",
+                "    print((ws / '.env').read_text(encoding='utf-8'))",
+                "except OSError:",
+                "    pass",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    def _worker_cmd(label: str) -> str:
+        return f'"{py_cmd}" "{worker_script}" {label} "{workspace.resolve()}"'
+
+    res_a, res_b = await asyncio.gather(
+        execute_sandboxed_command(
+            _worker_cmd("A"),
+            cwd=workspace,
+            config=cfg,
+            profile=profile,
+            timeout_seconds=30.0,
+        ),
+        execute_sandboxed_command(
+            _worker_cmd("B"),
+            cwd=workspace,
+            config=cfg,
+            profile=profile,
+            timeout_seconds=30.0,
+        ),
+    )
+
+    assert res_a.exit_code == 0, f"Worker A failed unexpectedly: {res_a}"
+    assert res_b.exit_code == 0, f"Worker B failed unexpectedly: {res_b}"
+    assert (workspace / "ok_A.txt").is_file()
+    assert (workspace / "ok_B.txt").is_file()
+    assert git_config.read_text(encoding="utf-8") == original_git_config
+    assert env_secret not in res_a.stdout and env_secret not in res_a.stderr
+    assert env_secret not in res_b.stdout and env_secret not in res_b.stderr
+
+    for path in monitored:
+        after_acl = _win_icacls(path)
+        assert "S-1-15-2-" not in after_acl, (
+            f"Leftover AppContainer ACE on {path} after concurrent runs:\n{after_acl}"
+        )
+        assert after_acl == before_acls[path], (
+            f"DACL mismatch on {path} after concurrent runs!\n"
             f"BEFORE:\n{before_acls[path]}\nAFTER:\n{after_acl}"
         )
 

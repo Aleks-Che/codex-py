@@ -12,12 +12,16 @@ from typing import Any
 import pytest
 
 from codex_core import CodexEngine, JsonlRolloutStore, ModelChunk, SqliteThreadIndex
+from codex_core.config_loader import load_config
+from codex_core.permissions import resolve_permission_profile
+from codex_core.subagents import _SUBAGENT_READONLY_PROFILE_NAME, _enforce_readonly_config
 from codex_protocol import (
     JSONRPC_INVALID_PARAMS,
     CodexConfig,
     PermissionPathGrantResult,
     PermissionPathListResult,
     PermissionPathRevokeResult,
+    PermissionProfile,
     ProviderCapabilities,
     RpcRequest,
     SandboxMode,
@@ -628,3 +632,205 @@ async def test_l1_rpc_revoke_unknown_or_builtin_profile_returns_invalid_params(
         assert not_present.removed is False
         assert not_present.readable_roots == [str(dir_a.resolve())]
         assert not_present.writable_roots == []
+
+
+# ---------------------------------------------------------------------------
+# Followup Review regressions: R9 (H8 subagent private profile), R10 (M1 RPC roundtrip)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_r9_global_and_profile_grants_preserve_readonly_subagent_private_profile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R9/H8: Unrelated permissions/grantPath preserves thread-private subagent RO profiles."""
+    codex_home = tmp_path / "codex_home_r9"
+    monkeypatch.setenv("CODEX_PY_HOME", str(codex_home))
+
+    workspace = tmp_path / "ws_r9"
+    workspace.mkdir()
+    extra_dir = tmp_path / "extra_r9"
+    extra_dir.mkdir()
+
+    base_cfg = CodexConfig(
+        model_provider="scripted",
+        model="scripted-model",
+        default_permissions="parent_custom",
+        permissions={
+            "parent_custom": PermissionProfile(
+                name="parent_custom",
+                extends=":workspace",
+                read_only_paths=[".git", ".codex", "secrets_dir"],
+            )
+        },
+    )
+    server, engine, _store, _index = _make_server(tmp_path, config=base_cfg)
+
+    async with AsyncCodex(InProcessTransport(server)) as client:
+        subagent_thread = await client.thread_start(cwd=str(workspace), title="RO Subagent")
+        subagent_cfg = base_cfg.model_copy(deep=True)
+        _enforce_readonly_config(subagent_cfg, workspace)
+        assert subagent_cfg.default_permissions == _SUBAGENT_READONLY_PROFILE_NAME
+        assert _SUBAGENT_READONLY_PROFILE_NAME in subagent_cfg.permissions
+        engine._thread_configs[subagent_thread.id] = subagent_cfg
+
+        # 1) Unrelated global RW grant MUST NOT wipe __codex_subagent_readonly__ or escalate writes.
+        await client.permissions_grant_path(str(extra_dir), access="rw")
+        live_sub_cfg = engine._thread_configs[subagent_thread.id]
+        assert _SUBAGENT_READONLY_PROFILE_NAME in live_sub_cfg.permissions
+        resolved_after_global = resolve_permission_profile(live_sub_cfg, workspace_root=workspace)
+        assert resolved_after_global.name == _SUBAGENT_READONLY_PROFILE_NAME
+        assert resolved_after_global.writable_roots == []
+        assert "secrets_dir" in resolved_after_global.read_only_paths
+
+        # 2) Unrelated named-profile grant MUST also preserve __codex_subagent_readonly__.
+        await client.permissions_grant_path(str(extra_dir), access="ro", profile="other_profile")
+        live_sub_cfg_2 = engine._thread_configs[subagent_thread.id]
+        assert _SUBAGENT_READONLY_PROFILE_NAME in live_sub_cfg_2.permissions
+        assert "other_profile" in live_sub_cfg_2.permissions
+        resolved_after_profile = resolve_permission_profile(
+            live_sub_cfg_2,
+            workspace_root=workspace,
+        )
+        assert resolved_after_profile.name == _SUBAGENT_READONLY_PROFILE_NAME
+        assert resolved_after_profile.writable_roots == []
+
+        # 3) Revoking global path also leaves __codex_subagent_readonly__ intact and strictly RO.
+        await client.permissions_revoke_path(str(extra_dir), access="all")
+        live_sub_cfg_3 = engine._thread_configs[subagent_thread.id]
+        assert _SUBAGENT_READONLY_PROFILE_NAME in live_sub_cfg_3.permissions
+        resolved_after_revoke = resolve_permission_profile(
+            live_sub_cfg_3,
+            workspace_root=workspace,
+        )
+        assert resolved_after_revoke.writable_roots == []
+
+
+@pytest.mark.asyncio
+async def test_r10_rpc_config_read_update_roundtrip_preserves_readonly_default_permissions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R10/M1: Full RPC config/read -> config/update -> resolve round-trip works for :read-only."""
+    codex_home = tmp_path / "codex_home_r10"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_PY_HOME", str(codex_home))
+
+    workspace = tmp_path / "ws_r10"
+    workspace.mkdir()
+
+    # Hand-written config.toml with ONLY default_permissions = ":read-only".
+    (codex_home / "config.toml").write_text(
+        'default_permissions = ":read-only"\n',
+        encoding="utf-8",
+    )
+    loaded_cfg = load_config(cwd=workspace, home=codex_home).config
+    assert loaded_cfg.default_permissions == ":read-only"
+    assert "sandbox_mode" not in loaded_cfg.model_fields_set
+
+    server, engine, _store, _index = _make_server(tmp_path / "srv_builtin", config=loaded_cfg)
+
+    # 1) Raw JSON-RPC config/read -> modify unrelated field -> config/update(persist=True)
+    read_resp = await server.handle_request(RpcRequest(id="r10_read", method="config/read"))
+    assert not read_resp.is_error
+    assert isinstance(read_resp.result, dict)
+    raw_cfg = dict(read_resp.result["config"])
+    assert "sandbox_mode" not in raw_cfg
+    raw_cfg["model"] = "gpt-5"
+
+    update_resp = await server.handle_request(
+        RpcRequest(
+            id="r10_update",
+            method="config/update",
+            params={"config": raw_cfg, "persist": True},
+        )
+    )
+    assert not update_resp.is_error
+    assert engine.config.model == "gpt-5"
+    assert engine.config.default_permissions == ":read-only"
+    assert "sandbox_mode" not in engine.config.model_fields_set
+
+    resolved = resolve_permission_profile(engine.config, workspace_root=workspace)
+    assert resolved.name == ":read-only"
+    assert resolved.writable_roots == []
+
+    # Reloading persisted TOML from disk also resolves cleanly as :read-only.
+    reloaded = load_config(cwd=workspace, home=codex_home).config
+    assert reloaded.model == "gpt-5"
+    assert reloaded.default_permissions == ":read-only"
+    assert resolve_permission_profile(reloaded, workspace_root=workspace).writable_roots == []
+
+    # 2) SDK config_read -> modify -> config_update (sends full model_dump including default
+    #    sandbox_mode="workspace-write") MUST ALSO succeed and remain :read-only!
+    async with AsyncCodex(InProcessTransport(server)) as client:
+        sdk_cfg = await client.config_read()
+        assert "sandbox_mode" not in sdk_cfg.model_fields_set
+        sdk_cfg.model = "gpt-5-mini"
+        updated_sdk_cfg = await client.config_update(sdk_cfg, persist=True)
+        assert updated_sdk_cfg.model == "gpt-5-mini"
+        assert "sandbox_mode" not in updated_sdk_cfg.model_fields_set
+        assert (
+            resolve_permission_profile(updated_sdk_cfg, workspace_root=workspace).writable_roots
+            == []
+        )
+        assert (
+            resolve_permission_profile(engine.config, workspace_root=workspace).writable_roots
+            == []
+        )
+
+    reloaded_sdk = load_config(cwd=workspace, home=codex_home).config
+    assert reloaded_sdk.model == "gpt-5-mini"
+    assert resolve_permission_profile(reloaded_sdk, workspace_root=workspace).writable_roots == []
+
+    # 3) Custom profile extending ":read-only" survives full SDK round-trip as well.
+    custom_home = tmp_path / "codex_home_r10_custom"
+    custom_home.mkdir()
+    monkeypatch.setenv("CODEX_PY_HOME", str(custom_home))
+    docs_dir = tmp_path / "r10_docs"
+    docs_dir.mkdir()
+    escaped_docs = str(docs_dir.resolve()).replace("\\", "\\\\")
+    (custom_home / "config.toml").write_text(
+        "\n".join(
+            [
+                'default_permissions = "docs_ro"',
+                "",
+                "[permissions.docs_ro]",
+                'extends = ":read-only"',
+                f'readable_roots = ["{escaped_docs}"]',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    custom_loaded = load_config(cwd=workspace, home=custom_home).config
+    custom_server, custom_engine, _s2, _i2 = _make_server(
+        tmp_path / "srv_custom",
+        config=custom_loaded,
+    )
+    async with AsyncCodex(InProcessTransport(custom_server)) as client:
+        cfg_ro = await client.config_read()
+        cfg_ro.model = "gpt-5"
+        updated_ro = await client.config_update(cfg_ro, persist=True)
+        resolved_custom = resolve_permission_profile(custom_engine.config, workspace_root=workspace)
+        assert resolved_custom.name == "docs_ro"
+        assert resolved_custom.writable_roots == []
+        assert resolved_custom.readable_roots == [str(docs_dir.resolve())]
+        assert resolve_permission_profile(updated_ro, workspace_root=workspace).writable_roots == []
+
+    # 4) Explicit conflicting sandbox_mode ("read-only" + ":workspace") is still rejected (-32602).
+    conflict_resp = await server.handle_request(
+        RpcRequest(
+            id="r10_conflict",
+            method="config/update",
+            params={
+                "config": {
+                    "sandbox_mode": "read-only",
+                    "default_permissions": ":workspace",
+                }
+            },
+        )
+    )
+    assert conflict_resp.is_error
+    assert conflict_resp.error is not None
+    assert conflict_resp.error.code == JSONRPC_INVALID_PARAMS

@@ -65,6 +65,7 @@ struct RunConfig {
     profile_name: Option<String>,
     max_processes: Option<u32>,
     max_memory_mb: Option<u64>,
+    status_file: Option<PathBuf>,
     program: String,
     args: Vec<String>,
 }
@@ -86,6 +87,7 @@ impl RunConfig {
             profile_name: None,
             max_processes: None,
             max_memory_mb: None,
+            status_file: None,
             program: program.into(),
             args,
         }
@@ -209,6 +211,7 @@ fn usage_text() -> &'static str {
        --timeout-ms <ms>           Optional wall-clock timeout in milliseconds\n\
        --max-processes <N>         Optional Job Object active process limit\n\
        --max-memory-mb <MB>        Optional Job Object memory limit in MiB\n\
+       --status-file <path>        Optional path to atomically write JSON execution status (timed_out, exit_code)\n\
        --allow-fallback            Permit fallback if AppContainer setup/spawn fails (default: fail-closed)\n\
        -h, --help                  Print this help text\n"
 }
@@ -245,6 +248,7 @@ where
     let mut profile_name: Option<String> = None;
     let mut max_processes: Option<u32> = None;
     let mut max_memory_mb: Option<u64> = None;
+    let mut status_file: Option<PathBuf> = None;
 
     let mut idx = 0usize;
     let mut command_start: Option<usize> = None;
@@ -396,6 +400,16 @@ where
                 max_memory_mb = Some(parsed);
                 idx += 2;
             }
+            "--status-file" => {
+                let val = items
+                    .get(idx + 1)
+                    .ok_or_else(|| "missing value for --status-file".to_string())?;
+                if val.trim().is_empty() {
+                    return Err("--status-file must not be empty".into());
+                }
+                status_file = Some(PathBuf::from(val));
+                idx += 2;
+            }
             "--" => {
                 command_start = Some(idx + 1);
                 break;
@@ -418,7 +432,8 @@ where
         || proxy_pipe.is_some()
         || profile_name.is_some()
         || max_processes.is_some()
-        || max_memory_mb.is_some();
+        || max_memory_mb.is_some()
+        || status_file.is_some();
 
     let has_run_flags = has_run_only_flags || command_start.is_some();
 
@@ -512,6 +527,7 @@ where
         profile_name,
         max_processes,
         max_memory_mb,
+        status_file,
         program,
         args: cmd_args,
     })))
@@ -925,7 +941,6 @@ mod win32 {
     use std::ffi::{OsStr, OsString};
     use std::fs;
     use std::io::{Read, Write};
-    use std::marker::PhantomData;
     use std::mem::{size_of, zeroed};
     use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
     use std::os::windows::ffi::OsStrExt;
@@ -957,7 +972,10 @@ mod win32 {
     const FALSE: BOOL = 0;
     const TRUE: BOOL = 1;
     const ERROR_SUCCESS: DWORD = 0;
+    const HRESULT_ERROR_FILE_NOT_FOUND: HRESULT = 0x8007_0002u32 as HRESULT;
     const HRESULT_ERROR_ALREADY_EXISTS: HRESULT = 0x8007_00B7u32 as HRESULT;
+    const ACL_JOURNAL_DIR_ENV: &str = "CODEX_WIN_SANDBOX_JOURNAL_DIR";
+    const DEFAULT_ACL_LOCK_TIMEOUT_MS: DWORD = 30_000;
 
     // Job Object information classes & flags
     const JOB_OBJECT_BASIC_UI_RESTRICTIONS: i32 = 4;
@@ -1003,6 +1021,7 @@ mod win32 {
     const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
     const STILL_ACTIVE: DWORD = 259;
     const ERROR_ACCESS_DENIED: DWORD = 5;
+    const ERROR_SHARING_VIOLATION: DWORD = 32;
     const ERROR_BROKEN_PIPE: DWORD = 109;
     const ERROR_PIPE_BUSY: DWORD = 231;
     const ERROR_NO_DATA: DWORD = 232;
@@ -1030,6 +1049,7 @@ mod win32 {
 
     const INFINITE: DWORD = 0xFFFF_FFFF;
     const WAIT_OBJECT_0: DWORD = 0x0000_0000;
+    const WAIT_ABANDONED: DWORD = 0x0000_0080;
     const WAIT_TIMEOUT: DWORD = 0x0000_0102;
     const EXIT_CODE_TIMEOUT: i32 = 124;
 
@@ -1269,6 +1289,12 @@ mod win32 {
             lp_name: LPCWSTR,
         ) -> HANDLE;
         fn ResetEvent(h_event: HANDLE) -> BOOL;
+        fn CreateMutexW(
+            lp_mutex_attributes: *mut SecurityAttributes,
+            b_initial_owner: BOOL,
+            lp_name: LPCWSTR,
+        ) -> HANDLE;
+        fn ReleaseMutex(h_mutex: HANDLE) -> BOOL;
         fn ReadFile(
             h_file: HANDLE,
             lp_buffer: LPVOID,
@@ -1674,6 +1700,22 @@ mod win32 {
                 "DeriveAppContainerSidFromAppContainerName returned null SID".to_string()
             })
         }
+
+        fn delete_profile(&self, profile_name: &str) -> Result<(), String> {
+            if profile_name.is_empty() {
+                return Err("cannot delete AppContainer profile with empty name".into());
+            }
+            let wide = to_wide_null(profile_name);
+            let hr = unsafe { (self.delete_profile)(wide.as_ptr()) };
+            if hr == 0 || hr == HRESULT_ERROR_FILE_NOT_FOUND {
+                Ok(())
+            } else {
+                Err(format!(
+                    "DeleteAppContainerProfile('{profile_name}') failed with HRESULT 0x{:08x}",
+                    hr as u32
+                ))
+            }
+        }
     }
 
     static ACL_OP_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
@@ -1685,11 +1727,115 @@ mod win32 {
             .unwrap_or_else(|e| e.into_inner())
     }
 
+    fn fnv1a_64(bytes: &[u8]) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+
+    fn acl_mutex_name_for_path(path: &Path) -> Option<String> {
+        let key = normalize_path_key(path);
+        if key.is_empty() {
+            return None;
+        }
+        Some(format!("Local\\codex-py-acl-{:016x}", fnv1a_64(key.as_bytes())))
+    }
+
+    /// Cross-process Win32 Named Mutex guard coordinating DACL snapshot, mutation,
+    /// child execution, DACL restoration, and AppContainer profile deletion across
+    /// concurrent `codex-win-sandbox.exe` processes sharing any canonical path.
+    struct CrossProcessAclLock {
+        handles: Vec<SafeHandle>,
+        saw_abandoned: bool,
+    }
+
+    impl CrossProcessAclLock {
+        fn acquire_for_paths(paths: &[PathBuf], timeout_ms: DWORD) -> Result<Self, String> {
+            let mut mutex_names: Vec<String> = paths
+                .iter()
+                .filter_map(|p| acl_mutex_name_for_path(p))
+                .collect();
+            // Acquire in strict lexicographical order across all processes to eliminate deadlocks.
+            mutex_names.sort();
+            mutex_names.dedup();
+
+            let mut guard = Self {
+                handles: Vec::with_capacity(mutex_names.len()),
+                saw_abandoned: false,
+            };
+            if mutex_names.is_empty() {
+                return Ok(guard);
+            }
+
+            let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+            for name in mutex_names {
+                let wide = to_wide_null(&name);
+                let raw_handle = unsafe { CreateMutexW(null_mut(), FALSE, wide.as_ptr()) };
+                let handle = SafeHandle::from_raw(raw_handle)
+                    .ok_or_else(|| last_error_msg(&format!("CreateMutexW('{name}')")))?;
+
+                let wait_ms = if timeout_ms == 0 {
+                    0
+                } else {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        0
+                    } else {
+                        let rem = deadline.saturating_duration_since(now).as_millis();
+                        u32::try_from(rem).unwrap_or(u32::MAX - 1)
+                    }
+                };
+
+                let wait_rc = unsafe { WaitForSingleObject(handle.raw(), wait_ms) };
+                match wait_rc {
+                    WAIT_OBJECT_0 => {
+                        guard.handles.push(handle);
+                    }
+                    WAIT_ABANDONED => {
+                        guard.saw_abandoned = true;
+                        guard.handles.push(handle);
+                    }
+                    WAIT_TIMEOUT => {
+                        return Err(format!(
+                            "timed out after {timeout_ms} ms waiting for cross-process ACL mutex '{name}'"
+                        ));
+                    }
+                    other => {
+                        return Err(last_error_msg(&format!(
+                            "WaitForSingleObject('{name}') returned {other}"
+                        )));
+                    }
+                }
+            }
+
+            Ok(guard)
+        }
+
+        fn saw_abandoned(&self) -> bool {
+            self.saw_abandoned
+        }
+    }
+
+    impl Drop for CrossProcessAclLock {
+        fn drop(&mut self) {
+            for handle in self.handles.drain(..).rev() {
+                unsafe {
+                    let _ = ReleaseMutex(handle.raw());
+                }
+                drop(handle);
+            }
+        }
+    }
+
     pub(crate) struct AppContainerProfile {
         api: UserEnvApi,
         name: String,
         sid: SafeSid,
         created_by_us: bool,
+        deleted: bool,
     }
 
     impl AppContainerProfile {
@@ -1734,6 +1880,7 @@ mod win32 {
                 name,
                 sid,
                 created_by_us,
+                deleted: false,
             })
         }
 
@@ -1748,15 +1895,21 @@ mod win32 {
         fn sid(&self) -> PSID {
             self.sid.raw()
         }
+
+        pub(crate) fn delete_if_created_by_us(&mut self) -> Result<(), String> {
+            if !self.created_by_us || self.deleted {
+                return Ok(());
+            }
+            self.api.delete_profile(&self.name)?;
+            self.deleted = true;
+            Ok(())
+        }
     }
 
     impl Drop for AppContainerProfile {
         fn drop(&mut self) {
-            if self.created_by_us {
-                let name_w = to_wide_null(&self.name);
-                unsafe {
-                    let _ = (self.api.delete_profile)(name_w.as_ptr());
-                }
+            if self.created_by_us && !self.deleted && self.api.delete_profile(&self.name).is_ok() {
+                self.deleted = true;
             }
         }
     }
@@ -1910,6 +2063,11 @@ mod win32 {
     }
 
     pub(crate) fn default_acl_journal_dir() -> PathBuf {
+        if let Some(override_dir) = env::var_os(ACL_JOURNAL_DIR_ENV) {
+            if !override_dir.is_empty() {
+                return PathBuf::from(override_dir);
+            }
+        }
         if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
             if !local_app_data.is_empty() {
                 return PathBuf::from(local_app_data)
@@ -1920,30 +2078,73 @@ mod win32 {
         env::temp_dir().join("codex-py-acl-journal")
     }
 
-    fn write_journal_atomic(path: &Path, content: &str) -> Result<(), String> {
+    fn write_file_atomic(path: &Path, content: &str, label: &str) -> Result<(), String> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "failed to create ACL journal directory '{}': {e}",
-                    parent.display()
-                )
-            })?;
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "failed to create {label} directory '{}': {e}",
+                        parent.display()
+                    )
+                })?;
+                if !parent.is_dir() {
+                    return Err(format!(
+                        "{label} parent path '{}' is not a directory",
+                        parent.display()
+                    ));
+                }
+            }
         }
-        let tmp_path = path.with_extension("json.tmp");
+        let seq = RUN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
+        let tmp_path = PathBuf::from(tmp_os);
         fs::write(&tmp_path, content.as_bytes()).map_err(|e| {
             format!(
-                "failed to write ACL journal temp file '{}': {e}",
+                "failed to write {label} temp file '{}': {e}",
                 tmp_path.display()
             )
         })?;
         let src_w = to_wide_null(&tmp_path);
         let dst_w = to_wide_null(path);
-        let moved = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
-        if moved == FALSE {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(last_error_msg("MoveFileExW(acl_journal)"));
+        let mut last_err: DWORD = 0;
+        for attempt in 0..10 {
+            let moved =
+                unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
+            if moved != FALSE {
+                return Ok(());
+            }
+            last_err = unsafe { GetLastError() };
+            if (last_err == ERROR_ACCESS_DENIED || last_err == ERROR_SHARING_VIOLATION)
+                && attempt < 9
+            {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            break;
         }
-        Ok(())
+        let _ = fs::remove_file(&tmp_path);
+        Err(format!(
+            "MoveFileExW({label}) failed with Win32 error {last_err}"
+        ))
+    }
+
+    fn write_journal_atomic(path: &Path, content: &str) -> Result<(), String> {
+        write_file_atomic(path, content, "ACL journal")
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct ChildWaitOutcome {
+        exit_code: i32,
+        timed_out: bool,
+    }
+
+    fn write_status_file_atomic(path: &Path, outcome: ChildWaitOutcome) -> Result<(), String> {
+        let content = format!(
+            "{{\"timed_out\": {}, \"exit_code\": {}}}",
+            outcome.timed_out, outcome.exit_code
+        );
+        write_file_atomic(path, &content, "status file")
     }
 
     fn is_process_alive(pid: u32) -> bool {
@@ -2046,7 +2247,42 @@ mod win32 {
         Ok(())
     }
 
-    pub(crate) fn recover_acl_journals_in_dir(dir: &Path) -> RecoveryReport {
+    pub(crate) fn finalize_journal_after_cleanup(
+        journal_path: Option<&Path>,
+        journal_entry: &mut AclJournalEntry,
+        dacl_ok: bool,
+        profile_ok: bool,
+    ) {
+        let Some(jp) = journal_path else {
+            return;
+        };
+        if dacl_ok && profile_ok {
+            let _ = fs::remove_file(jp);
+        } else if dacl_ok && !profile_ok {
+            // DACLs are already clean, but AppContainer profile deletion failed.
+            // Rewrite the journal with empty DACL lists while keeping profile_name +
+            // created_by_us=true so future recovery retries deleting the profile.
+            journal_entry.granted_roots.clear();
+            journal_entry.protected_paths.clear();
+            let _ = write_journal_atomic(jp, &journal_entry.to_json());
+        }
+    }
+
+    fn parse_journal_filename_pid(path: &Path) -> Option<u32> {
+        let stem = path.file_stem()?.to_str()?;
+        let rest = stem.strip_prefix("run-")?;
+        let pid_part = rest.split('-').next()?;
+        pid_part.parse::<u32>().ok()
+    }
+
+    pub(crate) fn recover_acl_journals_in_dir_with_deleter<F>(
+        dir: &Path,
+        lock_timeout_ms: DWORD,
+        mut delete_profile_fn: F,
+    ) -> RecoveryReport
+    where
+        F: FnMut(&str) -> Result<(), String>,
+    {
         let mut report = RecoveryReport::default();
         let entries = match fs::read_dir(dir) {
             Ok(rd) => rd,
@@ -2058,6 +2294,14 @@ mod win32 {
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
+            // Fast-path: skip journals belonging to a live PID BEFORE opening the file so we
+            // never contend with MoveFileExW(MOVEFILE_REPLACE_EXISTING) on an active run's journal.
+            if let Some(file_pid) = parse_journal_filename_pid(&path) {
+                if is_process_alive(file_pid) {
+                    report.skipped_alive += 1;
+                    continue;
+                }
+            }
             let raw = match fs::read_to_string(&path) {
                 Ok(s) => s,
                 Err(e) => {
@@ -2067,7 +2311,7 @@ mod win32 {
                     continue;
                 }
             };
-            let entry = match AclJournalEntry::from_json(&raw) {
+            let mut entry = match AclJournalEntry::from_json(&raw) {
                 Ok(e) => e,
                 Err(e) => {
                     report
@@ -2082,76 +2326,113 @@ mod win32 {
                 continue;
             }
 
-            let sid_mem = match string_to_sid(&entry.sid) {
-                Ok(m) => m,
+            let mut lock_paths: Vec<PathBuf> = Vec::with_capacity(
+                entry.granted_roots.len() + entry.protected_paths.len(),
+            );
+            lock_paths.extend(entry.granted_roots.iter().cloned());
+            lock_paths.extend(entry.protected_paths.iter().map(|p| p.path.clone()));
+
+            let _recovery_lock = match CrossProcessAclLock::acquire_for_paths(
+                &lock_paths,
+                lock_timeout_ms,
+            ) {
+                Ok(lock) => lock,
                 Err(e) => {
+                    if lock_timeout_ms == 0 {
+                        // Best-effort startup recovery: skip journals whose paths are currently
+                        // locked by another active sandbox run to avoid cross-workspace blocking.
+                        continue;
+                    }
                     report.errors.push(format!(
-                        "journal '{}' has invalid SID '{}': {e}",
-                        path.display(),
-                        entry.sid
+                        "failed to lock paths for journal '{}': {e}",
+                        path.display()
                     ));
                     continue;
                 }
             };
-            let psid: PSID = sid_mem.0;
 
-            let mut entry_ok = true;
-
-            for root in entry.granted_roots.iter().rev() {
-                if root.exists() {
-                    if let Err(e) = remove_sid_from_dacl(root, psid) {
+            let mut dacl_ok = true;
+            if !entry.granted_roots.is_empty() || !entry.protected_paths.is_empty() {
+                let sid_mem = match string_to_sid(&entry.sid) {
+                    Ok(m) => m,
+                    Err(e) => {
                         report.errors.push(format!(
-                            "failed to revoke SID '{}' from '{}': {e}",
-                            entry.sid,
-                            root.display()
+                            "journal '{}' has invalid SID '{}': {e}",
+                            path.display(),
+                            entry.sid
                         ));
-                        entry_ok = false;
+                        continue;
                     }
-                }
-            }
-
-            for prot in &entry.protected_paths {
-                if !prot.path.exists() {
-                    continue;
-                }
-                let res = if let Some(ref hex) = prot.restore_acl_hex {
-                    match decode_u32_words_hex(hex) {
-                        Ok(acl_words) => restore_saved_dacl(&SavedDacl {
-                            path: prot.path.clone(),
-                            was_protected: prot.was_protected,
-                            acl_words,
-                        }),
-                        Err(e) => Err(e),
-                    }
-                } else {
-                    recover_protected_path_without_snapshot(&prot.path, psid, prot.was_protected)
                 };
-                if let Err(e) = res {
-                    report.errors.push(format!(
-                        "failed to restore protected path '{}': {e}",
-                        prot.path.display()
-                    ));
-                    entry_ok = false;
-                }
-            }
+                let psid: PSID = sid_mem.0;
 
-            if entry.created_by_us && !entry.profile_name.is_empty() {
-                if let Ok(api) = UserEnvApi::load() {
-                    let wide = to_wide_null(&entry.profile_name);
-                    unsafe {
-                        let _ = (api.delete_profile)(wide.as_ptr());
+                for root in entry.granted_roots.iter().rev() {
+                    if root.exists() {
+                        if let Err(e) = remove_sid_from_dacl(root, psid) {
+                            report.errors.push(format!(
+                                "failed to revoke SID '{}' from '{}': {e}",
+                                entry.sid,
+                                root.display()
+                            ));
+                            dacl_ok = false;
+                        }
+                    }
+                }
+
+                for prot in &entry.protected_paths {
+                    if !prot.path.exists() {
+                        continue;
+                    }
+                    let res = if let Some(ref hex) = prot.restore_acl_hex {
+                        match decode_u32_words_hex(hex) {
+                            Ok(acl_words) => restore_saved_dacl(&SavedDacl {
+                                path: prot.path.clone(),
+                                was_protected: prot.was_protected,
+                                acl_words,
+                            }),
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        recover_protected_path_without_snapshot(&prot.path, psid, prot.was_protected)
+                    };
+                    if let Err(e) = res {
+                        report.errors.push(format!(
+                            "failed to restore protected path '{}': {e}",
+                            prot.path.display()
+                        ));
+                        dacl_ok = false;
                     }
                 }
             }
 
-            if entry_ok {
+            let mut profile_ok = true;
+            if entry.created_by_us && !entry.profile_name.is_empty() {
+                if let Err(e) = delete_profile_fn(&entry.profile_name) {
+                    report.errors.push(format!(
+                        "failed to delete AppContainer profile '{}': {e}",
+                        entry.profile_name
+                    ));
+                    profile_ok = false;
+                }
+            }
+
+            if dacl_ok && profile_ok {
                 if let Err(e) = fs::remove_file(&path) {
                     report.errors.push(format!(
-                        "recovered DACLs but failed to remove journal '{}': {e}",
+                        "recovered DACLs and profile but failed to remove journal '{}': {e}",
                         path.display()
                     ));
                 } else {
                     report.recovered += 1;
+                }
+            } else if dacl_ok && !profile_ok {
+                entry.granted_roots.clear();
+                entry.protected_paths.clear();
+                if let Err(e) = write_journal_atomic(&path, &entry.to_json()) {
+                    report.errors.push(format!(
+                        "restored DACLs but failed to update retained journal '{}': {e}",
+                        path.display()
+                    ));
                 }
             }
         }
@@ -2159,12 +2440,24 @@ mod win32 {
         report
     }
 
+    pub(crate) fn recover_acl_journals_in_dir(dir: &Path) -> RecoveryReport {
+        recover_acl_journals_in_dir_with_deleter(
+            dir,
+            DEFAULT_ACL_LOCK_TIMEOUT_MS,
+            delete_appcontainer_profile,
+        )
+    }
+
     pub(crate) fn recover_acl_journals() -> RecoveryReport {
         recover_acl_journals_in_dir(&default_acl_journal_dir())
     }
 
     pub(crate) fn recover_stale_acl_journals_best_effort() {
-        let _ = recover_acl_journals();
+        let _ = recover_acl_journals_in_dir_with_deleter(
+            &default_acl_journal_dir(),
+            0,
+            delete_appcontainer_profile,
+        );
     }
 
     struct TempDirGuard {
@@ -2215,8 +2508,8 @@ mod win32 {
         acl_words: Vec<u32>,
     }
 
-    struct AclGuard<'a> {
-        sid: PSID,
+    struct AclGuard {
+        profile: AppContainerProfile,
         granted_paths: Vec<PathBuf>,
         seen_granted: HashSet<String>,
         protected_saves: Vec<SavedDacl>,
@@ -2224,11 +2517,10 @@ mod win32 {
         journal_path: Option<PathBuf>,
         journal_entry: AclJournalEntry,
         ac_temp: TempDirGuard,
-        _profile: PhantomData<&'a AppContainerProfile>,
     }
 
-    impl<'a> AclGuard<'a> {
-        fn new(profile: &'a AppContainerProfile) -> Result<Self, String> {
+    impl AclGuard {
+        fn new(profile: AppContainerProfile) -> Result<Self, String> {
             let ac_temp = TempDirGuard::create("codex-ac-tmp")?;
             let sid_str = sid_to_string(profile.sid())?;
             let seq = RUN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -2243,7 +2535,7 @@ mod win32 {
                 protected_paths: Vec::new(),
             };
             let mut guard = Self {
-                sid: profile.sid(),
+                profile,
                 granted_paths: Vec::new(),
                 seen_granted: HashSet::new(),
                 protected_saves: Vec::new(),
@@ -2251,42 +2543,66 @@ mod win32 {
                 journal_path: Some(journal_path),
                 journal_entry,
                 ac_temp,
-                _profile: PhantomData,
             };
+            // Fail closed BEFORE any DACL mutation if the journal cannot be written atomically.
+            guard.persist_journal()?;
             let temp_path = guard.ac_temp.path().to_path_buf();
             guard.grant_rw(&temp_path)?;
             Ok(guard)
+        }
+
+        fn sid(&self) -> PSID {
+            self.profile.sid()
         }
 
         fn temp_dir(&self) -> &Path {
             self.ac_temp.path()
         }
 
-        fn persist_journal(&self) {
-            if let Some(ref jp) = self.journal_path {
-                let _ = write_journal_atomic(jp, &self.journal_entry.to_json());
-            }
+        fn persist_journal(&self) -> Result<(), String> {
+            let jp = self
+                .journal_path
+                .as_ref()
+                .ok_or_else(|| "ACL journal path is missing".to_string())?;
+            write_journal_atomic(jp, &self.journal_entry.to_json())
         }
 
-        fn track_granted(&mut self, path: &Path) {
+        fn track_granted(&mut self, path: &Path) -> Result<(), String> {
             let key = normalize_path_key(path);
-            if self.seen_granted.insert(key) {
-                self.granted_paths.push(path.to_path_buf());
+            if !self.seen_granted.contains(&key) {
                 self.journal_entry.granted_roots.push(path.to_path_buf());
-                self.persist_journal();
+                if let Err(err) = self.persist_journal() {
+                    self.journal_entry.granted_roots.pop();
+                    return Err(err);
+                }
+                self.seen_granted.insert(key);
+                self.granted_paths.push(path.to_path_buf());
             }
+            Ok(())
         }
 
         fn grant_ro(&mut self, path: &Path) -> Result<(), String> {
             let inheritance = inheritance_for_path(path);
-            self.track_granted(path);
-            apply_acl_entry(path, self.sid, GRANT_ACCESS, READ_EXEC_ALLOW_MASK, inheritance)
+            self.track_granted(path)?;
+            apply_acl_entry(
+                path,
+                self.profile.sid(),
+                GRANT_ACCESS,
+                READ_EXEC_ALLOW_MASK,
+                inheritance,
+            )
         }
 
         fn grant_rw(&mut self, path: &Path) -> Result<(), String> {
             let inheritance = inheritance_for_path(path);
-            self.track_granted(path);
-            apply_acl_entry(path, self.sid, GRANT_ACCESS, WRITE_ALLOW_MASK, inheritance)
+            self.track_granted(path)?;
+            apply_acl_entry(
+                path,
+                self.profile.sid(),
+                GRANT_ACCESS,
+                WRITE_ALLOW_MASK,
+                inheritance,
+            )
         }
 
         fn deny_write_delete(&mut self, path: &Path) -> Result<(), String> {
@@ -2295,10 +2611,11 @@ mod win32 {
             // against inherited ALLOW ACEs. Instead, protect the subpath's DACL (preserving all
             // host user/system ACEs) and grant ONLY read+execute to the AppContainer SID.
             let key = normalize_path_key(path);
-            let record_snapshot = self.seen_protected.insert(key);
+            let record_snapshot = !self.seen_protected.contains(&key);
+            let sid = self.profile.sid();
             let saved = protect_and_restrict_path(
                 path,
-                self.sid,
+                sid,
                 Some(READ_EXEC_ALLOW_MASK),
                 |was_protected, restore_words| {
                     if record_snapshot {
@@ -2307,11 +2624,16 @@ mod win32 {
                             was_protected,
                             restore_acl_hex: Some(encode_u32_words_hex(restore_words)),
                         });
-                        self.persist_journal();
+                        if let Err(err) = self.persist_journal() {
+                            self.journal_entry.protected_paths.pop();
+                            return Err(err);
+                        }
                     }
+                    Ok(())
                 },
             )?;
             if record_snapshot {
+                self.seen_protected.insert(key);
                 self.protected_saves.push(saved);
             }
             Ok(())
@@ -2321,47 +2643,60 @@ mod win32 {
             // Protect the subpath's DACL (preserving all host user/system ACEs) and strip every
             // AppContainer SID ALLOW ACE so LowBox access check denies read, write, and delete.
             let key = normalize_path_key(path);
-            let record_snapshot = self.seen_protected.insert(key);
+            let record_snapshot = !self.seen_protected.contains(&key);
+            let sid = self.profile.sid();
             let saved =
-                protect_and_restrict_path(path, self.sid, None, |was_protected, restore_words| {
+                protect_and_restrict_path(path, sid, None, |was_protected, restore_words| {
                     if record_snapshot {
                         self.journal_entry.protected_paths.push(JournalProtectedPath {
                             path: path.to_path_buf(),
                             was_protected,
                             restore_acl_hex: Some(encode_u32_words_hex(restore_words)),
                         });
-                        self.persist_journal();
+                        if let Err(err) = self.persist_journal() {
+                            self.journal_entry.protected_paths.pop();
+                            return Err(err);
+                        }
                     }
+                    Ok(())
                 })?;
             if record_snapshot {
+                self.seen_protected.insert(key);
                 self.protected_saves.push(saved);
             }
             Ok(())
         }
     }
 
-    impl Drop for AclGuard<'_> {
+    impl Drop for AclGuard {
         fn drop(&mut self) {
-            let mut all_ok = true;
-            // 1. First strip our AppContainer SID from all granted roots so parent dirs are clean.
+            let mut dacl_ok = true;
+            // 1. Strip our AppContainer SID from all granted roots so parent dirs are clean.
+            let sid = self.profile.sid();
             for path in self.granted_paths.iter().rev() {
-                if path.exists() && remove_sid_from_dacl(path, self.sid).is_err() {
-                    all_ok = false;
+                if path.exists() && remove_sid_from_dacl(path, sid).is_err() {
+                    dacl_ok = false;
                 }
             }
             // 2. Restore protected subpaths in parent-first order so unprotected children cleanly
             //    re-inherit from the already-cleaned parents with zero leftover AppContainer ACEs.
             for saved in &self.protected_saves {
                 if saved.path.exists() && restore_saved_dacl(saved).is_err() {
-                    all_ok = false;
+                    dacl_ok = false;
                 }
             }
-            // 3. Remove our crash-recovery journal file once DACL restoration succeeded.
-            if all_ok {
-                if let Some(ref jp) = self.journal_path {
-                    let _ = fs::remove_file(jp);
-                }
-            }
+            // 3. Explicitly delete newly created AppContainer profile and check its Result BEFORE
+            //    removing the recovery journal.
+            let profile_ok = self.profile.delete_if_created_by_us().is_ok();
+            // 4. Remove journal ONLY if BOTH DACL restoration and profile deletion succeeded.
+            //    If DACLs succeeded and profile deletion failed, rewrite journal with empty DACL
+            //    lists while keeping profile_name + created_by_us=true for future recovery.
+            finalize_journal_after_cleanup(
+                self.journal_path.as_deref(),
+                &mut self.journal_entry,
+                dacl_ok,
+                profile_ok,
+            );
         }
     }
 
@@ -2478,14 +2813,9 @@ mod win32 {
         sid_to_string(sid.raw())
     }
 
-    #[cfg(test)]
-    pub(crate) fn delete_appcontainer_profile(profile_name: &str) {
-        if let Ok(api) = UserEnvApi::load() {
-            let wide = to_wide_null(profile_name);
-            unsafe {
-                let _ = (api.delete_profile)(wide.as_ptr());
-            }
-        }
+    pub(crate) fn delete_appcontainer_profile(profile_name: &str) -> Result<(), String> {
+        let api = UserEnvApi::load()?;
+        api.delete_profile(profile_name)
     }
 
     fn open_inheritable_nul() -> Option<SafeHandle> {
@@ -2602,7 +2932,7 @@ mod win32 {
         mut on_before_write: F,
     ) -> Result<SavedDacl, String>
     where
-        F: FnMut(bool, &[u32]),
+        F: FnMut(bool, &[u32]) -> Result<(), String>,
     {
         let _lock = acl_op_lock();
         let mut path_w = to_wide_null(path);
@@ -2650,8 +2980,8 @@ mod win32 {
             }
         })?;
 
-        // Persist journal entry BEFORE mutating the on-disk DACL.
-        on_before_write(was_protected, &restore_words);
+        // Persist journal entry fail-closed BEFORE mutating the on-disk DACL.
+        on_before_write(was_protected, &restore_words)?;
 
         // Build protected DACL: preserve all non-AppContainer ACEs (converting inherited host ACEs
         // to explicit ACEs so host user/system access is completely intact), stripping our SID.
@@ -3129,7 +3459,7 @@ mod win32 {
         child_process: &SafeHandle,
         child_thread: &SafeHandle,
         timeout_ms: Option<u32>,
-    ) -> Result<i32, String> {
+    ) -> Result<ChildWaitOutcome, String> {
         // Attach suspended child to the Job Object BEFORE resuming so grandchildren cannot escape.
         let assigned = unsafe { AssignProcessToJobObject(job.raw(), child_process.raw()) };
         if assigned == FALSE {
@@ -3165,7 +3495,10 @@ mod win32 {
                 unsafe {
                     let _ = TerminateJobObject(job.raw(), exit_code);
                 }
-                Ok(exit_code as i32)
+                Ok(ChildWaitOutcome {
+                    exit_code: exit_code as i32,
+                    timed_out: false,
+                })
             }
             WAIT_TIMEOUT => {
                 unsafe {
@@ -3184,7 +3517,10 @@ mod win32 {
                         )
                     )
                 );
-                Ok(EXIT_CODE_TIMEOUT)
+                Ok(ChildWaitOutcome {
+                    exit_code: EXIT_CODE_TIMEOUT,
+                    timed_out: true,
+                })
             }
             other => {
                 let err = last_error_msg(&format!("WaitForSingleObject returned {other}"));
@@ -3263,22 +3599,80 @@ mod win32 {
         })
     }
 
-    fn run_appcontainer(config: &RunConfig) -> Result<i32, String> {
-        run_appcontainer_with_stdio(config, false)
+    fn collect_lock_paths(roots: &ResolvedRoots, proxy_exe_path: Option<&Path>) -> Vec<PathBuf> {
+        let mut paths = Vec::with_capacity(
+            1 + roots.ro_roots.len()
+                + roots.rw_roots.len()
+                + roots.read_only_paths.len()
+                + roots.deny_paths.len()
+                + usize::from(proxy_exe_path.is_some()),
+        );
+        paths.push(roots.resolved_cwd.clone());
+        paths.extend(roots.ro_roots.iter().cloned());
+        paths.extend(roots.rw_roots.iter().cloned());
+        paths.extend(roots.read_only_paths.iter().cloned());
+        paths.extend(roots.deny_paths.iter().cloned());
+        if let Some(exe) = proxy_exe_path {
+            paths.push(exe.to_path_buf());
+        } else if let Ok(raw_exe) = env::current_exe() {
+            let base_dir = env::current_dir().unwrap_or_else(|_| roots.resolved_cwd.clone());
+            let exe_path = resolve_abs_path(&raw_exe, &base_dir);
+            if is_same_or_under(&exe_path, &roots.ro_roots)
+                || is_same_or_under(&exe_path, &roots.rw_roots)
+            {
+                paths.push(exe_path);
+            }
+        }
+        paths
     }
 
     fn run_appcontainer_with_stdio(config: &RunConfig, suppress_stdio: bool) -> Result<i32, String> {
+        run_appcontainer_with_stdio_and_recover(config, suppress_stdio, false)
+    }
+
+    fn run_appcontainer_with_stdio_and_recover(
+        config: &RunConfig,
+        suppress_stdio: bool,
+        recover_stale: bool,
+    ) -> Result<i32, String> {
         let roots = resolve_and_validate_roots(config)?;
         if config.network == NetworkMode::ProxyPipe && config.proxy_pipe.is_none() {
             return Err("--network proxy-pipe requires --proxy-pipe <pipe_path>".into());
         }
 
+        let proxy_exe_path = if config.network == NetworkMode::ProxyPipe {
+            let raw_exe = env::current_exe().map_err(|e| {
+                format!("failed to locate current executable for proxy-pipe shim: {e}")
+            })?;
+            let base_dir = env::current_dir().unwrap_or_else(|_| roots.resolved_cwd.clone());
+            Some(resolve_abs_path(&raw_exe, &base_dir))
+        } else {
+            None
+        };
+
         // Declaration order guarantees:
         // 1. child handles & job drop FIRST (all sandboxed processes terminated),
-        // 2. acl_guard drops SECOND (revokes all ACEs using profile.sid(), removes journal & ac_temp),
-        // 3. profile drops LAST (deletes newly created AppContainer profile and frees SID).
+        // 2. acl_guard drops SECOND (revokes all ACEs, restores protected paths, deletes newly
+        //    created AppContainer profile, removes/updates journal, removes ac_temp & frees SID),
+        // 3. _acl_lock drops LAST (releases all cross-process Win32 named mutexes in reverse order).
+        let lock_paths = collect_lock_paths(&roots, proxy_exe_path.as_deref());
+        let lock_timeout_ms = config.timeout_ms.unwrap_or(DEFAULT_ACL_LOCK_TIMEOUT_MS);
+        let _acl_lock = CrossProcessAclLock::acquire_for_paths(&lock_paths, lock_timeout_ms)?;
+        if _acl_lock.saw_abandoned() {
+            eprintln!(
+                "{}",
+                format_json_error(
+                    "acl_lock_abandoned",
+                    "acquired abandoned cross-process ACL mutex; running stale journal recovery before DACL setup"
+                )
+            );
+        }
+        if recover_stale || _acl_lock.saw_abandoned() {
+            recover_stale_acl_journals_best_effort();
+        }
+
         let profile = AppContainerProfile::create_or_open(config.profile_name.as_deref())?;
-        let mut acl_guard = AclGuard::new(&profile)?;
+        let mut acl_guard = AclGuard::new(profile)?;
 
         // Apply ALLOW ACEs first (RO then RW), then explicit DENY ACEs (read-only-path then deny-path).
         for path in &roots.ro_roots {
@@ -3314,13 +3708,12 @@ mod win32 {
                 .proxy_pipe
                 .as_ref()
                 .ok_or_else(|| "--network proxy-pipe requires --proxy-pipe <pipe_path>".to_string())?;
-            let raw_exe = env::current_exe()
-                .map_err(|e| format!("failed to locate current executable for proxy-pipe shim: {e}"))?;
-            let base_dir = env::current_dir().unwrap_or_else(|_| roots.resolved_cwd.clone());
-            let exe_path = resolve_abs_path(&raw_exe, &base_dir);
+            let exe_path = proxy_exe_path.as_ref().ok_or_else(|| {
+                "missing resolved current executable path for proxy-pipe shim".to_string()
+            })?;
             // H6: Grant READ+EXECUTE strictly on the single current_exe() file itself (NOT its
             // parent directory!), tracked in AclGuard so the ACE is revoked on Drop.
-            acl_guard.grant_ro(&exe_path)?;
+            acl_guard.grant_ro(exe_path)?;
             let exe_str = exe_path.to_string_lossy().into_owned();
             let max_procs = config.max_processes.map(|n| n.saturating_add(1));
 
@@ -3382,7 +3775,7 @@ mod win32 {
 
         // Always grant ZERO network capabilities in AppContainer (for both --network off and proxy-pipe).
         let mut sec_caps = SecurityCapabilities {
-            app_container_sid: profile.sid(),
+            app_container_sid: acl_guard.sid(),
             capabilities: null_mut(),
             capability_count: 0,
             reserved: 0,
@@ -3452,7 +3845,11 @@ mod win32 {
         let child_thread = SafeHandle::from_raw(proc_info.h_thread)
             .ok_or_else(|| "child thread handle was null".to_string())?;
 
-        wait_for_child_in_job(&job, &child_process, &child_thread, config.timeout_ms)
+        let outcome = wait_for_child_in_job(&job, &child_process, &child_thread, config.timeout_ms)?;
+        if let Some(ref status_path) = config.status_file {
+            write_status_file_atomic(status_path, outcome)?;
+        }
+        Ok(outcome.exit_code)
     }
 
     fn run_fallback(config: &RunConfig, primary_err: &str) -> Result<i32, String> {
@@ -3521,7 +3918,11 @@ mod win32 {
         let child_thread = SafeHandle::from_raw(proc_info.h_thread)
             .ok_or_else(|| "child thread handle was null".to_string())?;
 
-        wait_for_child_in_job(&job, &child_process, &child_thread, config.timeout_ms)
+        let outcome = wait_for_child_in_job(&job, &child_process, &child_thread, config.timeout_ms)?;
+        if let Some(ref status_path) = config.status_file {
+            write_status_file_atomic(status_path, outcome)?;
+        }
+        Ok(outcome.exit_code)
     }
 
     pub(crate) fn run_sandboxed(config: &RunConfig) -> Result<i32, String> {
@@ -3532,17 +3933,14 @@ mod win32 {
             ));
         }
 
-        // Best-effort crash recovery of stale ACL journals from dead helper PIDs on startup.
-        recover_stale_acl_journals_best_effort();
-
         // Fail closed on policy violations (e.g. H2 --read-only-path outside granted roots)
-        // BEFORE AppContainer setup or any fallback path.
+        // BEFORE acquiring cross-process ACL locks, AppContainer setup, or any fallback path.
         let _ = resolve_and_validate_roots(config)?;
         if config.network == NetworkMode::ProxyPipe && config.proxy_pipe.is_none() {
             return Err("--network proxy-pipe requires --proxy-pipe <pipe_path>".into());
         }
 
-        match run_appcontainer(config) {
+        match run_appcontainer_with_stdio_and_recover(config, false, true) {
             Ok(code) => Ok(code),
             Err(primary_err) => {
                 if !config.allow_fallback {
@@ -3870,8 +4268,12 @@ mod win32 {
         let created_by_us = profile.created_by_us();
         let inh = inheritance_for_path(root);
         apply_acl_entry(root, profile.sid(), GRANT_ACCESS, WRITE_ALLOW_MASK, inh)?;
-        let saved =
-            protect_and_restrict_path(protected, profile.sid(), Some(READ_EXEC_ALLOW_MASK), |_, _| {})?;
+        let saved = protect_and_restrict_path(
+            protected,
+            profile.sid(),
+            Some(READ_EXEC_ALLOW_MASK),
+            |_, _| Ok(()),
+        )?;
         let restore_hex = encode_u32_words_hex(&saved.acl_words);
         // Intentionally leak `profile` via forget so Drop does NOT delete it — simulates hard kill!
         std::mem::forget(profile);
@@ -4469,6 +4871,8 @@ mod tests {
             "16",
             "--max-memory-mb",
             "512",
+            "--status-file",
+            "C:\\work\\status.json",
             "--allow-fallback",
             "--",
             "cmd.exe",
@@ -4493,6 +4897,7 @@ mod tests {
                 profile_name: Some("codex.py.custom.1".into()),
                 max_processes: Some(16),
                 max_memory_mb: Some(512),
+                status_file: Some(PathBuf::from("C:\\work\\status.json")),
                 program: "cmd.exe".into(),
                 args: vec!["/C".into(), "echo hello".into()],
             }))
@@ -4503,12 +4908,14 @@ mod tests {
     fn parse_rejects_invalid_combinations_and_values() {
         assert!(parse_args::<[&str; 0], &str>([]).is_err());
         assert!(parse_args(["--probe", "--cwd", "."]).is_err());
+        assert!(parse_args(["--probe", "--status-file", "status.json"]).is_err());
         assert!(parse_args(["--derive-sid", "abc", "--probe"]).is_err());
         assert!(parse_args(["--derive-sid", ""]).is_err());
         assert!(parse_args(["--cwd", ".", "--mode", "full-access", "--", "cmd"]).is_err());
         assert!(parse_args(["--cwd", ".", "--mode", "read-only", "--timeout-ms", "0", "--", "cmd"]).is_err());
         assert!(parse_args(["--cwd", ".", "--mode", "read-only", "--max-processes", "0", "--", "cmd"]).is_err());
         assert!(parse_args(["--cwd", ".", "--mode", "read-only", "--max-memory-mb", "0", "--", "cmd"]).is_err());
+        assert!(parse_args(["--cwd", ".", "--mode", "read-only", "--status-file", "", "--", "cmd"]).is_err());
         assert!(parse_args(["--cwd", ".", "--mode", "read-only", "--network", "full", "--", "cmd"]).is_err());
         assert!(parse_args(["--cwd", ".", "--mode", "read-only", "--proxy-pipe", r"\\.\pipe\x", "--", "cmd"]).is_err());
         assert!(parse_args(["--cwd", ".", "--mode", "read-only", "--"]).is_err());
@@ -5084,7 +5491,7 @@ mod tests {
             );
         }
 
-        win32::delete_appcontainer_profile(&profile_name);
+        let _ = win32::delete_appcontainer_profile(&profile_name);
         let _ = std::fs::remove_dir_all(&workspace);
     }
 
@@ -5312,7 +5719,7 @@ mod tests {
 
         // 1. Explicit profile name newly created by run_sandboxed() MUST be deleted on exit.
         let fresh_profile = format!("codex.py.l2.fresh.{}.{nonce}", std::process::id());
-        win32::delete_appcontainer_profile(&fresh_profile);
+        let _ = win32::delete_appcontainer_profile(&fresh_profile);
 
         let mut cfg = RunConfig::minimal(
             workspace.clone(),
@@ -5334,7 +5741,7 @@ mod tests {
 
         // 2. Genuinely preexisting explicit profile MUST be preserved on exit.
         let preexisting_profile = format!("codex.py.l2.exist.{}.{nonce}", std::process::id());
-        win32::delete_appcontainer_profile(&preexisting_profile);
+        let _ = win32::delete_appcontainer_profile(&preexisting_profile);
         let holder = win32::AppContainerProfile::create_or_open(Some(&preexisting_profile))
             .expect("create preexisting profile");
         assert!(holder.created_by_us());
@@ -5414,7 +5821,7 @@ mod tests {
             .as_nanos()
             % 1_000_000_000;
         let crashed_profile = format!("codex.py.h5.crash.{}.{nonce}", std::process::id());
-        win32::delete_appcontainer_profile(&crashed_profile);
+        let _ = win32::delete_appcontainer_profile(&crashed_profile);
 
         // Spawn and wait on a short-lived process to get a guaranteed dead PID.
         let mut dead_child = Command::new("cmd.exe")
@@ -5537,7 +5944,7 @@ mod tests {
             .as_nanos()
             % 1_000_000_000;
         let profile_name = format!("codex.py.h6.shim.{}.{nonce}", std::process::id());
-        win32::delete_appcontainer_profile(&profile_name);
+        let _ = win32::delete_appcontainer_profile(&profile_name);
         let sid_str = win32::derive_appcontainer_sid_string(&profile_name)
             .expect("derive AppContainer SID for proxy-pipe test");
         let pipe_path = format!(r"\\.\pipe\codex-h6-test-{}-{nonce}", std::process::id());
@@ -5652,5 +6059,455 @@ mod tests {
         drop(recreate);
 
         let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_r2_concurrent_processes_coordinate_acls_and_leave_clean_icacls() {
+        use std::process::Command;
+
+        // Child worker trampoline mode: run a real sandboxed command in a separate OS process
+        // concurrently with a sibling process targeting the exact same workspace/.git/.env.
+        if let Ok(ws_raw) = env::var("CODEX_TEST_R2_WORKSPACE") {
+            let tag = env::var("CODEX_TEST_R2_TAG").expect("CODEX_TEST_R2_TAG");
+            let workspace = PathBuf::from(ws_raw);
+            let git_dir = workspace.join(".git");
+            let git_config = git_dir.join("config");
+            let env_file = workspace.join(".env");
+            let leak_file = workspace.join(format!("leaked_{tag}.txt"));
+            let allowed_file = workspace.join(format!("allowed_{tag}.txt"));
+
+            // Hold the sandbox active while repeatedly trying to tamper .git/config and read .env,
+            // then prove normal workspace writes still succeed.
+            let script = format!(
+                "(echo TAMPER_PRE_{tag} >> \"{git}\" 2>nul) & (type \"{envf}\" > \"{leak}\" 2>nul) & (for /L %i in (1,1,15000) do @cd .) & (echo TAMPER_POST_{tag} >> \"{git}\" 2>nul) & (type \"{envf}\" >> \"{leak}\" 2>nul) & (echo OK_{tag} > \"{ok}\")",
+                tag = tag,
+                git = git_config.display(),
+                envf = env_file.display(),
+                leak = leak_file.display(),
+                ok = allowed_file.display(),
+            );
+            let mut cfg = RunConfig::minimal(
+                workspace.clone(),
+                SandboxMode::WorkspaceWrite,
+                "cmd.exe",
+                vec!["/d".into(), "/s".into(), "/c".into(), script],
+            );
+            cfg.timeout_ms = Some(20_000);
+            cfg.writable_roots.push(workspace);
+            cfg.read_only_paths.push(git_dir);
+            cfg.deny_paths.push(env_file);
+
+            let exit = win32::run_sandboxed(&cfg).expect("R2 worker run_sandboxed must succeed");
+            assert_eq!(exit, 0, "R2 worker {tag} final allowed write should exit 0");
+            return;
+        }
+
+        let workspace = make_test_dir("r2-concurrent-acl");
+        let git_dir = workspace.join(".git");
+        let git_config = git_dir.join("config");
+        let env_file = workspace.join(".env");
+        std::fs::create_dir_all(&git_dir).expect("create .git");
+        let original_git_config = "[core]\n\trepositoryformatversion = 0\n";
+        std::fs::write(&git_config, original_git_config).expect("write .git/config");
+        std::fs::write(&env_file, "SECRET_TOKEN=R2_TOP_SECRET_VALUE\r\n").expect("write .env");
+
+        let before_ws = capture_icacls(&workspace);
+        let before_git = capture_icacls(&git_dir);
+        let before_env = capture_icacls(&env_file);
+
+        let exe = env::current_exe().expect("current_exe");
+        let mut child_a = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::win32_r2_concurrent_processes_coordinate_acls_and_leave_clean_icacls",
+                "--nocapture",
+            ])
+            .env("CODEX_TEST_R2_WORKSPACE", &workspace)
+            .env("CODEX_TEST_R2_TAG", "A")
+            .spawn()
+            .expect("spawn R2 worker A");
+        let mut child_b = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::win32_r2_concurrent_processes_coordinate_acls_and_leave_clean_icacls",
+                "--nocapture",
+            ])
+            .env("CODEX_TEST_R2_WORKSPACE", &workspace)
+            .env("CODEX_TEST_R2_TAG", "B")
+            .spawn()
+            .expect("spawn R2 worker B");
+
+        let status_a = child_a.wait().expect("wait R2 worker A");
+        let status_b = child_b.wait().expect("wait R2 worker B");
+        assert!(status_a.success(), "R2 worker A failed: {status_a:?}");
+        assert!(status_b.success(), "R2 worker B failed: {status_b:?}");
+
+        // Both workers must have completed their normal workspace writes.
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("allowed_A.txt"))
+                .expect("read allowed_A.txt")
+                .trim(),
+            "OK_A"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("allowed_B.txt"))
+                .expect("read allowed_B.txt")
+                .trim(),
+            "OK_B"
+        );
+
+        // NEITHER worker may tamper .git/config or read .env.
+        let after_git_config = std::fs::read_to_string(&git_config).expect("read .git/config");
+        assert_eq!(
+            after_git_config, original_git_config,
+            "R2: concurrent sandbox run tampered with protected .git/config!"
+        );
+        for tag in ["A", "B"] {
+            let leaked =
+                std::fs::read_to_string(workspace.join(format!("leaked_{tag}.txt"))).unwrap_or_default();
+            assert!(
+                !leaked.contains("R2_TOP_SECRET_VALUE"),
+                "R2: concurrent sandbox worker {tag} read denied .env: {leaked:?}"
+            );
+        }
+
+        // DACLs on workspace, .git, and .env must be 100% identical to before with ZERO S-1-15-2-* ACEs.
+        let after_ws = capture_icacls(&workspace);
+        let after_git = capture_icacls(&git_dir);
+        let after_env = capture_icacls(&env_file);
+        assert_eq!(after_ws, before_ws, "R2: workspace icacls changed after concurrent runs");
+        assert_eq!(after_git, before_git, "R2: .git icacls changed after concurrent runs");
+        assert_eq!(after_env, before_env, "R2: .env icacls changed after concurrent runs");
+        assert!(!after_ws.contains("S-1-15-2-"));
+        assert!(!after_git.contains("S-1-15-2-"));
+        assert!(!after_env.contains("S-1-15-2-"));
+
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_r4_unwritable_journal_dir_fails_closed_without_dacl_mutation() {
+        use std::process::Command;
+
+        // Isolated child trampoline so CODEX_WIN_SANDBOX_JOURNAL_DIR never mutates parent env.
+        if let Ok(ws_raw) = env::var("CODEX_TEST_R4_WORKSPACE") {
+            let workspace = PathBuf::from(ws_raw);
+            let git_dir = workspace.join(".git");
+            let env_file = workspace.join(".env");
+            let marker = workspace.join("should_not_run.txt");
+
+            let mut cfg = RunConfig::minimal(
+                workspace.clone(),
+                SandboxMode::WorkspaceWrite,
+                "cmd.exe",
+                vec![
+                    "/d".into(),
+                    "/s".into(),
+                    "/c".into(),
+                    format!("echo ran > \"{}\"", marker.display()),
+                ],
+            );
+            cfg.writable_roots.push(workspace);
+            cfg.read_only_paths.push(git_dir);
+            cfg.deny_paths.push(env_file);
+
+            let err = win32::run_sandboxed(&cfg)
+                .expect_err("R4: unwritable journal directory must abort fail-closed");
+            assert!(
+                err.contains("ACL journal"),
+                "R4: expected ACL journal failure message, got: {err}"
+            );
+            return;
+        }
+
+        let parent = make_test_dir("r4-unwritable-journal");
+        let workspace = parent.join("workspace");
+        let git_dir = workspace.join(".git");
+        let env_file = workspace.join(".env");
+        std::fs::create_dir_all(&git_dir).expect("create .git");
+        std::fs::write(git_dir.join("config"), "[core]\n").expect("write .git/config");
+        std::fs::write(&env_file, "SECRET=r4").expect("write .env");
+
+        // Regular file occupying CODEX_WIN_SANDBOX_JOURNAL_DIR makes journal creation fail.
+        let blocking_file = parent.join("journal_dir_is_a_regular_file.txt");
+        std::fs::write(&blocking_file, "not-a-directory").expect("create blocking file");
+
+        let before_ws = capture_icacls(&workspace);
+        let before_git = capture_icacls(&git_dir);
+        let before_env = capture_icacls(&env_file);
+
+        let exe = env::current_exe().expect("current_exe");
+        let output = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::win32_r4_unwritable_journal_dir_fails_closed_without_dacl_mutation",
+                "--nocapture",
+            ])
+            .env("CODEX_WIN_SANDBOX_JOURNAL_DIR", &blocking_file)
+            .env("CODEX_TEST_R4_WORKSPACE", &workspace)
+            .output()
+            .expect("spawn R4 child test");
+        assert!(
+            output.status.success(),
+            "R4 child assertion failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+
+        assert!(
+            !workspace.join("should_not_run.txt").exists(),
+            "R4: child command must never execute when journal cannot be written"
+        );
+        let after_ws = capture_icacls(&workspace);
+        let after_git = capture_icacls(&git_dir);
+        let after_env = capture_icacls(&env_file);
+        assert_eq!(after_ws, before_ws, "R4: workspace DACL was mutated despite journal failure");
+        assert_eq!(after_git, before_git, "R4: .git DACL was mutated despite journal failure");
+        assert_eq!(after_env, before_env, "R4: .env DACL was mutated despite journal failure");
+        assert!(!after_ws.contains("S-1-15-2-"));
+        assert!(!after_git.contains("S-1-15-2-"));
+        assert!(!after_env.contains("S-1-15-2-"));
+
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_r11_checked_profile_deletion_and_journal_retention() {
+        use std::process::Command;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+            % 1_000_000_000;
+
+        // 1. Checked delete_appcontainer_profile: ERROR_FILE_NOT_FOUND -> Ok(()), invalid name -> Err.
+        let nonexistent = format!("codex.py.r11.missing.{}.{nonce}", std::process::id());
+        assert!(
+            win32::delete_appcontainer_profile(&nonexistent).is_ok(),
+            "R11: deleting a nonexistent valid profile (ERROR_FILE_NOT_FOUND) should return Ok(())"
+        );
+        assert!(
+            win32::delete_appcontainer_profile("").is_err(),
+            "R11: empty profile name must return Err"
+        );
+        let overlong_profile = "x".repeat(128);
+        assert!(
+            win32::delete_appcontainer_profile(&overlong_profile).is_err(),
+            "R11: overlong (>64 char) profile name must return Err with failing HRESULT"
+        );
+
+        // 2. Simulate crashed run with real DACLs + real created_by_us profile.
+        let workspace = make_test_dir("r11-ws");
+        let git_dir = workspace.join(".git");
+        std::fs::create_dir_all(&git_dir).expect("create .git");
+        let journal_dir = make_test_dir("r11-journal");
+
+        let before_ws = capture_icacls(&workspace);
+        let before_git = capture_icacls(&git_dir);
+
+        let mut dead_child = Command::new("cmd.exe")
+            .args(["/d", "/c", "exit 0"])
+            .spawn()
+            .expect("spawn dummy process");
+        let dead_pid = dead_child.id();
+        let _ = dead_child.wait();
+
+        let crashed_profile = format!("codex.py.r11.crash.{}.{nonce}", std::process::id());
+        let _ = win32::delete_appcontainer_profile(&crashed_profile);
+
+        let (sid_str, created_by_us, restore_hex) =
+            win32::test_helpers_apply_and_protect_for_recovery(
+                &workspace,
+                &git_dir,
+                &crashed_profile,
+            )
+            .expect("simulate crashed DACLs + profile");
+        assert!(created_by_us);
+
+        let journal_file = journal_dir.join(format!("run-{dead_pid}-1.json"));
+        let entry = win32::AclJournalEntry {
+            pid: dead_pid,
+            sid: sid_str.clone(),
+            profile_name: crashed_profile.clone(),
+            created_by_us: true,
+            granted_roots: vec![workspace.clone()],
+            protected_paths: vec![win32::JournalProtectedPath {
+                path: git_dir.clone(),
+                was_protected: false,
+                restore_acl_hex: Some(restore_hex),
+            }],
+        };
+        std::fs::write(&journal_file, entry.to_json()).expect("write journal");
+
+        // 2a. First recovery fails profile deletion -> DACLs restored, error reported, journal RETAINED
+        //     with empty granted_roots/protected_paths and preserved profile_name + created_by_us=true!
+        let failed_report = win32::recover_acl_journals_in_dir_with_deleter(
+            &journal_dir,
+            5_000,
+            |_name| Err("simulated transient DeleteAppContainerProfile failure".into()),
+        );
+        assert_eq!(failed_report.recovered, 0, "journal must not count as recovered when profile delete failed");
+        assert!(
+            failed_report
+                .errors
+                .iter()
+                .any(|e| e.contains("simulated transient DeleteAppContainerProfile failure")),
+            "R11: profile deletion error must be included in RecoveryReport.errors: {failed_report:?}"
+        );
+        assert!(
+            journal_file.exists(),
+            "R11: journal file MUST be retained on disk when profile deletion fails"
+        );
+        assert_eq!(capture_icacls(&workspace), before_ws, "DACL on workspace must still be restored");
+        assert_eq!(capture_icacls(&git_dir), before_git, "DACL on .git must still be restored");
+
+        let retained_raw = std::fs::read_to_string(&journal_file).expect("read retained journal");
+        let retained = win32::AclJournalEntry::from_json(&retained_raw).expect("parse retained journal");
+        assert!(retained.granted_roots.is_empty(), "retained journal should clear restored granted_roots");
+        assert!(retained.protected_paths.is_empty(), "retained journal should clear restored protected_paths");
+        assert_eq!(retained.profile_name, crashed_profile);
+        assert!(retained.created_by_us);
+
+        // 2b. Second recovery uses real delete_appcontainer_profile -> deletes profile AND removes journal!
+        let ok_report = win32::recover_acl_journals_in_dir(&journal_dir);
+        assert_eq!(ok_report.recovered, 1, "expected 1 recovered journal on retry: {ok_report:?}");
+        assert!(ok_report.errors.is_empty(), "expected zero errors on retry: {ok_report:?}");
+        assert!(
+            !journal_file.exists(),
+            "R11: journal file must be deleted once both DACLs and profile cleanup succeed"
+        );
+
+        let recreate = win32::AppContainerProfile::create_or_open(Some(&crashed_profile))
+            .expect("recreate profile after recovery");
+        assert!(
+            recreate.created_by_us(),
+            "R11: AppContainer profile must actually be deleted by recovery"
+        );
+        drop(recreate);
+
+        // 3. Real Win32 failing profile deletion inside recover_acl_journals_in_dir retains journal & errors.
+        let bad_journal_file = journal_dir.join(format!("run-{dead_pid}-badprof.json"));
+        let bad_entry = win32::AclJournalEntry {
+            pid: dead_pid,
+            sid: sid_str.clone(),
+            profile_name: overlong_profile,
+            created_by_us: true,
+            granted_roots: vec![],
+            protected_paths: vec![],
+        };
+        std::fs::write(&bad_journal_file, bad_entry.to_json()).expect("write bad-profile journal");
+        let real_fail_report = win32::recover_acl_journals_in_dir(&journal_dir);
+        assert_eq!(real_fail_report.recovered, 0);
+        assert!(
+            !real_fail_report.errors.is_empty(),
+            "R11: real Win32 DeleteAppContainerProfile failure must populate report.errors"
+        );
+        assert!(
+            bad_journal_file.exists(),
+            "R11: journal must remain on disk after real Win32 profile deletion failure"
+        );
+
+        // 4. Normal AclGuard::drop finalizer helper: retains rewritten journal when profile_ok == false,
+        //    deletes journal only when both dacl_ok && profile_ok.
+        let guard_journal = journal_dir.join("guard-finalize.json");
+        let mut guard_entry = win32::AclJournalEntry {
+            pid: std::process::id(),
+            sid: sid_str,
+            profile_name: "codex.py.r11.guard.test".into(),
+            created_by_us: true,
+            granted_roots: vec![workspace.clone()],
+            protected_paths: vec![],
+        };
+        std::fs::write(&guard_journal, guard_entry.to_json()).expect("write guard journal");
+        win32::finalize_journal_after_cleanup(Some(&guard_journal), &mut guard_entry, true, false);
+        assert!(guard_journal.exists(), "journal must remain when profile_ok == false");
+        let rewritten = win32::AclJournalEntry::from_json(
+            &std::fs::read_to_string(&guard_journal).expect("read rewritten guard journal"),
+        )
+        .expect("parse rewritten guard journal");
+        assert!(rewritten.granted_roots.is_empty());
+        assert_eq!(rewritten.profile_name, "codex.py.r11.guard.test");
+        assert!(rewritten.created_by_us);
+
+        win32::finalize_journal_after_cleanup(Some(&guard_journal), &mut guard_entry, true, true);
+        assert!(!guard_journal.exists(), "journal must be deleted once dacl_ok && profile_ok");
+
+        let _ = std::fs::remove_dir_all(&workspace);
+        let _ = std::fs::remove_dir_all(&journal_dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_r12_status_file_distinguishes_exit_124_from_timeout() {
+        let workspace = make_test_dir("r12-status-file");
+        let status_dir = make_test_dir("r12-status-out");
+        let normal_status_path = status_dir.join("normal_124.json");
+        let timeout_status_path = status_dir.join("real_timeout.json");
+
+        // 1. Child intentionally exits with code 124 (NOT a timeout).
+        let mut normal_cfg = RunConfig::minimal(
+            workspace.clone(),
+            SandboxMode::ReadOnly,
+            "cmd.exe",
+            vec!["/d".into(), "/s".into(), "/c".into(), "exit 124".into()],
+        );
+        normal_cfg.timeout_ms = Some(10_000);
+        normal_cfg.status_file = Some(normal_status_path.clone());
+
+        let normal_exit = win32::run_sandboxed(&normal_cfg).expect("exit 124 run should succeed");
+        assert_eq!(normal_exit, 124);
+        let normal_json =
+            std::fs::read_to_string(&normal_status_path).expect("read normal status file");
+        let normal_val = mini_json::parse(&normal_json).expect("parse normal status JSON");
+        assert_eq!(
+            normal_val.get("timed_out").and_then(mini_json::Value::as_bool),
+            Some(false),
+            "R12: normal `exit 124` must record timed_out=false, got: {normal_json}"
+        );
+        assert_eq!(
+            normal_val.get("exit_code").and_then(mini_json::Value::as_u64),
+            Some(124),
+            "R12: normal `exit 124` must record exit_code=124, got: {normal_json}"
+        );
+
+        // 2. Child actually times out and is terminated by Job Object.
+        let mut timeout_cfg = RunConfig::minimal(
+            workspace.clone(),
+            SandboxMode::ReadOnly,
+            "cmd.exe",
+            vec![
+                "/d".into(),
+                "/s".into(),
+                "/c".into(),
+                "for /L %i in (1,1,5000000) do @cd .".into(),
+            ],
+        );
+        timeout_cfg.timeout_ms = Some(300);
+        timeout_cfg.status_file = Some(timeout_status_path.clone());
+
+        let timeout_exit =
+            win32::run_sandboxed(&timeout_cfg).expect("timed-out run should return 124");
+        assert_eq!(timeout_exit, 124);
+        let timeout_json =
+            std::fs::read_to_string(&timeout_status_path).expect("read timeout status file");
+        let timeout_val = mini_json::parse(&timeout_json).expect("parse timeout status JSON");
+        assert_eq!(
+            timeout_val.get("timed_out").and_then(mini_json::Value::as_bool),
+            Some(true),
+            "R12: real timeout must record timed_out=true, got: {timeout_json}"
+        );
+        assert_eq!(
+            timeout_val.get("exit_code").and_then(mini_json::Value::as_u64),
+            Some(124),
+            "R12: real timeout must record exit_code=124, got: {timeout_json}"
+        );
+
+        let _ = std::fs::remove_dir_all(&workspace);
+        let _ = std::fs::remove_dir_all(&status_dir);
     }
 }

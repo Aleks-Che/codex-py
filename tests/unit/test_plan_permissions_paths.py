@@ -656,3 +656,139 @@ def test_m1_default_permissions_readonly_survives_load_save_reload(tmp_path: Pat
     assert resolved_custom_after.name == "docs_readonly"
     assert resolved_custom_after.writable_roots == []
     assert resolved_custom_after.readable_roots == [str(ext_docs.resolve())]
+
+
+async def test_r6_inherited_rw_root_downgraded_to_ro_on_child_profile_and_enforced_by_tools(
+    tmp_path: Path,
+) -> None:
+    """R6/H7: Child RO grant overrides inherited parent RW root without mutating parent."""
+    home = tmp_path / "home"
+    home.mkdir()
+    config_path = home / "config.toml"
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+
+    external = tmp_path / "SharedExternal"
+    external.mkdir()
+    doc_file = external / "notes.txt"
+    doc_file.write_text("external content\n", encoding="utf-8")
+
+    canon_ext = str(external.resolve())
+    escaped_ext = canon_ext.replace("\\", "\\\\")
+    config_path.write_text(
+        "\n".join(
+            [
+                "[permissions.parent]",
+                'name = "parent"',
+                'extends = ":workspace"',
+                f'writable_roots = ["{escaped_ext}"]',
+                "",
+                "[permissions.child]",
+                'name = "child"',
+                'extends = "parent"',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Downgrade external directory to RO on child profile (using swapped case on Windows).
+    downgrade_input = canon_ext.swapcase() if sys.platform == "win32" else canon_ext
+    updated_cfg, _ = grant_permission_path(
+        downgrade_input,
+        access="ro",
+        profile="child",
+        config_path=config_path,
+    )
+
+    # Child resolves with external ONLY in readable_roots, NOT in writable_roots.
+    child_resolved = resolve_permission_profile(
+        updated_cfg,
+        workspace_root=workspace,
+        name="child",
+    )
+    assert any(
+        os.path.normcase(r) == os.path.normcase(canon_ext) for r in child_resolved.readable_roots
+    )
+    assert not any(
+        os.path.normcase(w) == os.path.normcase(canon_ext) for w in child_resolved.writable_roots
+    )
+
+    # Parent profile remains untouched and RW.
+    parent_resolved = resolve_permission_profile(
+        updated_cfg,
+        workspace_root=workspace,
+        name="parent",
+    )
+    assert any(
+        os.path.normcase(w) == os.path.normcase(canon_ext) for w in parent_resolved.writable_roots
+    )
+    assert not any(
+        os.path.normcase(r) == os.path.normcase(canon_ext) for r in parent_resolved.readable_roots
+    )
+
+    # Tool-level verification on child: ReadFileTool succeeds, WriteFileTool & PathGuard fail.
+    child_cfg = updated_cfg.model_copy(update={"default_permissions": "child"}, deep=True)
+    read_res = await ReadFileTool(config=child_cfg).execute({"path": str(doc_file)}, cwd=workspace)
+    assert read_res.is_error is False
+    assert "external content" in read_res.output
+
+    write_res = await WriteFileTool(config=child_cfg).execute(
+        {"path": str(external / "still_writable.txt"), "content": "should fail\n"},
+        cwd=workspace,
+    )
+    assert write_res.is_error is True
+    assert not (external / "still_writable.txt").exists()
+
+    child_guard = PathGuard(
+        workspace,
+        writable_roots=child_resolved.writable_roots,
+        readable_roots=child_resolved.readable_roots,
+    )
+    with pytest.raises(PathSecurityError):
+        child_guard.resolve_checked(external / "still_writable.txt", write=True)
+
+    # Tool-level verification on parent: WriteFileTool still succeeds!
+    parent_cfg = updated_cfg.model_copy(update={"default_permissions": "parent"}, deep=True)
+    parent_write = await WriteFileTool(config=parent_cfg).execute(
+        {"path": str(external / "parent_write.txt"), "content": "parent ok\n"},
+        cwd=workspace,
+    )
+    assert parent_write.is_error is False
+    assert (external / "parent_write.txt").read_text(encoding="utf-8") == "parent ok\n"
+
+    # Symmetric upgrade: child explicitly granting RW removes inherited RO duplicate.
+    upgraded_cfg, _ = grant_permission_path(
+        downgrade_input,
+        access="rw",
+        profile="child",
+        config_path=config_path,
+    )
+    re_upgraded = resolve_permission_profile(
+        upgraded_cfg,
+        workspace_root=workspace,
+        name="child",
+    )
+    assert any(
+        os.path.normcase(w) == os.path.normcase(canon_ext) for w in re_upgraded.writable_roots
+    )
+    assert not any(
+        os.path.normcase(r) == os.path.normcase(canon_ext) for r in re_upgraded.readable_roots
+    )
+
+    # Global extra readable/writable override precedence: extra readable downgrades parent RW.
+    global_override_cfg = updated_cfg.model_copy(
+        update={
+            "default_permissions": "parent",
+            "sandbox_extra_readable_roots": [canon_ext],
+            "sandbox_extra_writable_roots": [],
+        },
+        deep=True,
+    )
+    global_resolved = resolve_permission_profile(global_override_cfg, workspace_root=workspace)
+    assert any(
+        os.path.normcase(r) == os.path.normcase(canon_ext) for r in global_resolved.readable_roots
+    )
+    assert not any(
+        os.path.normcase(w) == os.path.normcase(canon_ext) for w in global_resolved.writable_roots
+    )

@@ -261,6 +261,14 @@ if sys.platform == "win32":
             self._assigned = False
 
 
+def _close_subprocess_transport(proc: asyncio.subprocess.Process) -> None:
+    """Close the underlying asyncio subprocess transport while the event loop is still open."""
+    transport = getattr(proc, "_transport", None)
+    if transport is not None:
+        with contextlib.suppress(Exception):
+            transport.close()
+
+
 async def _terminate_tree(
     proc: asyncio.subprocess.Process,
     *,
@@ -387,6 +395,8 @@ async def run_command_bounded(
             with contextlib.suppress(BaseException):
                 await asyncio.wait_for(proc.wait(), timeout=2.0)
             job.close()
+            if proc.returncode is not None:
+                _close_subprocess_transport(proc)
             raise
     else:
         if argv is not None:
@@ -438,22 +448,27 @@ async def run_command_bounded(
                 task.cancel()
             if still_pending:
                 await asyncio.gather(*still_pending, return_exceptions=True)
+            if proc.returncode is None:
+                with contextlib.suppress(BaseException):
+                    await asyncio.wait_for(proc.wait(), timeout=3.0)
     except asyncio.CancelledError:
         try:
             await _terminate_tree(proc, win_job=win_job)
         finally:
+            if proc.returncode is None:
+                with contextlib.suppress(BaseException):
+                    await asyncio.wait_for(proc.wait(), timeout=3.0)
             for task in all_tasks:
                 if not task.done():
                     task.cancel()
             with contextlib.suppress(BaseException):
                 await asyncio.gather(*all_tasks, return_exceptions=True)
-            if proc.returncode is None:
-                with contextlib.suppress(BaseException):
-                    await asyncio.wait_for(proc.wait(), timeout=1.0)
         raise
     finally:
         if sys.platform == "win32" and isinstance(win_job, _Win32ProcessJob):
             win_job.close()
+        if proc.returncode is not None:
+            _close_subprocess_transport(proc)
 
     return CommandResult(
         exit_code=proc.returncode,

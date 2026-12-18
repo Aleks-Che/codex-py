@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import subprocess
 import sys
@@ -139,21 +140,75 @@ def test_f5_windows_helper_resolves_adjacent_to_sys_executable(
     monkeypatch.setenv("PATH", "")
     monkeypatch.chdir(unrelated_cwd)
     monkeypatch.setattr(sys, "executable", str(fake_python))
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sandbox_mod, "__file__", str(fake_sandbox_file))
 
-    # Case 1: Helper directly next to sys.executable
+    # Case 1: Helper directly next to frozen sys.executable
     adjacent_helper = fake_dist / "codex-win-sandbox.exe"
     adjacent_helper.write_bytes(b"MZ")
     backend = WindowsRustSandboxBackend()
     assert backend.resolve_binary() == adjacent_helper.resolve()
     assert backend.is_binary_present() is True
 
-    # Case 2: Helper inside `_bin/` next to sys.executable
+    # Case 2: Helper inside `_bin/` next to frozen sys.executable
     adjacent_helper.unlink()
     bin_helper = fake_dist / "_bin" / "codex-win-sandbox.exe"
     bin_helper.parent.mkdir()
     bin_helper.write_bytes(b"MZ")
     assert backend.resolve_binary() == bin_helper.resolve()
+
+
+def test_r1_c1_project_local_venv_sys_executable_never_trusted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    untrusted_project = tmp_path / "untrusted_project"
+    venv_scripts = untrusted_project / ".venv" / "Scripts"
+    venv_scripts.mkdir(parents=True)
+    venv_python = venv_scripts / "python.exe"
+    venv_python.write_bytes(b"MZ_PYTHON")
+
+    # Attacker plants fake helper directly next to project-local venv python.exe and in _bin/
+    fake_venv_helper = venv_scripts / "codex-win-sandbox.exe"
+    fake_venv_helper.write_bytes(b"MZ_FAKE_VENV_HELPER")
+    fake_venv_bin_helper = venv_scripts / "_bin" / "codex-win-sandbox.exe"
+    fake_venv_bin_helper.parent.mkdir()
+    fake_venv_bin_helper.write_bytes(b"MZ_FAKE_VENV_BIN_HELPER")
+
+    with tempfile.TemporaryDirectory(prefix="codex-r1-isolated-") as raw_iso_dir:
+        iso_pkg = Path(raw_iso_dir) / "isolated_install" / "codex_core"
+        iso_pkg.mkdir(parents=True)
+        fake_sandbox_py = iso_pkg / "sandbox.py"
+        fake_sandbox_py.write_text("# stub", encoding="utf-8")
+
+        spawned: list[object] = []
+
+        def _forbid_subprocess_run(*args: object, **kwargs: object) -> object:
+            spawned.append((args, kwargs))
+            raise AssertionError(f"Untrusted venv helper must NEVER be executed: {args!r}")
+
+        monkeypatch.delenv("CODEX_WIN_SANDBOX_BIN", raising=False)
+        monkeypatch.delenv("CODEX_ALLOW_DEV_SANDBOX_BIN", raising=False)
+        monkeypatch.delattr(sys, "frozen", raising=False)
+        monkeypatch.setenv("PATH", str(venv_scripts))
+        monkeypatch.chdir(untrusted_project)
+        monkeypatch.setattr(sys, "executable", str(venv_python))
+        monkeypatch.setattr(sandbox_mod, "__file__", str(fake_sandbox_py))
+        monkeypatch.setattr(subprocess, "run", _forbid_subprocess_run)
+
+        backend = WindowsRustSandboxBackend()
+        assert backend.resolve_binary() is None
+        assert backend.is_binary_present() is False
+        ok, _reason = backend.probe_live(force=True)
+        assert ok is False
+        assert spawned == []
+
+        # Also verify explicit sys.frozen = False never trusts venv python.exe
+        monkeypatch.setattr(sys, "frozen", False, raising=False)
+        assert backend.resolve_binary() is None
+        ok2, _reason2 = backend.probe_live(force=True)
+        assert ok2 is False
+        assert spawned == []
 
 
 # ---------------------------------------------------------------------------
@@ -926,16 +981,18 @@ def test_r5_h4_placeholder_helpers_create_cleanup_and_reject_traversal(tmp_path:
     existing_git = workspace / ".git"
     existing_git.mkdir()
     outside = tmp_path / "outside_dir"
+    abs_in_root = (workspace / "abs_protected" / "inner").resolve()
 
     created: list[Path] = []
     _prepare_read_only_placeholders(
         [workspace],
-        [".git", ".codex", "nested/protected", "../outside_dir", str(outside)],
+        [".git", ".codex", "nested/protected", str(abs_in_root), "../outside_dir", str(outside)],
         created,
     )
 
     assert (workspace / ".codex").is_dir()
     assert (workspace / "nested" / "protected").is_dir()
+    assert abs_in_root.is_dir()
     assert not outside.exists()
     # Pre-existing .git must NOT be recorded in created placeholders!
     assert existing_git.resolve() not in [p.resolve() for p in created]
@@ -944,6 +1001,69 @@ def test_r5_h4_placeholder_helpers_create_cleanup_and_reject_traversal(tmp_path:
     assert existing_git.is_dir()
     assert not (workspace / ".codex").exists()
     assert not (workspace / "nested").exists()
+    assert not (workspace / "abs_protected").exists()
+
+
+async def test_r5_h4_placeholder_mkdir_failure_fails_closed_without_spawn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "ws_h4_fail_closed"
+    workspace.mkdir()
+
+    fake_exe = tmp_path / "codex-win-sandbox.exe"
+    fake_exe.write_bytes(b"MZ")
+    backend = WindowsRustSandboxBackend(binary_path=fake_exe)
+    monkeypatch.setattr(backend, "enforces_isolation", lambda _profile=None: (True, "ok"))
+
+    spawned = False
+
+    async def _forbid_run(*args: object, **kwargs: object) -> CommandResult:
+        nonlocal spawned
+        spawned = True
+        raise AssertionError(f"Must never spawn after placeholder failure: {args!r}, {kwargs!r}")
+
+    orig_mkdir = Path.mkdir
+
+    def _fail_on_second_placeholder(
+        self: Path,
+        mode: int = 0o777,
+        parents: bool = False,
+        exist_ok: bool = False,
+    ) -> None:
+        if self.name == ".agents":
+            raise PermissionError(f"Access denied creating {self}")
+        orig_mkdir(self, mode=mode, parents=parents, exist_ok=exist_ok)
+
+    monkeypatch.setattr(Path, "mkdir", _fail_on_second_placeholder)
+    monkeypatch.setattr(sandbox_mod, "run_command_bounded", _forbid_run)
+
+    profile = PermissionProfile(
+        name="r5-h4-mkdir-fail",
+        writable_roots=[str(workspace.resolve())],
+        readable_roots=[],
+        read_only_paths=[".codex", ".agents"],
+        denied_globs=[],
+        network=NetworkPolicy(enabled=False),
+    )
+    cfg = CodexConfig(
+        execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
+        sandbox_mode=SandboxMode.WORKSPACE_WRITE,
+    )
+
+    with pytest.raises(SandboxUnavailableError, match="Failed to prepare read-only placeholder"):
+        await execute_sandboxed_command(
+            "echo must-not-run",
+            cwd=workspace,
+            config=cfg,
+            profile=profile,
+            backend=backend,
+        )
+
+    assert spawned is False
+    # First placeholder (.codex) created before .agents failed must have been rolled back!
+    assert not (workspace / ".codex").exists()
+    assert not (workspace / ".agents").exists()
 
 
 async def test_r5_h5_windows_timeout_adds_grace_period_and_maps_exit_124(
@@ -957,6 +1077,11 @@ async def test_r5_h5_windows_timeout_adds_grace_period_and_maps_exit_124(
 
     seen_timeouts: list[float] = []
     seen_argvs: list[list[str]] = []
+    status_payloads: list[dict[str, object] | None] = [
+        {"timed_out": True, "exit_code": 124},
+        {"timed_out": False, "exit_code": 124},
+        None,
+    ]
 
     async def _fake_run(
         command: str,
@@ -973,7 +1098,12 @@ async def test_r5_h5_windows_timeout_adds_grace_period_and_maps_exit_124(
         seen_timeouts.append(timeout_seconds)
         assert argv is not None
         seen_argvs.append(list(argv))
-        return CommandResult(exit_code=124, stdout="", stderr="timed out", timed_out=False)
+        sf_idx = argv.index("--status-file")
+        status_path = Path(argv[sf_idx + 1])
+        payload = status_payloads.pop(0)
+        if payload is not None:
+            status_path.write_text(json.dumps(payload), encoding="utf-8")
+        return CommandResult(exit_code=124, stdout="", stderr="", timed_out=False)
 
     monkeypatch.setattr(sandbox_mod, "run_command_bounded", _fake_run)
 
@@ -981,18 +1111,109 @@ async def test_r5_h5_windows_timeout_adds_grace_period_and_maps_exit_124(
         execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
         sandbox_mode=SandboxMode.READ_ONLY,
     )
-    res = await execute_sandboxed_command(
+
+    # Case 1: Helper reports timed_out=True in out-of-band --status-file -> timed_out=True
+    res_timeout = await execute_sandboxed_command(
         "echo slow",
         cwd=tmp_path,
         config=cfg,
         timeout_seconds=2.0,
         backend=backend,
     )
-    assert res.exit_code == 124
-    assert res.timed_out is True
-    assert seen_timeouts == [7.0]
+    assert res_timeout.exit_code == 124
+    assert res_timeout.timed_out is True
+    assert seen_timeouts[0] == 7.0
     tm_idx = seen_argvs[0].index("--timeout-ms")
     assert seen_argvs[0][tm_idx + 1] == "2000"
+    assert "--status-file" in seen_argvs[0]
+
+    # Case 2: Normal child `exit 124` reports timed_out=False in --status-file -> timed_out=False
+    res_exit_124 = await execute_sandboxed_command(
+        "exit 124",
+        cwd=tmp_path,
+        config=cfg,
+        timeout_seconds=15.0,
+        backend=backend,
+    )
+    assert res_exit_124.exit_code == 124
+    assert res_exit_124.timed_out is False
+
+    # Case 3: Missing status file must NEVER blindly map exit code 124 to timed_out=True
+    res_no_status = await execute_sandboxed_command(
+        "exit 124",
+        cwd=tmp_path,
+        config=cfg,
+        timeout_seconds=15.0,
+        backend=backend,
+    )
+    assert res_no_status.exit_code == 124
+    assert res_no_status.timed_out is False
+
+
+async def test_r3_windows_cancellation_and_outer_timeout_run_acl_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_exe = tmp_path / "codex-win-sandbox.exe"
+    fake_exe.write_bytes(b"MZ")
+    backend = WindowsRustSandboxBackend(binary_path=fake_exe)
+    monkeypatch.setattr(backend, "enforces_isolation", lambda _profile=None: (True, "ok"))
+
+    recovery_calls: list[list[str]] = []
+
+    def _fake_subprocess_run(
+        cmd: list[str],
+        *,
+        capture_output: bool = False,
+        text: bool = False,
+        timeout: float | None = None,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        del capture_output, text, timeout, check
+        recovery_calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout='{"recovered": 1}', stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_subprocess_run)
+
+    cfg = CodexConfig(
+        execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
+        sandbox_mode=SandboxMode.READ_ONLY,
+    )
+
+    # Case 1: asyncio.CancelledError triggers immediate --recover-acl-journal before re-raising
+    async def _raise_cancelled(*args: object, **kwargs: object) -> CommandResult:
+        del args, kwargs
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(sandbox_mod, "run_command_bounded", _raise_cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        await execute_sandboxed_command(
+            "sleep 30",
+            cwd=tmp_path,
+            config=cfg,
+            timeout_seconds=10.0,
+            backend=backend,
+        )
+    assert recovery_calls == [[str(fake_exe), "--recover-acl-journal"]]
+
+    # Case 2: Outer hard timeout (result.timed_out=True) also triggers --recover-acl-journal
+    async def _outer_timeout(*args: object, **kwargs: object) -> CommandResult:
+        del args, kwargs
+        return CommandResult(exit_code=1, stdout="", stderr="", timed_out=True)
+
+    monkeypatch.setattr(sandbox_mod, "run_command_bounded", _outer_timeout)
+    res = await execute_sandboxed_command(
+        "sleep 30",
+        cwd=tmp_path,
+        config=cfg,
+        timeout_seconds=10.0,
+        backend=backend,
+    )
+    assert res.timed_out is True
+    assert recovery_calls == [
+        [str(fake_exe), "--recover-acl-journal"],
+        [str(fake_exe), "--recover-acl-journal"],
+    ]
 
 
 def test_r5_h6_posix_system_python_skips_home_venv(

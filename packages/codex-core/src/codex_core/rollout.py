@@ -226,12 +226,29 @@ class PruneReport:
 
 
 @dataclass(slots=True)
+class _RolloutFileStat:
+    path: Path
+    mtime: float
+    mtime_ns: int
+    size: int
+    ino: int
+    dev: int
+    total_size_bytes: int
+
+
+@dataclass(slots=True)
 class _PruneCandidate:
     thread_id: str
     path: Path
     updated_at: datetime
     archived: bool
     size_bytes: int
+    expected_ino: int
+    expected_dev: int
+    expected_size: int
+    expected_mtime_ns: int
+    expected_last_seq: int | None
+    eligible_by_age: bool = False
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -464,8 +481,8 @@ class JsonlRolloutStore:
                 existed = False
             with contextlib.suppress(OSError):
                 path.with_suffix(".lock").unlink()
-        with contextlib.suppress(OSError):
-            lock_path.unlink()
+        # Keep the canonical `<thread_id>.jsonl.lock` sidecar inode intact so
+        # concurrent POSIX writers never race across unlinked/recreated lock inodes.
         return existed
 
     def _read_events_sync(self, path: Path, after_seq: int) -> list[ProtocolEvent]:
@@ -652,10 +669,10 @@ class JsonlRolloutStore:
             self._turns.pop(turn_id, None)
         return removed_cache
 
-    def _list_rollout_files_with_stats_sync(self) -> list[tuple[Path, float, int]]:
+    def _list_rollout_files_with_stats_sync(self) -> list[_RolloutFileStat]:
         if not self._sessions_dir.exists():
             return []
-        entries: list[tuple[Path, float, int]] = []
+        entries: list[_RolloutFileStat] = []
         for path in sorted(self._sessions_dir.glob("*.jsonl")):
             if not path.is_file():
                 continue
@@ -664,23 +681,40 @@ class JsonlRolloutStore:
             except OSError:
                 continue
             size_bytes = stat.st_size
-            for lock_path in _session_lock_paths(path):
+            legacy_lock_path = path.with_suffix(".lock")
+            if legacy_lock_path != _primary_lock_path(path):
                 with contextlib.suppress(OSError):
-                    if lock_path.is_file():
-                        size_bytes += lock_path.stat().st_size
-            entries.append((path, stat.st_mtime, size_bytes))
+                    if legacy_lock_path.is_file():
+                        size_bytes += legacy_lock_path.stat().st_size
+            entries.append(
+                _RolloutFileStat(
+                    path=path,
+                    mtime=stat.st_mtime,
+                    mtime_ns=stat.st_mtime_ns,
+                    size=stat.st_size,
+                    ino=stat.st_ino,
+                    dev=stat.st_dev,
+                    total_size_bytes=size_bytes,
+                )
+            )
         return entries
 
     def _prune_single_session_locked_sync(
         self,
-        jsonl_path: Path,
+        candidate: _PruneCandidate,
         lock_path: Path,
-    ) -> tuple[Literal["pruned", "locked", "missing"], int]:
-        """Acquire the exclusive sidecar lock and unlink ``jsonl_path`` while still holding it.
+        *,
+        archived_only: bool,
+        cutoff: datetime | None,
+    ) -> tuple[Literal["pruned", "locked", "modified", "missing"], int]:
+        """Acquire the exclusive sidecar lock, re-validate snapshot/eligibility, and unlink.
 
         Returns ``("pruned", freed_bytes)``, ``("locked", 0)`` (fail-closed on any
-        contention or unexpected ``OSError``), or ``("missing", 0)`` if already gone.
+        contention or unexpected ``OSError``), ``("modified", 0)`` if the rollout was
+        updated or became ineligible since candidate scan, or ``("missing", 0)`` if
+        already gone.
         """
+        jsonl_path = candidate.path
         try:
             if not jsonl_path.exists():
                 return "missing", 0
@@ -723,6 +757,48 @@ class JsonlRolloutStore:
             except OSError:
                 return "locked", 0
 
+            # Verify file identity, size, and mtime have not changed since candidate scan.
+            if (
+                jsonl_stat.st_dev != candidate.expected_dev
+                or jsonl_stat.st_ino != candidate.expected_ino
+                or jsonl_stat.st_size != candidate.expected_size
+                or jsonl_stat.st_mtime_ns != candidate.expected_mtime_ns
+            ):
+                return "modified", 0
+
+            # Re-read and reconstruct current metadata directly from disk under the lock.
+            try:
+                fresh_events = self._read_events_sync(jsonl_path, 0)
+                fresh_thread = reconstruct_thread_from_events(fresh_events)
+            except FileNotFoundError:
+                return "missing", 0
+            except (ValidationError, ValueError):
+                fresh_thread = None
+            except OSError:
+                return "locked", 0
+
+            if fresh_thread is not None:
+                fresh_updated_at = _ensure_utc(fresh_thread.updated_at)
+                fresh_archived = fresh_thread.archived
+                fresh_last_seq: int | None = fresh_thread.last_seq
+            else:
+                fresh_updated_at = datetime.fromtimestamp(jsonl_stat.st_mtime, tz=UTC)
+                fresh_archived = False
+                fresh_last_seq = None
+
+            if (
+                fresh_last_seq != candidate.expected_last_seq
+                or fresh_updated_at != candidate.updated_at
+                or fresh_archived != candidate.archived
+            ):
+                return "modified", 0
+
+            # Re-verify retention eligibility against fresh disk metadata.
+            if archived_only and not fresh_archived:
+                return "modified", 0
+            if cutoff is not None and candidate.eligible_by_age and fresh_updated_at >= cutoff:
+                return "modified", 0
+
             try:
                 os.unlink(jsonl_path)
             except FileNotFoundError:
@@ -744,14 +820,9 @@ class JsonlRolloutStore:
             with contextlib.suppress(OSError):
                 lock_handle.close()
 
-        # Best-effort remove the sidecar lock file after releasing and closing the handle.
-        try:
-            lock_stat = os.stat(lock_path)
-            os.unlink(lock_path)
-            freed += lock_stat.st_size
-        except OSError:
-            pass
-
+        # Never unlink the canonical `<thread_id>.jsonl.lock` sidecar after unlock:
+        # keeping the zero-byte lock artifact preserves a stable inode across concurrent
+        # POSIX writers and prevents inode-unlink races.
         return "pruned", freed
 
     async def prune_sessions(
@@ -792,7 +863,8 @@ class JsonlRolloutStore:
             )
 
         candidates: list[_PruneCandidate] = []
-        for path, mtime, size_bytes in raw_entries:
+        for entry in raw_entries:
+            path = entry.path
             thread_id = path.stem
             thread: Thread | None = None
             existing_lock = self._locks.get(thread_id)
@@ -807,9 +879,11 @@ class JsonlRolloutStore:
             if thread is not None:
                 updated_at = _ensure_utc(thread.updated_at)
                 archived = thread.archived
+                last_seq: int | None = thread.last_seq
             else:
-                updated_at = datetime.fromtimestamp(mtime, tz=UTC)
+                updated_at = datetime.fromtimestamp(entry.mtime, tz=UTC)
                 archived = False
+                last_seq = None
 
             if archived_only and not archived:
                 continue
@@ -820,7 +894,12 @@ class JsonlRolloutStore:
                     path=path,
                     updated_at=updated_at,
                     archived=archived,
-                    size_bytes=size_bytes,
+                    size_bytes=entry.total_size_bytes,
+                    expected_ino=entry.ino,
+                    expected_dev=entry.dev,
+                    expected_size=entry.size,
+                    expected_mtime_ns=entry.mtime_ns,
+                    expected_last_seq=last_seq,
                 )
             )
 
@@ -833,6 +912,7 @@ class JsonlRolloutStore:
         remaining: list[_PruneCandidate] = []
         for candidate in candidates:
             if cutoff is not None and candidate.updated_at < cutoff:
+                candidate.eligible_by_age = True
                 eligible.append(candidate)
             else:
                 remaining.append(candidate)
@@ -891,10 +971,12 @@ class JsonlRolloutStore:
                     lock_path = self._lock_path(candidate.thread_id)
                     outcome, deleted_bytes = await asyncio.to_thread(
                         self._prune_single_session_locked_sync,
-                        candidate.path,
+                        candidate,
                         lock_path,
+                        archived_only=archived_only,
+                        cutoff=cutoff,
                     )
-                    if outcome == "locked":
+                    if outcome in ("locked", "modified"):
                         skipped_active_ids.append(candidate.thread_id)
                         continue
                     if outcome == "missing":

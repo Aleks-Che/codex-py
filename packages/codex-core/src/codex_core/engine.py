@@ -933,16 +933,23 @@ class CodexEngine:
         sandbox_extra_readable_roots: list[str],
         sandbox_extra_writable_roots: list[str],
         permissions: dict[str, PermissionProfile] | None = None,
+        updated_profile_name: str | None = None,
     ) -> None:
         """Update only permission roots/profiles without overriding per-thread security modes.
 
         Preserves ``self._explicit_config`` (leaving it ``None`` when unset so per-CWD
-        config loading continues working) and retains each cached thread's own
+        config loading continues working), retains each cached thread's own
         ``sandbox_mode``, ``default_permissions``, ``execution_trust_mode``, ``model``,
-        ``provider``, and other non-root settings.
+        ``provider``, and preserves thread-private permission profiles (such as
+        ``__codex_subagent_readonly__``) across unrelated grants/revokes.
         """
         readable = list(sandbox_extra_readable_roots)
         writable = list(sandbox_extra_writable_roots)
+        target_profile = (
+            updated_profile_name.strip()
+            if isinstance(updated_profile_name, str) and updated_profile_name.strip()
+            else None
+        )
 
         def _apply_roots(cfg: CodexConfig) -> CodexConfig:
             update: dict[str, Any] = {
@@ -950,9 +957,33 @@ class CodexEngine:
                 "sandbox_extra_writable_roots": list(writable),
             }
             if permissions is not None:
-                update["permissions"] = {
-                    name: prof.model_copy(deep=True) for name, prof in permissions.items()
-                }
+                if target_profile is not None:
+                    next_permissions = {
+                        name: prof.model_copy(deep=True)
+                        for name, prof in cfg.permissions.items()
+                    }
+                    if target_profile in permissions:
+                        next_permissions[target_profile] = permissions[target_profile].model_copy(
+                            deep=True
+                        )
+                    else:
+                        next_permissions.pop(target_profile, None)
+                    update["permissions"] = next_permissions
+                else:
+                    next_permissions = {
+                        name: prof.model_copy(deep=True)
+                        for name, prof in permissions.items()
+                    }
+                    for name, prof in cfg.permissions.items():
+                        if name not in next_permissions and (
+                            name.startswith("__codex_")
+                            or (
+                                cfg.default_permissions is not None
+                                and name == cfg.default_permissions
+                            )
+                        ):
+                            next_permissions[name] = prof.model_copy(deep=True)
+                    update["permissions"] = next_permissions
             return cfg.model_copy(update=update, deep=True)
 
         self._config = _apply_roots(self._config)

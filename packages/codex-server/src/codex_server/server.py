@@ -28,11 +28,13 @@ from codex_protocol import (
     PermissionPathListResult,
     PermissionPathRevokeParams,
     PermissionPathRevokeResult,
+    PermissionProfile,
     ProtocolEvent,
     RpcError,
     RpcNotification,
     RpcRequest,
     RpcResponse,
+    SandboxMode,
     ServerCapabilities,
     ServerRequestResolvedEvent,
     ThreadArchiveParams,
@@ -935,37 +937,53 @@ class CodexAppServer:
             session.subscribed_threads.discard(thread_id)
             session.delivered_seq.pop(thread_id, None)
 
-    def _sync_live_permission_config(self, persisted_cfg: CodexConfig) -> CodexConfig:
+    def _sync_live_permission_config(
+        self,
+        persisted_cfg: CodexConfig,
+        *,
+        updated_profile_name: str | None = None,
+    ) -> CodexConfig:
         """Apply persisted permission roots/profiles to live engine config narrowly."""
         readable_roots = list(persisted_cfg.sandbox_extra_readable_roots)
         writable_roots = list(persisted_cfg.sandbox_extra_writable_roots)
-        current_cfg = self.engine.config
-        merged_permissions = {
-            name: prof.model_copy(deep=True)
-            for name, prof in current_cfg.permissions.items()
-        }
-        for name, prof in persisted_cfg.permissions.items():
-            merged_permissions[name] = prof.model_copy(deep=True)
+        profile_key = (
+            updated_profile_name.strip()
+            if isinstance(updated_profile_name, str) and updated_profile_name.strip()
+            else None
+        )
+
+        updated_permissions: dict[str, PermissionProfile] | None = None
+        if profile_key is not None:
+            updated_permissions = {}
+            if profile_key in persisted_cfg.permissions:
+                updated_permissions[profile_key] = persisted_cfg.permissions[
+                    profile_key
+                ].model_copy(deep=True)
+
         self.engine.update_permission_roots(
             sandbox_extra_readable_roots=readable_roots,
             sandbox_extra_writable_roots=writable_roots,
-            permissions=merged_permissions,
+            permissions=updated_permissions,
+            updated_profile_name=profile_key,
         )
         if self._config is not None:
-            cfg_permissions = {
-                name: prof.model_copy(deep=True)
-                for name, prof in self._config.permissions.items()
+            update_fields: dict[str, Any] = {
+                "sandbox_extra_readable_roots": list(readable_roots),
+                "sandbox_extra_writable_roots": list(writable_roots),
             }
-            for name, prof in persisted_cfg.permissions.items():
-                cfg_permissions[name] = prof.model_copy(deep=True)
-            self._config = self._config.model_copy(
-                update={
-                    "sandbox_extra_readable_roots": list(readable_roots),
-                    "sandbox_extra_writable_roots": list(writable_roots),
-                    "permissions": cfg_permissions,
-                },
-                deep=True,
-            )
+            if profile_key is not None:
+                cfg_permissions = {
+                    name: prof.model_copy(deep=True)
+                    for name, prof in self._config.permissions.items()
+                }
+                if profile_key in persisted_cfg.permissions:
+                    cfg_permissions[profile_key] = persisted_cfg.permissions[
+                        profile_key
+                    ].model_copy(deep=True)
+                else:
+                    cfg_permissions.pop(profile_key, None)
+                update_fields["permissions"] = cfg_permissions
+            self._config = self._config.model_copy(update=update_fields, deep=True)
         return self.engine.config
 
     async def _apply_startup_retention_once(self) -> None:
@@ -1023,11 +1041,68 @@ class CodexAppServer:
         )
         return result.model_dump(mode="json")
 
+    @staticmethod
+    def _serialize_config_for_rpc(cfg: CodexConfig) -> dict[str, Any]:
+        from codex_core.permissions import is_sandbox_mode_compatible_with_default_permissions
+
+        dumped = cfg.model_dump(mode="json")
+        if (
+            cfg.default_permissions is not None
+            and cfg.default_permissions.strip()
+            and "sandbox_mode" not in cfg.model_fields_set
+            and not is_sandbox_mode_compatible_with_default_permissions(cfg)
+        ):
+            dumped.pop("sandbox_mode", None)
+        return dumped
+
     async def _handle_config_read(self, _params: dict[str, Any]) -> dict[str, Any]:
-        return {"config": self.engine.config.model_dump(mode="json")}
+        return {"config": self._serialize_config_for_rpc(self.engine.config)}
 
     async def _handle_config_update(self, params: dict[str, Any]) -> dict[str, Any]:
-        new_cfg = CodexConfig.model_validate(params.get("config", params))
+        from codex_core.permissions import (
+            is_sandbox_mode_compatible_with_default_permissions,
+            validate_permission_config,
+        )
+
+        raw_input = params.get("config", params)
+        if isinstance(raw_input, dict):
+            raw_cfg: Any = dict(raw_input)
+            default_perms = raw_cfg.get("default_permissions")
+            if (
+                isinstance(default_perms, str)
+                and default_perms.strip()
+                and "sandbox_mode" in raw_cfg
+            ):
+                incoming_mode = raw_cfg["sandbox_mode"]
+                incoming_mode_val = (
+                    incoming_mode.value
+                    if isinstance(incoming_mode, SandboxMode)
+                    else str(incoming_mode)
+                )
+                current_cfg = self.engine.config
+                if incoming_mode_val == SandboxMode.WORKSPACE_WRITE.value:
+                    should_strip = "sandbox_mode" not in current_cfg.model_fields_set
+                    if not should_strip and incoming_mode_val == current_cfg.sandbox_mode.value:
+                        try:
+                            probe_cfg = CodexConfig.model_validate(raw_cfg)
+                        except ValidationError:
+                            probe_cfg = None
+                        if (
+                            probe_cfg is not None
+                            and not is_sandbox_mode_compatible_with_default_permissions(probe_cfg)
+                        ):
+                            should_strip = True
+                    if should_strip:
+                        raw_cfg.pop("sandbox_mode", None)
+        else:
+            raw_cfg = raw_input
+
+        new_cfg = CodexConfig.model_validate(raw_cfg)
+        try:
+            validate_permission_config(new_cfg)
+        except ValueError as exc:
+            raise _InvalidParamsError(str(exc)) from exc
+
         self.engine.update_config(new_cfg)
         self._config = new_cfg
         self._pty_manager.update_environment_policy(new_cfg.shell_environment_policy)
@@ -1035,7 +1110,7 @@ class CodexAppServer:
             from codex_core import save_user_config
 
             save_user_config(new_cfg)
-        return {"config": new_cfg.model_dump(mode="json")}
+        return {"config": self._serialize_config_for_rpc(new_cfg)}
 
     async def _handle_permissions_grant_path(self, params: dict[str, Any]) -> dict[str, Any]:
         from codex_core import grant_permission_path, list_permission_paths
@@ -1050,7 +1125,10 @@ class CodexAppServer:
         except ValueError as exc:
             raise _InvalidParamsError(str(exc)) from exc
 
-        live_cfg = self._sync_live_permission_config(persisted_cfg)
+        live_cfg = self._sync_live_permission_config(
+            persisted_cfg,
+            updated_profile_name=parsed.profile,
+        )
         ro_roots, rw_roots = list_permission_paths(profile=parsed.profile, config=live_cfg)
         return PermissionPathGrantResult(
             path=str(canonical),
@@ -1071,7 +1149,12 @@ class CodexAppServer:
                 profile=parsed.profile,
             )
             live_cfg = (
-                self._sync_live_permission_config(persisted_cfg) if removed else self.engine.config
+                self._sync_live_permission_config(
+                    persisted_cfg,
+                    updated_profile_name=parsed.profile,
+                )
+                if removed
+                else self.engine.config
             )
             ro_roots, rw_roots = list_permission_paths(profile=parsed.profile, config=live_cfg)
         except ValueError as exc:

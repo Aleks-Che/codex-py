@@ -497,12 +497,19 @@ async def test_h12_prune_skips_when_sidecar_lock_held(tmp_path: Path) -> None:
         assert store.rollout_path(t_locked.id).exists()
         assert not store.rollout_path(t_unlocked.id).exists()
 
-    # Once the sidecar lock is released, pruning deletes both rollout and sidecar lock.
+    # Once the sidecar lock is released, pruning deletes the rollout while keeping
+    # the canonical `.jsonl.lock` sidecar inode intact (R8).
+    sidecar_stat_before = os.stat(sidecar_lock)
     after_release = await store.prune_sessions(retention_days=7, dry_run=False, now=now)
     assert after_release.pruned_thread_ids == [t_locked.id]
     assert after_release.skipped_active_ids == []
     assert not store.rollout_path(t_locked.id).exists()
-    assert not sidecar_lock.exists()
+    assert sidecar_lock.exists()
+    sidecar_stat_after = os.stat(sidecar_lock)
+    assert (sidecar_stat_after.st_dev, sidecar_stat_after.st_ino) == (
+        sidecar_stat_before.st_dev,
+        sidecar_stat_before.st_ino,
+    )
 
 
 async def test_h12_prune_toctou_sidecar_lock_acquired_before_unlink_skips_thread(
@@ -599,3 +606,121 @@ async def test_h12_lock_probe_and_prune_fail_closed_on_unexpected_oserror(
 
     monkeypatch.setattr(Path, "open", _fail_open)
     assert _is_file_locked_sync(rollout_path) is True
+
+
+async def test_r7_cross_store_append_between_scan_and_unlink_skips_updated_rollout(
+    tmp_path: Path,
+) -> None:
+    """R7: A second JsonlRolloutStore appending after scan prevents stale-snapshot deletion."""
+    sessions_dir = tmp_path / "sessions"
+    store_a = JsonlRolloutStore(sessions_dir=sessions_dir)
+    store_b = JsonlRolloutStore(sessions_dir=sessions_dir)
+    now = datetime(2026, 6, 15, 12, 0, tzinfo=UTC)
+
+    t_raced = await _create_session(
+        store_a,
+        thread_id="thr_cross_store_raced",
+        updated_at=now - timedelta(days=20),
+        cwd=tmp_path,
+    )
+    rollout_path = store_a.rollout_path(t_raced.id)
+    old_ts = (now - timedelta(days=20)).timestamp()
+    os.utime(rollout_path, (old_ts, old_ts))
+
+    appended_by_store_b = False
+
+    @contextlib.asynccontextmanager
+    async def _interleave_cross_store_write(thread_id: str) -> AsyncIterator[bool]:
+        nonlocal appended_by_store_b
+        if thread_id == t_raced.id and not appended_by_store_b:
+            appended_by_store_b = True
+            await store_b.append_event(
+                t_raced.id,
+                TurnCompletedEvent(
+                    seq=3,
+                    timestamp=now,
+                    thread_id=t_raced.id,
+                    turn_id="turn_cross_store_new",
+                    status=TurnStatus.COMPLETED,
+                    final_response="new history persisted by store_b",
+                ),
+                fsync=True,
+            )
+        yield True
+
+    report = await store_a.prune_sessions(
+        retention_days=7,
+        dry_run=False,
+        now=now,
+        acquire_thread_guard=_interleave_cross_store_write,
+    )
+
+    assert appended_by_store_b is True
+    assert report.pruned_thread_ids == []
+    assert report.skipped_active_ids == [t_raced.id]
+    assert report.freed_bytes == 0
+    assert rollout_path.exists()
+
+    events = await store_b.read_events(t_raced.id, after_seq=0)
+    assert len(events) == 3
+    assert isinstance(events[-1], TurnCompletedEvent)
+    assert events[-1].turn_id == "turn_cross_store_new"
+    assert events[-1].final_response == "new history persisted by store_b"
+
+
+async def test_r8_canonical_sidecar_lock_inode_preserved_across_prune_and_delete(
+    tmp_path: Path,
+) -> None:
+    """R8: Canonical `.jsonl.lock` sidecars are never unlinked, preserving stable inodes."""
+    sessions_dir = tmp_path / "sessions"
+    store = JsonlRolloutStore(sessions_dir=sessions_dir)
+    now = datetime(2026, 6, 15, 12, 0, tzinfo=UTC)
+
+    t_prune = await _create_session(
+        store,
+        thread_id="thr_r8_prune",
+        updated_at=now - timedelta(days=20),
+        cwd=tmp_path,
+    )
+    t_delete = await _create_session(
+        store,
+        thread_id="thr_r8_delete",
+        updated_at=now - timedelta(days=1),
+        cwd=tmp_path,
+    )
+
+    prune_sidecar = store._lock_path(t_prune.id)
+    delete_sidecar = store._lock_path(t_delete.id)
+    assert prune_sidecar.exists()
+    assert delete_sidecar.exists()
+
+    prune_stat_before = os.stat(prune_sidecar)
+    delete_stat_before = os.stat(delete_sidecar)
+
+    report = await store.prune_sessions(retention_days=7, now=now)
+    assert report.pruned_thread_ids == [t_prune.id]
+    assert not store.rollout_path(t_prune.id).exists()
+    assert prune_sidecar.exists()
+    prune_stat_after = os.stat(prune_sidecar)
+    assert (prune_stat_after.st_dev, prune_stat_after.st_ino) == (
+        prune_stat_before.st_dev,
+        prune_stat_before.st_ino,
+    )
+    assert prune_stat_after.st_size == 0
+
+    deleted = await store.delete_thread(t_delete.id)
+    assert deleted is True
+    assert not store.rollout_path(t_delete.id).exists()
+    assert delete_sidecar.exists()
+    delete_stat_after = os.stat(delete_sidecar)
+    assert (delete_stat_after.st_dev, delete_stat_after.st_ino) == (
+        delete_stat_before.st_dev,
+        delete_stat_before.st_ino,
+    )
+    assert delete_stat_after.st_size == 0
+
+    # Remaining zero-byte `.jsonl.lock` files are never treated as rollout sessions.
+    assert await store.list_threads(include_archived=True) == []
+    second_report = await store.prune_sessions(retention_days=7, now=now)
+    assert second_report.pruned_thread_ids == []
+    assert second_report.skipped_active_ids == []
