@@ -18,9 +18,12 @@ from codex_core.config_loader import (
     ConfigLoadResult,
     deep_merge,
     find_project_root,
+    grant_permission_path,
     is_project_trusted,
+    list_permission_paths,
     load_config,
     parse_toml_override,
+    revoke_permission_path,
     save_project_trust,
     save_user_config,
 )
@@ -100,7 +103,17 @@ from codex_core.memories import (
     redact_secrets,
     redact_text,
 )
-from codex_core.network_proxy import DomainMatcher, LocalNetworkProxy
+from codex_core.network_proxy import (
+    DomainMatcher,
+    LocalNetworkProxy,
+    ManagedSandboxProxy,
+    NamedPipeProxyBridge,
+    SandboxProxyEndpoint,
+    WindowsNamedPipeProxyBridge,
+    build_named_pipe_sddl,
+    build_uds_proxy_shim_code,
+    validate_windows_sid,
+)
 from codex_core.paths import (
     get_app_data_dir,
     get_app_dir,
@@ -114,6 +127,7 @@ from codex_core.paths import (
 from codex_core.permissions import (
     BUILTIN_PERMISSION_PROFILES,
     resolve_permission_profile,
+    validate_grantable_path,
     validate_permission_config,
 )
 from codex_core.plugins import (
@@ -142,7 +156,7 @@ from codex_core.providers import (
     save_api_key,
     test_provider_connection,
 )
-from codex_core.rollout import IdempotentTurnRecord, JsonlRolloutStore
+from codex_core.rollout import IdempotentTurnRecord, JsonlRolloutStore, PruneReport
 from codex_core.sandbox import (
     LinuxBwrapSandboxBackend,
     MacOSSeatbeltSandboxBackend,
@@ -291,6 +305,7 @@ __all__ = [
     "LocalNetworkProxy",
     "LongHorizonRunner",
     "MacOSSeatbeltSandboxBackend",
+    "ManagedSandboxProxy",
     "McpApprovalMode",
     "McpClientManager",
     "McpError",
@@ -301,6 +316,7 @@ __all__ = [
     "MemoryStore",
     "ModelChunk",
     "ModelProvider",
+    "NamedPipeProxyBridge",
     "OpenAICompatibleProvider",
     "OpenAIResponsesProvider",
     "ParsedDiffLine",
@@ -313,12 +329,14 @@ __all__ = [
     "ProviderError",
     "ProviderProbeResult",
     "ProviderStreamIncompleteError",
+    "PruneReport",
     "ReadFileTool",
     "RecordEvidenceTool",
     "RestoreResult",
     "RunCommandTool",
     "SandboxBackend",
     "SandboxCommandSpec",
+    "SandboxProxyEndpoint",
     "SandboxUnavailableError",
     "SearchHit",
     "SendInputTool",
@@ -341,6 +359,7 @@ __all__ = [
     "WaitAgentTool",
     "WebSearchSecurityError",
     "WebSearchTool",
+    "WindowsNamedPipeProxyBridge",
     "WindowsRustSandboxBackend",
     "WorkflowStore",
     "WorkspaceGitFile",
@@ -352,8 +371,10 @@ __all__ = [
     "build_commit_system_prompt",
     "build_effective_queue",
     "build_multi_agent_instructions",
+    "build_named_pipe_sddl",
     "build_sanitized_env",
     "build_skills_index_prompt",
+    "build_uds_proxy_shim_code",
     "cluster_indices_to_blocks",
     "compute_hook_hash",
     "count_diff_line_stats",
@@ -378,6 +399,7 @@ __all__ = [
     "get_state_db_path",
     "get_workflows_dir",
     "get_worktrees_dir",
+    "grant_permission_path",
     "has_api_key",
     "infer_web_search_action",
     "is_diff_header_line",
@@ -385,6 +407,7 @@ __all__ = [
     "is_git_repository",
     "is_project_trusted",
     "is_retryable_stream_error",
+    "list_permission_paths",
     "load_agents_instructions",
     "load_config",
     "load_hooks_file",
@@ -407,6 +430,7 @@ __all__ = [
     "resolve_chat_storage_root",
     "resolve_permission_profile",
     "restore_messages_from_compaction",
+    "revoke_permission_path",
     "run_command_bounded",
     "save_api_key",
     "save_project_trust",
@@ -418,6 +442,8 @@ __all__ = [
     "subprocess_no_window_kwargs",
     "test_provider_connection",
     "validate_child_security_inheritance",
+    "validate_grantable_path",
     "validate_permission_config",
     "validate_public_web_url",
+    "validate_windows_sid",
 ]

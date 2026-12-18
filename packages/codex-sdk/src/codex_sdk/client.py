@@ -7,7 +7,7 @@ import contextlib
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from types import TracebackType
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -23,6 +23,13 @@ from codex_protocol import (
     InitializeParams,
     InitializeResult,
     InputItem,
+    PermissionPathAccess,
+    PermissionPathGrantParams,
+    PermissionPathGrantResult,
+    PermissionPathListParams,
+    PermissionPathListResult,
+    PermissionPathRevokeParams,
+    PermissionPathRevokeResult,
     ProtocolEvent,
     ReasoningEffort,
     RpcError,
@@ -41,6 +48,8 @@ from codex_protocol import (
     ThreadForkResult,
     ThreadListParams,
     ThreadListResult,
+    ThreadPruneParams,
+    ThreadPruneResult,
     ThreadResumeParams,
     ThreadResumeResult,
     ThreadRevertParams,
@@ -523,6 +532,37 @@ class AsyncCodex:
         payload = raw.get("config", raw) if isinstance(raw, dict) else raw
         return CodexConfig.model_validate(payload)
 
+    async def permissions_grant_path(
+        self,
+        path: str,
+        *,
+        access: PermissionPathAccess = "ro",
+        profile: str | None = None,
+    ) -> PermissionPathGrantResult:
+        params = PermissionPathGrantParams(path=path, access=access, profile=profile)
+        raw = await self.request("permissions/grantPath", params.model_dump(mode="json"))
+        return PermissionPathGrantResult.model_validate(raw)
+
+    async def permissions_revoke_path(
+        self,
+        path: str,
+        *,
+        access: Literal["ro", "rw", "all"] = "all",
+        profile: str | None = None,
+    ) -> PermissionPathRevokeResult:
+        params = PermissionPathRevokeParams(path=path, access=access, profile=profile)
+        raw = await self.request("permissions/revokePath", params.model_dump(mode="json"))
+        return PermissionPathRevokeResult.model_validate(raw)
+
+    async def permissions_list_paths(
+        self,
+        *,
+        profile: str | None = None,
+    ) -> PermissionPathListResult:
+        params = PermissionPathListParams(profile=profile)
+        raw = await self.request("permissions/listPaths", params.model_dump(mode="json"))
+        return PermissionPathListResult.model_validate(raw)
+
     async def thread_start(
         self,
         *,
@@ -622,6 +662,23 @@ class AsyncCodex:
         params = ThreadDeleteParams(thread_id=thread_id)
         raw = await self.request("thread/delete", params.model_dump(mode="json"))
         return ThreadDeleteResult.model_validate(raw).deleted
+
+    async def thread_prune(
+        self,
+        *,
+        retention_days: int | None = None,
+        max_sessions: int | None = None,
+        archived_only: bool | None = None,
+        dry_run: bool = False,
+    ) -> ThreadPruneResult:
+        params = ThreadPruneParams(
+            retention_days=retention_days,
+            max_sessions=max_sessions,
+            archived_only=archived_only,
+            dry_run=dry_run,
+        )
+        raw = await self.request("thread/prune", params.model_dump(mode="json"))
+        return ThreadPruneResult.model_validate(raw)
 
     async def thread_compact(self, thread_id: str) -> ContextCompactionItem:
         params = ThreadCompactParams(thread_id=thread_id)

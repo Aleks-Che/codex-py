@@ -734,6 +734,53 @@ _EN: dict[str, str] = {
     "settings.general.system_prompt_reset_tooltip": (
         "Restore the built-in default Codex system prompt"
     ),
+    "settings.sandbox.group": "Sandbox Disk Access",
+    "settings.sandbox.description": (
+        "Strict sandbox isolation restricts agent tools to the active project workspace by "
+        "default. Grant extra folders below only when needed (disk roots and sensitive "
+        "credential folders like .ssh, .aws, and .gnupg are always blocked)."
+    ),
+    "settings.sandbox.access_ro": "Read-Only",
+    "settings.sandbox.access_rw": "Read-Write",
+    "settings.sandbox.badge_ro": "RO",
+    "settings.sandbox.badge_rw": "RW",
+    "settings.sandbox.entry_format": "[{mode}] {path}",
+    "settings.sandbox.add_btn": "+ Add Folder...",
+    "settings.sandbox.remove_btn": "Remove",
+    "settings.sandbox.browse_title": "Select Folder to Grant Sandbox Access",
+    "settings.sandbox.invalid_path_title": "Invalid Sandbox Path",
+    "settings.sandbox.invalid_path_error": "Cannot grant path: {error}",
+    "settings.sandbox.duplicate_path": "Path already granted (access updated): {path}",
+    "settings.sandbox.empty_hint": (
+        "No extra folders granted — agent tools are strictly limited to the active workspace."
+    ),
+    "settings.retention.group": "Session Retention (Opt-in Auto-Prune)",
+    "settings.retention.enable_checkbox": "Enable automatic session cleanup",
+    "settings.retention.enable_tooltip": (
+        "Off by default — chat sessions are kept indefinitely unless you explicitly opt in."
+    ),
+    "settings.retention.days_label": "Keep sessions for:",
+    "settings.retention.days_suffix": " days",
+    "settings.retention.unlimited": "Unlimited",
+    "settings.retention.max_sessions_label": "Max retained sessions:",
+    "settings.retention.sessions_suffix": " sessions",
+    "settings.retention.archived_only": "Archived sessions only",
+    "settings.retention.archived_only_tooltip": (
+        "Only prune archived sessions and never delete active/unarchived chats."
+    ),
+    "settings.retention.prune_now_btn": "Prune now...",
+    "settings.retention.prune_now_tooltip": (
+        "Preview and prune old sessions matching the retention settings above"
+    ),
+    "settings.retention.confirm_title": "Prune Old Sessions",
+    "settings.retention.confirm_body": (
+        "This will permanently delete {count} session(s) and free {bytes} bytes. Continue?"
+    ),
+    "settings.retention.result_summary": "Pruned {count} session(s) ({bytes} bytes freed).",
+    "settings.retention.result_dry_run": (
+        "Preview: {count} session(s) would be pruned ({bytes} bytes)."
+    ),
+    "settings.retention.result_none": "No sessions match the current retention policy.",
     "settings.skills.list_header": "Skills (check to enable)",
     "settings.skills.new_btn": "+ New Skill",
     "settings.skills.name_label": "Skill Name:",
@@ -1527,6 +1574,53 @@ _RU: dict[str, str] = {
     "settings.general.system_prompt_reset_tooltip": (
         "Восстановить стандартный системный промт Codex"
     ),
+    "settings.sandbox.group": "Доступ песочницы к диску",
+    "settings.sandbox.description": (
+        "Строгая изоляция песочницы по умолчанию ограничивает доступ агента папкой "
+        "активного проекта. Добавляйте дополнительные папки ниже только при необходимости "
+        "(корни дисков и чувствительные каталоги .ssh, .aws, .gnupg всегда запрещены)."
+    ),
+    "settings.sandbox.access_ro": "Только чтение",
+    "settings.sandbox.access_rw": "Чтение и запись",
+    "settings.sandbox.badge_ro": "RO",
+    "settings.sandbox.badge_rw": "RW",
+    "settings.sandbox.entry_format": "[{mode}] {path}",
+    "settings.sandbox.add_btn": "+ Добавить папку...",
+    "settings.sandbox.remove_btn": "Удалить",
+    "settings.sandbox.browse_title": "Выберите папку для доступа песочницы",
+    "settings.sandbox.invalid_path_title": "Недопустимый путь песочницы",
+    "settings.sandbox.invalid_path_error": "Невозможно выдать доступ к пути: {error}",
+    "settings.sandbox.duplicate_path": "Путь уже добавлен (режим обновлён): {path}",
+    "settings.sandbox.empty_hint": (
+        "Дополнительные папки не добавлены — агент строго ограничен активным проектом."
+    ),
+    "settings.retention.group": "Хранение сессий (автоочистка по желанию)",
+    "settings.retention.enable_checkbox": "Включить автоматическую очистку сессий",
+    "settings.retention.enable_tooltip": (
+        "По умолчанию выключено — история чатов хранится бессрочно, пока вы сами не включите."
+    ),
+    "settings.retention.days_label": "Хранить сессии:",
+    "settings.retention.days_suffix": " дн.",
+    "settings.retention.unlimited": "Без лимита",
+    "settings.retention.max_sessions_label": "Макс. число сессий:",
+    "settings.retention.sessions_suffix": " сессий",
+    "settings.retention.archived_only": "Только архивные сессии",
+    "settings.retention.archived_only_tooltip": (
+        "Удалять только архивные сессии и никогда не удалять обычные чаты."
+    ),
+    "settings.retention.prune_now_btn": "Очистить сейчас...",
+    "settings.retention.prune_now_tooltip": (
+        "Предпросмотр и удаление старых сессий по указанным выше правилам"
+    ),
+    "settings.retention.confirm_title": "Очистка старых сессий",
+    "settings.retention.confirm_body": (
+        "Будет безвозвратно удалено сессий: {count} (освободится {bytes} байт). Продолжить?"
+    ),
+    "settings.retention.result_summary": "Удалено сессий: {count} (освобождено {bytes} байт).",
+    "settings.retention.result_dry_run": (
+        "Предпросмотр: будет удалено сессий: {count} ({bytes} байт)."
+    ),
+    "settings.retention.result_none": "Нет сессий, подходящих под текущие условия очистки.",
     "settings.skills.list_header": "Скиллы (отметьте для включения)",
     "settings.skills.new_btn": "+ Новый скилл",
     "settings.skills.name_label": "Имя скилла:",

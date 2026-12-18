@@ -64,15 +64,26 @@ def _build_path_guard(cwd: Path, config: CodexConfig | None = None) -> PathGuard
         read_only_paths=profile.read_only_paths,
         denied_globs=profile.denied_globs,
         writable_roots=profile.writable_roots,
+        readable_roots=profile.readable_roots,
     )
 
 
 def _relative_posix(target: Path, workspace_root: Path) -> str:
-    """Compute a normalized POSIX path relative to ``workspace_root``."""
-    rel_parts = target.parts[len(workspace_root.parts) :]
-    if not rel_parts:
-        return "."
-    return PurePosixPath(*rel_parts).as_posix()
+    """Compute a normalized POSIX path relative to ``workspace_root``, or absolute if outside."""
+    try:
+        rel = target.relative_to(workspace_root)
+        return "." if not rel.parts else PurePosixPath(*rel.parts).as_posix()
+    except ValueError:
+        pass
+    ws_norm = os.path.normcase(os.path.normpath(str(workspace_root)))
+    tgt_norm = os.path.normcase(os.path.normpath(str(target)))
+    try:
+        if os.path.commonpath([ws_norm, tgt_norm]) == ws_norm:
+            rel_parts = target.parts[len(workspace_root.parts) :]
+            return "." if not rel_parts else PurePosixPath(*rel_parts).as_posix()
+    except ValueError:
+        pass
+    return target.as_posix()
 
 
 def _count_remaining_lines_bounded(handle: Any) -> int:

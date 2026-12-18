@@ -9,9 +9,9 @@ import logging
 import os
 import sys
 import tempfile
-from collections.abc import Iterator, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import IO, Any
 
@@ -212,6 +212,84 @@ def reconstruct_idempotency_from_events(
                 rec.completed_at = ev.timestamp
 
     return by_key
+
+
+@dataclass(slots=True)
+class PruneReport:
+    """Summary returned by ``JsonlRolloutStore.prune_sessions``."""
+
+    pruned_thread_ids: list[str]
+    skipped_active_ids: list[str]
+    freed_bytes: int
+    dry_run: bool
+
+
+@dataclass(slots=True)
+class _PruneCandidate:
+    thread_id: str
+    path: Path
+    updated_at: datetime
+    archived: bool
+    size_bytes: int
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    """Normalize a datetime to timezone-aware UTC."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _session_lock_paths(rollout_path: Path) -> tuple[Path, Path]:
+    """Return candidate sidecar lock paths associated with ``rollout_path``."""
+    return (
+        rollout_path.with_suffix(".lock"),
+        rollout_path.with_name(f"{rollout_path.name}.lock"),
+    )
+
+
+def _is_file_locked_sync(path: Path) -> bool:
+    """Non-blockingly probe whether ``path`` currently holds an advisory file lock."""
+    if not path.exists():
+        return False
+    try:
+        with path.open("rb") as handle:
+            fd = handle.fileno()
+            if sys.platform == "win32":
+                import msvcrt
+
+                handle.seek(0)
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                except OSError:
+                    return True
+                with contextlib.suppress(OSError):
+                    handle.seek(0)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                return False
+            else:
+                import fcntl
+
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    return True
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                return False
+    except FileNotFoundError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _is_session_locked_sync(rollout_path: Path) -> bool:
+    """Return True if either the rollout file or a sidecar lock file is locked."""
+    if _is_file_locked_sync(rollout_path):
+        return True
+    return any(_is_file_locked_sync(lock_path) for lock_path in _session_lock_paths(rollout_path))
 
 
 @contextlib.contextmanager
@@ -514,17 +592,198 @@ class JsonlRolloutStore:
             else:
                 self._threads.pop(thread_id, None)
 
+    def _evict_thread_cache(self, thread_id: str) -> bool:
+        removed_cache = self._threads.pop(thread_id, None) is not None
+        stale_turn_ids = [
+            turn_id for turn_id, turn in self._turns.items() if turn.thread_id == thread_id
+        ]
+        for turn_id in stale_turn_ids:
+            self._turns.pop(turn_id, None)
+        return removed_cache
+
+    def _list_rollout_files_with_stats_sync(self) -> list[tuple[Path, float, int]]:
+        if not self._sessions_dir.exists():
+            return []
+        entries: list[tuple[Path, float, int]] = []
+        for path in sorted(self._sessions_dir.glob("*.jsonl")):
+            if not path.is_file():
+                continue
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            size_bytes = stat.st_size
+            for lock_path in _session_lock_paths(path):
+                with contextlib.suppress(OSError):
+                    if lock_path.is_file():
+                        size_bytes += lock_path.stat().st_size
+            entries.append((path, stat.st_mtime, size_bytes))
+        return entries
+
+    def _unlink_session_files_sync(self, path: Path) -> tuple[bool, int]:
+        try:
+            stat = path.stat()
+        except OSError:
+            return False, 0
+
+        try:
+            path.unlink()
+        except OSError:
+            return False, 0
+
+        freed = stat.st_size
+        for lock_path in _session_lock_paths(path):
+            try:
+                lock_stat = lock_path.stat()
+                lock_path.unlink()
+                freed += lock_stat.st_size
+            except OSError:
+                pass
+        return True, freed
+
+    async def prune_sessions(
+        self,
+        *,
+        retention_days: int | None = None,
+        max_sessions: int | None = None,
+        archived_only: bool = False,
+        active_thread_ids: Collection[str] = (),
+        dry_run: bool = False,
+        now: datetime | None = None,
+    ) -> PruneReport:
+        """Prune old or excess session JSONL rollouts under an opt-in retention policy.
+
+        When both ``retention_days`` and ``max_sessions`` are ``None``, pruning is
+        disabled and an empty ``PruneReport`` is returned without touching disk.
+        """
+        if retention_days is not None and (isinstance(retention_days, bool) or retention_days < 1):
+            raise ValueError(f"retention_days must be >= 1, got {retention_days!r}")
+        if max_sessions is not None and (isinstance(max_sessions, bool) or max_sessions < 1):
+            raise ValueError(f"max_sessions must be >= 1, got {max_sessions!r}")
+        if retention_days is None and max_sessions is None:
+            return PruneReport(
+                pruned_thread_ids=[],
+                skipped_active_ids=[],
+                freed_bytes=0,
+                dry_run=dry_run,
+            )
+
+        raw_entries = await asyncio.to_thread(self._list_rollout_files_with_stats_sync)
+        if not raw_entries:
+            return PruneReport(
+                pruned_thread_ids=[],
+                skipped_active_ids=[],
+                freed_bytes=0,
+                dry_run=dry_run,
+            )
+
+        candidates: list[_PruneCandidate] = []
+        for path, mtime, size_bytes in raw_entries:
+            thread_id = path.stem
+            thread: Thread | None = None
+            existing_lock = self._locks.get(thread_id)
+            if existing_lock is not None and existing_lock.locked():
+                thread = self._threads.get(thread_id)
+            else:
+                try:
+                    thread = await self.reconstruct_thread(thread_id)
+                except (OSError, ValidationError, ValueError):
+                    thread = self._threads.get(thread_id)
+
+            if thread is not None:
+                updated_at = _ensure_utc(thread.updated_at)
+                archived = thread.archived
+            else:
+                updated_at = datetime.fromtimestamp(mtime, tz=UTC)
+                archived = False
+
+            if archived_only and not archived:
+                continue
+
+            candidates.append(
+                _PruneCandidate(
+                    thread_id=thread_id,
+                    path=path,
+                    updated_at=updated_at,
+                    archived=archived,
+                    size_bytes=size_bytes,
+                )
+            )
+
+        reference_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
+        cutoff = (
+            reference_now - timedelta(days=retention_days) if retention_days is not None else None
+        )
+
+        eligible: list[_PruneCandidate] = []
+        remaining: list[_PruneCandidate] = []
+        for candidate in candidates:
+            if cutoff is not None and candidate.updated_at < cutoff:
+                eligible.append(candidate)
+            else:
+                remaining.append(candidate)
+
+        if max_sessions is not None and len(remaining) > max_sessions:
+            remaining.sort(key=lambda item: (item.updated_at, item.thread_id), reverse=True)
+            eligible.extend(remaining[max_sessions:])
+
+        eligible.sort(key=lambda item: (item.updated_at, item.thread_id))
+
+        active_set = set(active_thread_ids)
+        pruned_thread_ids: list[str] = []
+        skipped_active_ids: list[str] = []
+        freed_bytes = 0
+
+        for candidate in eligible:
+            if candidate.thread_id in active_set:
+                skipped_active_ids.append(candidate.thread_id)
+                continue
+
+            existing_lock = self._locks.get(candidate.thread_id)
+            if existing_lock is not None and existing_lock.locked():
+                skipped_active_ids.append(candidate.thread_id)
+                continue
+
+            if dry_run:
+                is_locked = await asyncio.to_thread(_is_session_locked_sync, candidate.path)
+                if is_locked:
+                    skipped_active_ids.append(candidate.thread_id)
+                    continue
+                pruned_thread_ids.append(candidate.thread_id)
+                freed_bytes += candidate.size_bytes
+                continue
+
+            async with self._get_lock(candidate.thread_id):
+                is_locked = await asyncio.to_thread(_is_session_locked_sync, candidate.path)
+                if is_locked:
+                    skipped_active_ids.append(candidate.thread_id)
+                    continue
+
+                deleted, deleted_bytes = await asyncio.to_thread(
+                    self._unlink_session_files_sync, candidate.path
+                )
+                if not deleted:
+                    if await asyncio.to_thread(candidate.path.exists):
+                        skipped_active_ids.append(candidate.thread_id)
+                    continue
+
+                self._evict_thread_cache(candidate.thread_id)
+                pruned_thread_ids.append(candidate.thread_id)
+                freed_bytes += deleted_bytes
+
+        return PruneReport(
+            pruned_thread_ids=pruned_thread_ids,
+            skipped_active_ids=skipped_active_ids,
+            freed_bytes=freed_bytes,
+            dry_run=dry_run,
+        )
+
     async def delete_thread(self, thread_id: str) -> bool:
         """Remove a thread's rollout file and in-memory cache entries."""
         path = self.rollout_path(thread_id)
         async with self._get_lock(thread_id):
             existed_on_disk = await asyncio.to_thread(self._unlink_sync, path)
-            removed_cache = self._threads.pop(thread_id, None) is not None
-            stale_turn_ids = [
-                turn_id for turn_id, turn in self._turns.items() if turn.thread_id == thread_id
-            ]
-            for turn_id in stale_turn_ids:
-                self._turns.pop(turn_id, None)
+            removed_cache = self._evict_thread_cache(thread_id)
             return existed_on_disk or removed_cache
 
     async def save_turn(self, turn: Turn) -> None:

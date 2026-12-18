@@ -8,7 +8,7 @@ import contextlib
 import threading
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
 from types import TracebackType
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 from codex_protocol import (
     ApprovalDecision,
@@ -18,9 +18,14 @@ from codex_protocol import (
     ContextCompactionItem,
     InitializeResult,
     InputItem,
+    PermissionPathAccess,
+    PermissionPathGrantResult,
+    PermissionPathListResult,
+    PermissionPathRevokeResult,
     ProtocolEvent,
     ReasoningEffort,
     Thread,
+    ThreadPruneResult,
     ThreadResumeResult,
     ThreadRevertResult,
     Turn,
@@ -282,6 +287,43 @@ class Codex:
     ) -> CodexConfig:
         return self._run(self._async_client.config_update(config, persist=persist))
 
+    def permissions_grant_path(
+        self,
+        path: str,
+        *,
+        access: PermissionPathAccess = "ro",
+        profile: str | None = None,
+    ) -> PermissionPathGrantResult:
+        return self._run(
+            self._async_client.permissions_grant_path(
+                path,
+                access=access,
+                profile=profile,
+            )
+        )
+
+    def permissions_revoke_path(
+        self,
+        path: str,
+        *,
+        access: Literal["ro", "rw", "all"] = "all",
+        profile: str | None = None,
+    ) -> PermissionPathRevokeResult:
+        return self._run(
+            self._async_client.permissions_revoke_path(
+                path,
+                access=access,
+                profile=profile,
+            )
+        )
+
+    def permissions_list_paths(
+        self,
+        *,
+        profile: str | None = None,
+    ) -> PermissionPathListResult:
+        return self._run(self._async_client.permissions_list_paths(profile=profile))
+
     def thread_start(
         self,
         *,
@@ -374,6 +416,23 @@ class Codex:
 
     def thread_delete(self, thread_id: str) -> bool:
         return self._run(self._async_client.thread_delete(thread_id))
+
+    def thread_prune(
+        self,
+        *,
+        retention_days: int | None = None,
+        max_sessions: int | None = None,
+        archived_only: bool | None = None,
+        dry_run: bool = False,
+    ) -> ThreadPruneResult:
+        return self._run(
+            self._async_client.thread_prune(
+                retention_days=retention_days,
+                max_sessions=max_sessions,
+                archived_only=archived_only,
+                dry_run=dry_run,
+            )
+        )
 
     def thread_compact(self, thread_id: str) -> ContextCompactionItem:
         return self._run(self._async_client.thread_compact(thread_id))

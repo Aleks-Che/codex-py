@@ -4,10 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
 import ipaddress
+import os
+import re
+import secrets
+import shutil
 import socket
+import sys
+import tempfile
 from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
 from types import TracebackType
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from codex_protocol import NetworkPolicy
@@ -540,6 +550,7 @@ class LocalNetworkProxy:
         *,
         host: str = "127.0.0.1",
         port: int = 0,
+        unix_socket_path: str | Path | None = None,
     ) -> None:
         self._policy = policy
         self._matcher = DomainMatcher(policy)
@@ -547,6 +558,11 @@ class LocalNetworkProxy:
         self._requested_port = port
         self._bound_port: int | None = None
         self._server: asyncio.Server | None = None
+        self._unix_socket_path: Path | None = (
+            Path(unix_socket_path) if unix_socket_path is not None else None
+        )
+        self._unix_server: asyncio.Server | None = None
+        self._unix_socket_created: bool = False
         self._active_tasks: set[asyncio.Task[None]] = set()
 
     @property
@@ -566,6 +582,11 @@ class LocalNetworkProxy:
         """Return the proxy URL (``http://<host>:<port>``) once started."""
         return f"http://{self._host}:{self.port}"
 
+    @property
+    def unix_socket_path(self) -> Path | None:
+        """Return the configured Unix domain socket path, if any."""
+        return self._unix_socket_path
+
     async def start(self) -> str:
         """Start listening for proxy requests and return ``http://<host>:<port>``."""
         if self._server is not None:
@@ -582,16 +603,71 @@ class LocalNetworkProxy:
             raise RuntimeError("LocalNetworkProxy failed to bind any listening socket.")
         sockname = sockets[0].getsockname()
         self._bound_port = int(sockname[1])
+
+        if (
+            self._unix_socket_path is not None
+            and self._unix_server is None
+            and hasattr(asyncio, "start_unix_server")
+        ):
+            try:
+                await self.start_unix(self._unix_socket_path)
+            except BaseException:
+                await self.close()
+                raise
+
         return self.url
 
+    async def start_unix(self, socket_path: str | Path) -> Path:
+        """Start an additional POSIX Unix domain socket listener on ``socket_path``."""
+        start_unix_server: Any = getattr(asyncio, "start_unix_server", None)
+        if start_unix_server is None:
+            raise NotImplementedError(
+                "Unix domain socket listeners are not supported on this platform."
+            )
+
+        path = Path(socket_path)
+        if self._unix_server is not None:
+            if self._unix_socket_path == path:
+                return path
+            raise RuntimeError("LocalNetworkProxy Unix socket listener is already started.")
+
+        parent = path.parent
+        parent_existed = parent.exists()
+        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not parent_existed:
+            with contextlib.suppress(OSError):
+                os.chmod(parent, 0o700)
+
+        if path.exists() or path.is_symlink():
+            if path.is_dir() and not path.is_symlink():
+                raise IsADirectoryError(f"Unix socket path points to a directory: {path}")
+            path.unlink()
+
+        server: asyncio.Server = await start_unix_server(
+            self._spawn_client_handler,
+            path=str(path),
+        )
+        self._unix_server = server
+        self._unix_socket_path = path
+        self._unix_socket_created = True
+        if path.exists():
+            with contextlib.suppress(OSError):
+                os.chmod(path, 0o600)
+        return path
+
     async def close(self) -> None:
-        """Stop the proxy server and cancel any in-flight connections."""
+        """Stop the proxy server(s), cancel in-flight connections, and clean up any UDS file."""
         server = self._server
         self._server = None
         self._bound_port = None
 
+        unix_server = self._unix_server
+        self._unix_server = None
+
         if server is not None:
             server.close()
+        if unix_server is not None:
+            unix_server.close()
 
         tasks = list(self._active_tasks)
         for task in tasks:
@@ -602,6 +678,17 @@ class LocalNetworkProxy:
 
         if server is not None:
             await server.wait_closed()
+        if unix_server is not None:
+            await unix_server.wait_closed()
+
+        if self._unix_socket_created and self._unix_socket_path is not None:
+            with contextlib.suppress(OSError):
+                self._unix_socket_path.unlink(missing_ok=True)
+            self._unix_socket_created = False
+
+    async def stop(self) -> None:
+        """Alias for :meth:`close`."""
+        await self.close()
 
     async def __aenter__(self) -> LocalNetworkProxy:
         await self.start()
@@ -892,3 +979,982 @@ class LocalNetworkProxy:
             with contextlib.suppress(OSError, RuntimeError):
                 upstream_writer.close()
                 await upstream_writer.wait_closed()
+
+
+# ---------------------------------------------------------------------------
+# Windows Named Pipe SDDL helpers & pure-ctypes overlapped bridge
+# ---------------------------------------------------------------------------
+
+_NAMED_PIPE_PREFIX = "\\\\.\\pipe\\"
+_PIPE_LEAF_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_WINDOWS_SID_RE = re.compile(r"^S-1-(?:0|[1-9]\d{0,14})(?:-(?:0|[1-9]\d{0,9})){1,15}$")
+_MAX_SID_AUTHORITY = (1 << 48) - 1
+_MAX_SID_SUBAUTHORITY = (1 << 32) - 1
+
+
+def validate_windows_sid(sid: str) -> str:
+    """Strictly validate a Windows SID string (e.g. ``S-1-15-2-...``) to prevent SDDL injection."""
+    if not isinstance(sid, str) or not _WINDOWS_SID_RE.fullmatch(sid):
+        raise ValueError(f"Invalid Windows SID: {sid!r}")
+    parts = sid.split("-")
+    authority = int(parts[2])
+    if authority > _MAX_SID_AUTHORITY:
+        raise ValueError(f"Windows SID authority out of range: {sid!r}")
+    for sub in parts[3:]:
+        if int(sub) > _MAX_SID_SUBAUTHORITY:
+            raise ValueError(f"Windows SID subauthority out of range: {sid!r}")
+    return sid
+
+
+def build_named_pipe_sddl(
+    allowed_sid: str | None = None,
+    *,
+    owner_sid: str | None = None,
+) -> str:
+    """Build a strict SDDL DACL string for a host-to-sandbox Named Pipe.
+
+    Grants ``GENERIC_READ | GENERIC_WRITE`` to the pipe owner (``OW`` or validated
+    ``owner_sid``) and, when provided, to the validated ``allowed_sid`` (e.g. an
+    AppContainer package SID ``S-1-15-2-...``).
+    """
+    owner_ace_sid = validate_windows_sid(owner_sid) if owner_sid is not None else "OW"
+    aces = [f"(A;;GRGW;;;{owner_ace_sid})"]
+    if allowed_sid is not None:
+        validated = validate_windows_sid(allowed_sid)
+        aces.append(f"(A;;GRGW;;;{validated})")
+    return "D:" + "".join(aces)
+
+
+def _normalize_pipe_name(pipe_name: str | None) -> str:
+    """Normalize and validate a Windows Named Pipe path (``\\\\.\\pipe\\<name>``)."""
+    if pipe_name is None:
+        return f"{_NAMED_PIPE_PREFIX}codex-proxy-{secrets.token_hex(12)}"
+    leaf = (
+        pipe_name[len(_NAMED_PIPE_PREFIX) :]
+        if pipe_name.startswith(_NAMED_PIPE_PREFIX)
+        else pipe_name
+    )
+    if not _PIPE_LEAF_RE.fullmatch(leaf):
+        raise ValueError(f"Invalid Windows named pipe name: {pipe_name!r}")
+    return f"{_NAMED_PIPE_PREFIX}{leaf}"
+
+
+if sys.platform == "win32":
+    from ctypes import wintypes as _wt
+
+    _PIPE_ACCESS_DUPLEX = 0x00000003
+    _FILE_FLAG_OVERLAPPED = 0x40000000
+    _FILE_FLAG_FIRST_PIPE_INSTANCE = 0x00080000
+    _PIPE_TYPE_BYTE = 0x00000000
+    _PIPE_READMODE_BYTE = 0x00000000
+    _PIPE_WAIT = 0x00000000
+    _PIPE_REJECT_REMOTE_CLIENTS = 0x00000008
+    _PIPE_BUFFER_SIZE = 65_536
+    _SDDL_REVISION_1 = 1
+    _ERROR_IO_PENDING = 997
+    _ERROR_PIPE_CONNECTED = 535
+    _WAIT_OBJECT_0 = 0x00000000
+    _INFINITE = 0xFFFFFFFF
+    _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    class _SECURITY_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [
+            ("nLength", _wt.DWORD),
+            ("lpSecurityDescriptor", _wt.LPVOID),
+            ("bInheritHandle", _wt.BOOL),
+        ]
+
+    class _OVERLAPPED(ctypes.Structure):
+        _fields_ = [
+            ("Internal", ctypes.c_void_p),
+            ("InternalHigh", ctypes.c_void_p),
+            ("Offset", _wt.DWORD),
+            ("OffsetHigh", _wt.DWORD),
+            ("hEvent", _wt.HANDLE),
+        ]
+
+    class _Win32NamedPipeAPI:
+        """Private ctypes bindings for overlapped Win32 Named Pipe server operations."""
+
+        def __init__(self) -> None:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            a32 = ctypes.WinDLL("advapi32", use_last_error=True)
+
+            a32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+                _wt.LPCWSTR,
+                _wt.DWORD,
+                ctypes.POINTER(_wt.LPVOID),
+                ctypes.POINTER(_wt.ULONG),
+            ]
+            a32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = _wt.BOOL
+
+            k32.LocalFree.argtypes = [_wt.HLOCAL]
+            k32.LocalFree.restype = _wt.HLOCAL
+
+            k32.CreateNamedPipeW.argtypes = [
+                _wt.LPCWSTR,
+                _wt.DWORD,
+                _wt.DWORD,
+                _wt.DWORD,
+                _wt.DWORD,
+                _wt.DWORD,
+                _wt.DWORD,
+                ctypes.POINTER(_SECURITY_ATTRIBUTES),
+            ]
+            k32.CreateNamedPipeW.restype = _wt.HANDLE
+
+            k32.ConnectNamedPipe.argtypes = [_wt.HANDLE, ctypes.POINTER(_OVERLAPPED)]
+            k32.ConnectNamedPipe.restype = _wt.BOOL
+
+            k32.ReadFile.argtypes = [
+                _wt.HANDLE,
+                _wt.LPVOID,
+                _wt.DWORD,
+                ctypes.POINTER(_wt.DWORD),
+                ctypes.POINTER(_OVERLAPPED),
+            ]
+            k32.ReadFile.restype = _wt.BOOL
+
+            k32.WriteFile.argtypes = [
+                _wt.HANDLE,
+                _wt.LPCVOID,
+                _wt.DWORD,
+                ctypes.POINTER(_wt.DWORD),
+                ctypes.POINTER(_OVERLAPPED),
+            ]
+            k32.WriteFile.restype = _wt.BOOL
+
+            k32.CreateEventW.argtypes = [_wt.LPVOID, _wt.BOOL, _wt.BOOL, _wt.LPCWSTR]
+            k32.CreateEventW.restype = _wt.HANDLE
+
+            k32.SetEvent.argtypes = [_wt.HANDLE]
+            k32.SetEvent.restype = _wt.BOOL
+
+            k32.WaitForMultipleObjects.argtypes = [
+                _wt.DWORD,
+                ctypes.POINTER(_wt.HANDLE),
+                _wt.BOOL,
+                _wt.DWORD,
+            ]
+            k32.WaitForMultipleObjects.restype = _wt.DWORD
+
+            k32.CancelIoEx.argtypes = [_wt.HANDLE, ctypes.POINTER(_OVERLAPPED)]
+            k32.CancelIoEx.restype = _wt.BOOL
+
+            k32.GetOverlappedResult.argtypes = [
+                _wt.HANDLE,
+                ctypes.POINTER(_OVERLAPPED),
+                ctypes.POINTER(_wt.DWORD),
+                _wt.BOOL,
+            ]
+            k32.GetOverlappedResult.restype = _wt.BOOL
+
+            k32.CloseHandle.argtypes = [_wt.HANDLE]
+            k32.CloseHandle.restype = _wt.BOOL
+
+            self._k32 = k32
+            self._a32 = a32
+
+        def create_security_descriptor(self, sddl: str) -> int:
+            sd_ptr = _wt.LPVOID()
+            ok = self._a32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl,
+                _SDDL_REVISION_1,
+                ctypes.byref(sd_ptr),
+                None,
+            )
+            if not ok or not sd_ptr.value:
+                err = ctypes.get_last_error()
+                raise ctypes.WinError(err)
+            return int(sd_ptr.value)
+
+        def local_free(self, ptr: int) -> None:
+            if ptr:
+                self._k32.LocalFree(_wt.HLOCAL(ptr))
+
+        def create_event(
+            self,
+            *,
+            manual_reset: bool = True,
+            initial_state: bool = False,
+        ) -> int:
+            handle = self._k32.CreateEventW(None, manual_reset, initial_state, None)
+            if not handle:
+                err = ctypes.get_last_error()
+                raise ctypes.WinError(err)
+            return int(handle)
+
+        def set_event(self, handle: int) -> None:
+            if handle:
+                self._k32.SetEvent(_wt.HANDLE(handle))
+
+        def close_handle(self, handle: int) -> None:
+            if handle and handle != _INVALID_HANDLE_VALUE:
+                self._k32.CloseHandle(_wt.HANDLE(handle))
+
+        def create_named_pipe(
+            self,
+            pipe_name: str,
+            *,
+            security_descriptor: int,
+            max_instances: int,
+            first_instance: bool,
+        ) -> int:
+            open_mode = _PIPE_ACCESS_DUPLEX | _FILE_FLAG_OVERLAPPED
+            if first_instance:
+                open_mode |= _FILE_FLAG_FIRST_PIPE_INSTANCE
+            pipe_mode = (
+                _PIPE_TYPE_BYTE
+                | _PIPE_READMODE_BYTE
+                | _PIPE_WAIT
+                | _PIPE_REJECT_REMOTE_CLIENTS
+            )
+            sa = _SECURITY_ATTRIBUTES(
+                ctypes.sizeof(_SECURITY_ATTRIBUTES),
+                _wt.LPVOID(security_descriptor),
+                False,
+            )
+            handle = self._k32.CreateNamedPipeW(
+                pipe_name,
+                open_mode,
+                pipe_mode,
+                max_instances,
+                _PIPE_BUFFER_SIZE,
+                _PIPE_BUFFER_SIZE,
+                0,
+                ctypes.byref(sa),
+            )
+            if handle is None or handle == _INVALID_HANDLE_VALUE:
+                err = ctypes.get_last_error()
+                raise ctypes.WinError(err)
+            return int(handle)
+
+        def connect_named_pipe(self, pipe_handle: int, stop_event: int) -> bool:
+            connect_ev = self.create_event(manual_reset=True, initial_state=False)
+            ov = _OVERLAPPED(hEvent=_wt.HANDLE(connect_ev))
+            try:
+                ok = self._k32.ConnectNamedPipe(_wt.HANDLE(pipe_handle), ctypes.byref(ov))
+                if ok:
+                    return True
+                err = ctypes.get_last_error()
+                if err == _ERROR_PIPE_CONNECTED:
+                    return True
+                if err != _ERROR_IO_PENDING:
+                    return False
+
+                handles = (_wt.HANDLE * 2)(_wt.HANDLE(stop_event), _wt.HANDLE(connect_ev))
+                wait_rc = self._k32.WaitForMultipleObjects(2, handles, False, _INFINITE)
+                transferred = _wt.DWORD(0)
+                if wait_rc == _WAIT_OBJECT_0 + 1:
+                    return bool(
+                        self._k32.GetOverlappedResult(
+                            _wt.HANDLE(pipe_handle),
+                            ctypes.byref(ov),
+                            ctypes.byref(transferred),
+                            False,
+                        )
+                    )
+                self._k32.CancelIoEx(_wt.HANDLE(pipe_handle), ctypes.byref(ov))
+                self._k32.GetOverlappedResult(
+                    _wt.HANDLE(pipe_handle),
+                    ctypes.byref(ov),
+                    ctypes.byref(transferred),
+                    True,
+                )
+                return False
+            finally:
+                self.close_handle(connect_ev)
+
+        def read_pipe(
+            self,
+            pipe_handle: int,
+            max_bytes: int,
+            stop_event: int,
+            conn_done_event: int,
+        ) -> bytes:
+            buf = ctypes.create_string_buffer(max_bytes)
+            nread = _wt.DWORD(0)
+            io_ev = self.create_event(manual_reset=True, initial_state=False)
+            ov = _OVERLAPPED(hEvent=_wt.HANDLE(io_ev))
+            try:
+                ok = self._k32.ReadFile(
+                    _wt.HANDLE(pipe_handle),
+                    buf,
+                    max_bytes,
+                    ctypes.byref(nread),
+                    ctypes.byref(ov),
+                )
+                if ok:
+                    return buf.raw[: nread.value]
+                err = ctypes.get_last_error()
+                if err != _ERROR_IO_PENDING:
+                    return b""
+
+                handles = (_wt.HANDLE * 3)(
+                    _wt.HANDLE(stop_event),
+                    _wt.HANDLE(conn_done_event),
+                    _wt.HANDLE(io_ev),
+                )
+                wait_rc = self._k32.WaitForMultipleObjects(3, handles, False, _INFINITE)
+                if wait_rc == _WAIT_OBJECT_0 + 2:
+                    if self._k32.GetOverlappedResult(
+                        _wt.HANDLE(pipe_handle),
+                        ctypes.byref(ov),
+                        ctypes.byref(nread),
+                        False,
+                    ):
+                        return buf.raw[: nread.value]
+                    return b""
+                self._k32.CancelIoEx(_wt.HANDLE(pipe_handle), ctypes.byref(ov))
+                self._k32.GetOverlappedResult(
+                    _wt.HANDLE(pipe_handle),
+                    ctypes.byref(ov),
+                    ctypes.byref(nread),
+                    True,
+                )
+                return b""
+            finally:
+                self.close_handle(io_ev)
+
+        def write_pipe(
+            self,
+            pipe_handle: int,
+            data: bytes,
+            stop_event: int,
+            conn_done_event: int,
+        ) -> bool:
+            offset = 0
+            total = len(data)
+            while offset < total:
+                chunk = data[offset:]
+                written = _wt.DWORD(0)
+                io_ev = self.create_event(manual_reset=True, initial_state=False)
+                ov = _OVERLAPPED(hEvent=_wt.HANDLE(io_ev))
+                try:
+                    ok = self._k32.WriteFile(
+                        _wt.HANDLE(pipe_handle),
+                        chunk,
+                        len(chunk),
+                        ctypes.byref(written),
+                        ctypes.byref(ov),
+                    )
+                    if ok:
+                        n = written.value
+                    else:
+                        err = ctypes.get_last_error()
+                        if err != _ERROR_IO_PENDING:
+                            return False
+                        handles = (_wt.HANDLE * 3)(
+                            _wt.HANDLE(stop_event),
+                            _wt.HANDLE(conn_done_event),
+                            _wt.HANDLE(io_ev),
+                        )
+                        wait_rc = self._k32.WaitForMultipleObjects(
+                            3,
+                            handles,
+                            False,
+                            _INFINITE,
+                        )
+                        if wait_rc == _WAIT_OBJECT_0 + 2:
+                            if not self._k32.GetOverlappedResult(
+                                _wt.HANDLE(pipe_handle),
+                                ctypes.byref(ov),
+                                ctypes.byref(written),
+                                False,
+                            ):
+                                return False
+                            n = written.value
+                        else:
+                            self._k32.CancelIoEx(_wt.HANDLE(pipe_handle), ctypes.byref(ov))
+                            self._k32.GetOverlappedResult(
+                                _wt.HANDLE(pipe_handle),
+                                ctypes.byref(ov),
+                                ctypes.byref(written),
+                                True,
+                            )
+                            return False
+                finally:
+                    self.close_handle(io_ev)
+                if n == 0:
+                    return False
+                offset += n
+            return True
+
+    _WIN32_PIPE_API: _Win32NamedPipeAPI | None = None
+
+    def _get_win32_pipe_api() -> _Win32NamedPipeAPI:
+        global _WIN32_PIPE_API
+        if _WIN32_PIPE_API is None:
+            _WIN32_PIPE_API = _Win32NamedPipeAPI()
+        return _WIN32_PIPE_API
+else:
+
+    def _get_win32_pipe_api() -> Any:
+        raise NotImplementedError("NamedPipeProxyBridge is only supported on Windows.")
+
+
+class NamedPipeProxyBridge:
+    """Windows Named Pipe server bridge forwarding bytes to a local ``LocalNetworkProxy``.
+
+    On Windows, zero-capability AppContainer processes cannot open loopback TCP sockets,
+    but they can open a host Named Pipe whose DACL grants ``GENERIC_READ | GENERIC_WRITE``
+    to their AppContainer SID without requiring elevation.
+    """
+
+    def __init__(
+        self,
+        target_host: str,
+        target_port: int,
+        *,
+        pipe_name: str | None = None,
+        allowed_sid: str | None = None,
+        max_instances: int = 64,
+    ) -> None:
+        if not (1 <= target_port <= 65535):
+            raise ValueError(f"target_port must be in 1..65535, got {target_port}.")
+        if not (1 <= max_instances <= 255):
+            raise ValueError(f"max_instances must be in 1..255, got {max_instances}.")
+
+        self._target_host = target_host
+        self._target_port = target_port
+        self._pipe_name = _normalize_pipe_name(pipe_name)
+        self._allowed_sid = validate_windows_sid(allowed_sid) if allowed_sid is not None else None
+        self._sddl = build_named_pipe_sddl(self._allowed_sid)
+        self._max_instances = max_instances
+
+        self._stopping = False
+        self._stop_event: int = 0
+        self._security_descriptor: int = 0
+        self._accept_task: asyncio.Task[None] | None = None
+        self._active_tasks: set[asyncio.Task[None]] = set()
+
+    @property
+    def pipe_name(self) -> str:
+        """Return the full Windows Named Pipe path (``\\\\.\\pipe\\...``)."""
+        return self._pipe_name
+
+    @property
+    def target_host(self) -> str:
+        """Return the upstream local proxy host."""
+        return self._target_host
+
+    @property
+    def target_port(self) -> int:
+        """Return the upstream local proxy TCP port."""
+        return self._target_port
+
+    @property
+    def allowed_sid(self) -> str | None:
+        """Return the optional validated Windows SID granted pipe access."""
+        return self._allowed_sid
+
+    @property
+    def sddl(self) -> str:
+        """Return the SDDL security descriptor string applied to the Named Pipe."""
+        return self._sddl
+
+    async def start(self) -> str:
+        """Create the Named Pipe listener and start accepting clients."""
+        if sys.platform != "win32":
+            raise NotImplementedError("NamedPipeProxyBridge is only supported on Windows.")
+        if self._accept_task is not None:
+            return self._pipe_name
+
+        api = _get_win32_pipe_api()
+        self._stopping = False
+        sd = api.create_security_descriptor(self._sddl)
+        stop_ev = 0
+        first_pipe = 0
+        try:
+            stop_ev = api.create_event(manual_reset=True, initial_state=False)
+            first_pipe = api.create_named_pipe(
+                self._pipe_name,
+                security_descriptor=sd,
+                max_instances=self._max_instances,
+                first_instance=True,
+            )
+        except BaseException:
+            if first_pipe:
+                api.close_handle(first_pipe)
+            if stop_ev:
+                api.close_handle(stop_ev)
+            api.local_free(sd)
+            raise
+
+        self._security_descriptor = sd
+        self._stop_event = stop_ev
+        self._accept_task = asyncio.create_task(self._accept_loop(first_pipe))
+        return self._pipe_name
+
+    async def stop(self) -> None:
+        """Signal shutdown, cancel pending pipe I/O cleanly, and release all Win32 handles."""
+        if sys.platform != "win32":
+            return
+
+        api = _get_win32_pipe_api()
+        self._stopping = True
+        if self._stop_event:
+            api.set_event(self._stop_event)
+
+        accept_task = self._accept_task
+        self._accept_task = None
+        if accept_task is not None:
+            await asyncio.gather(accept_task, return_exceptions=True)
+
+        tasks = list(self._active_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._active_tasks.clear()
+
+        if self._stop_event:
+            api.close_handle(self._stop_event)
+            self._stop_event = 0
+        if self._security_descriptor:
+            api.local_free(self._security_descriptor)
+            self._security_descriptor = 0
+
+    async def close(self) -> None:
+        """Alias for :meth:`stop`."""
+        await self.stop()
+
+    async def __aenter__(self) -> NamedPipeProxyBridge:
+        await self.start()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        del exc_type, exc, tb
+        await self.stop()
+
+    async def _accept_loop(self, first_pipe: int) -> None:
+        if sys.platform != "win32":
+            return
+
+        api = _get_win32_pipe_api()
+        loop = asyncio.get_running_loop()
+        current_pipe = first_pipe
+
+        while not self._stopping and current_pipe:
+            fut = loop.run_in_executor(
+                None,
+                api.connect_named_pipe,
+                current_pipe,
+                self._stop_event,
+            )
+            try:
+                connected = await asyncio.shield(fut)
+            except asyncio.CancelledError:
+                api.set_event(self._stop_event)
+                with contextlib.suppress(Exception):
+                    await fut
+                api.close_handle(current_pipe)
+                return
+
+            if not connected or self._stopping:
+                api.close_handle(current_pipe)
+                return
+
+            accepted_pipe = current_pipe
+            current_pipe = 0
+
+            # Pre-create the next pipe instance immediately so concurrent clients do not wait.
+            if not self._stopping:
+                try:
+                    current_pipe = api.create_named_pipe(
+                        self._pipe_name,
+                        security_descriptor=self._security_descriptor,
+                        max_instances=self._max_instances,
+                        first_instance=False,
+                    )
+                except OSError:
+                    current_pipe = 0
+
+            task = asyncio.create_task(self._handle_pipe_client(accepted_pipe))
+            self._active_tasks.add(task)
+            task.add_done_callback(self._active_tasks.discard)
+
+        if current_pipe:
+            api.close_handle(current_pipe)
+
+    async def _handle_pipe_client(self, pipe_handle: int) -> None:
+        if sys.platform != "win32":
+            return
+
+        api = _get_win32_pipe_api()
+        conn_done_event = api.create_event(manual_reset=True, initial_state=False)
+        tcp_writer: asyncio.StreamWriter | None = None
+        try:
+            tcp_reader, connected_writer = await asyncio.wait_for(
+                asyncio.open_connection(self._target_host, self._target_port),
+                timeout=_CONNECT_TIMEOUT,
+            )
+            tcp_writer = connected_writer
+
+            p2t = asyncio.create_task(
+                self._pipe_to_tcp(pipe_handle, connected_writer, conn_done_event)
+            )
+            t2p = asyncio.create_task(
+                self._tcp_to_pipe(pipe_handle, tcp_reader, conn_done_event)
+            )
+            try:
+                await asyncio.gather(p2t, t2p)
+            except BaseException:
+                api.set_event(conn_done_event)
+                p2t.cancel()
+                t2p.cancel()
+                await asyncio.gather(p2t, t2p, return_exceptions=True)
+                raise
+        except (OSError, ConnectionError, TimeoutError, asyncio.CancelledError):
+            pass
+        finally:
+            if tcp_writer is not None:
+                with contextlib.suppress(OSError, RuntimeError):
+                    tcp_writer.close()
+                    await tcp_writer.wait_closed()
+            # Close server pipe handle without DisconnectNamedPipe so buffered response
+            # bytes remain readable by the client until EOF (ERROR_BROKEN_PIPE).
+            api.close_handle(pipe_handle)
+            api.close_handle(conn_done_event)
+
+    async def _pipe_to_tcp(
+        self,
+        pipe_handle: int,
+        tcp_writer: asyncio.StreamWriter,
+        conn_done_event: int,
+    ) -> None:
+        if sys.platform != "win32":
+            return
+
+        api = _get_win32_pipe_api()
+        loop = asyncio.get_running_loop()
+        try:
+            while not self._stopping:
+                fut = loop.run_in_executor(
+                    None,
+                    api.read_pipe,
+                    pipe_handle,
+                    _PIPE_CHUNK_SIZE,
+                    self._stop_event,
+                    conn_done_event,
+                )
+                try:
+                    chunk = await asyncio.shield(fut)
+                except asyncio.CancelledError:
+                    api.set_event(conn_done_event)
+                    with contextlib.suppress(Exception):
+                        await fut
+                    raise
+                if not chunk:
+                    break
+                tcp_writer.write(chunk)
+                await tcp_writer.drain()
+        except (OSError, ConnectionError, asyncio.CancelledError):
+            pass
+        finally:
+            if tcp_writer.can_write_eof():
+                with contextlib.suppress(OSError, RuntimeError):
+                    tcp_writer.write_eof()
+
+    async def _tcp_to_pipe(
+        self,
+        pipe_handle: int,
+        tcp_reader: asyncio.StreamReader,
+        conn_done_event: int,
+    ) -> None:
+        if sys.platform != "win32":
+            return
+
+        api = _get_win32_pipe_api()
+        loop = asyncio.get_running_loop()
+        try:
+            while not self._stopping:
+                chunk = await tcp_reader.read(_PIPE_CHUNK_SIZE)
+                if not chunk:
+                    break
+                fut = loop.run_in_executor(
+                    None,
+                    api.write_pipe,
+                    pipe_handle,
+                    chunk,
+                    self._stop_event,
+                    conn_done_event,
+                )
+                try:
+                    wrote = await asyncio.shield(fut)
+                except asyncio.CancelledError:
+                    api.set_event(conn_done_event)
+                    with contextlib.suppress(Exception):
+                        await fut
+                    raise
+                if not wrote:
+                    break
+        except (OSError, ConnectionError, asyncio.CancelledError):
+            pass
+        finally:
+            api.set_event(conn_done_event)
+
+
+WindowsNamedPipeProxyBridge = NamedPipeProxyBridge
+
+
+# ---------------------------------------------------------------------------
+# ManagedSandboxProxy & POSIX in-sandbox UDS loopback shim
+# ---------------------------------------------------------------------------
+
+ProxyTransport = Literal["tcp", "unix", "named_pipe"]
+
+
+@dataclass(slots=True)
+class SandboxProxyEndpoint:
+    """Resolved connection metadata and environment variables for a managed sandbox proxy."""
+
+    host: str
+    port: int
+    url: str
+    unix_socket_path: Path | None = None
+    pipe_name: str | None = None
+    proxy_env: dict[str, str] = field(default_factory=dict)
+
+
+class ManagedSandboxProxy:
+    """Async lifecycle manager for ``LocalNetworkProxy`` plus optional UDS/Named Pipe bridge."""
+
+    def __init__(
+        self,
+        policy: NetworkPolicy,
+        *,
+        transport: ProxyTransport = "tcp",
+        host: str = "127.0.0.1",
+        port: int = 0,
+        unix_socket_path: str | Path | None = None,
+        pipe_name: str | None = None,
+        allowed_sid: str | None = None,
+    ) -> None:
+        if transport not in ("tcp", "unix", "named_pipe"):
+            raise ValueError(f"Unsupported proxy transport: {transport!r}")
+        if allowed_sid is not None:
+            validate_windows_sid(allowed_sid)
+
+        self._policy = policy
+        self._transport: ProxyTransport = transport
+        self._host = host
+        self._port = port
+        self._requested_unix_socket_path: Path | None = (
+            Path(unix_socket_path) if unix_socket_path is not None else None
+        )
+        self._requested_pipe_name = pipe_name
+        self._allowed_sid = allowed_sid
+
+        self._proxy: LocalNetworkProxy | None = None
+        self._pipe_bridge: NamedPipeProxyBridge | None = None
+        self._temp_socket_dir: Path | None = None
+        self._endpoint: SandboxProxyEndpoint | None = None
+
+    @property
+    def endpoint(self) -> SandboxProxyEndpoint:
+        """Return the active ``SandboxProxyEndpoint`` once started."""
+        if self._endpoint is None:
+            raise RuntimeError("ManagedSandboxProxy has not been started.")
+        return self._endpoint
+
+    @property
+    def proxy(self) -> LocalNetworkProxy | None:
+        """Return the underlying ``LocalNetworkProxy`` instance when active."""
+        return self._proxy
+
+    @property
+    def pipe_bridge(self) -> NamedPipeProxyBridge | None:
+        """Return the underlying ``NamedPipeProxyBridge`` instance when active."""
+        return self._pipe_bridge
+
+    async def start(self) -> SandboxProxyEndpoint:
+        """Start the local proxy and configured transport bridge, returning endpoint metadata."""
+        if self._endpoint is not None:
+            return self._endpoint
+
+        proxy = LocalNetworkProxy(
+            self._policy,
+            host=self._host,
+            port=self._port,
+        )
+        self._proxy = proxy
+        try:
+            url = await proxy.start()
+            bound_unix_path: Path | None = None
+            bound_pipe_name: str | None = None
+
+            if self._transport == "unix":
+                sock_path = self._requested_unix_socket_path
+                if sock_path is None:
+                    tmp_dir = Path(tempfile.mkdtemp(prefix="codex-proxy-"))
+                    with contextlib.suppress(OSError):
+                        os.chmod(tmp_dir, 0o700)
+                    self._temp_socket_dir = tmp_dir
+                    sock_path = tmp_dir / "proxy.sock"
+                bound_unix_path = await proxy.start_unix(sock_path)
+            elif self._transport == "named_pipe":
+                bridge = NamedPipeProxyBridge(
+                    proxy.host,
+                    proxy.port,
+                    pipe_name=self._requested_pipe_name,
+                    allowed_sid=self._allowed_sid,
+                )
+                self._pipe_bridge = bridge
+                bound_pipe_name = await bridge.start()
+
+            proxy_env: dict[str, str] = {
+                "HTTP_PROXY": url,
+                "HTTPS_PROXY": url,
+                "http_proxy": url,
+                "https_proxy": url,
+                "NO_PROXY": "",
+                "no_proxy": "",
+            }
+            if bound_unix_path is not None:
+                proxy_env["CODEX_SANDBOX_PROXY_SOCKET"] = str(bound_unix_path)
+            if bound_pipe_name is not None:
+                proxy_env["CODEX_SANDBOX_PROXY_PIPE"] = bound_pipe_name
+
+            self._endpoint = SandboxProxyEndpoint(
+                host=proxy.host,
+                port=proxy.port,
+                url=url,
+                unix_socket_path=bound_unix_path,
+                pipe_name=bound_pipe_name,
+                proxy_env=proxy_env,
+            )
+            return self._endpoint
+        except BaseException:
+            await self.stop()
+            raise
+
+    async def stop(self) -> None:
+        """Stop any bridge and proxy servers and clean up temporary socket directories."""
+        self._endpoint = None
+
+        bridge = self._pipe_bridge
+        self._pipe_bridge = None
+        if bridge is not None:
+            await bridge.stop()
+
+        proxy = self._proxy
+        self._proxy = None
+        if proxy is not None:
+            await proxy.close()
+
+        tmp_dir = self._temp_socket_dir
+        self._temp_socket_dir = None
+        if tmp_dir is not None:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    async def close(self) -> None:
+        """Alias for :meth:`stop`."""
+        await self.stop()
+
+    async def __aenter__(self) -> SandboxProxyEndpoint:
+        return await self.start()
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        del exc_type, exc, tb
+        await self.stop()
+
+
+def build_uds_proxy_shim_code(uds_path: str | Path) -> str:
+    """Return compact stdlib-only Python code bridging ``127.0.0.1:<ephemeral>`` to a UDS socket.
+
+    Intended for Linux ``bwrap --unshare-net`` sandboxes where the host ``LocalNetworkProxy``
+    Unix domain socket is bind-mounted into the isolated network namespace.
+
+    - When invoked with command argv (``python3 -c <code> <cmd> [args...]``), it binds an
+      ephemeral loopback proxy listener, sets ``HTTP_PROXY``/``HTTPS_PROXY``/``NO_PROXY`` and
+      ``CODEX_SANDBOX_PROXY_SOCKET`` in the child environment, runs the command, and exits with
+      its return code.
+    - When invoked with no argv, it prints the bound ``http://127.0.0.1:<port>`` URL and serves
+      until terminated.
+    """
+    uds_str = str(uds_path)
+    if not uds_str or "\x00" in uds_str:
+        raise ValueError(f"Invalid Unix socket path for UDS proxy shim: {uds_path!r}")
+
+    uds_literal = repr(uds_str)
+    return (
+        "import os, signal, socket, subprocess, sys, threading\n"
+        f"UDS_PATH = {uds_literal}\n"
+        "def _pump(src, dst):\n"
+        "    try:\n"
+        "        while True:\n"
+        "            chunk = src.recv(16384)\n"
+        "            if not chunk:\n"
+        "                break\n"
+        "            dst.sendall(chunk)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "    finally:\n"
+        "        try:\n"
+        "            dst.shutdown(socket.SHUT_WR)\n"
+        "        except OSError:\n"
+        "            pass\n"
+        "def _handle(cli):\n"
+        "    up = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+        "    try:\n"
+        "        up.connect(UDS_PATH)\n"
+        "        t = threading.Thread(target=_pump, args=(cli, up), daemon=True)\n"
+        "        t.start()\n"
+        "        _pump(up, cli)\n"
+        "        t.join(timeout=2.0)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "    finally:\n"
+        "        for s in (cli, up):\n"
+        "            try:\n"
+        "                s.close()\n"
+        "            except OSError:\n"
+        "                pass\n"
+        "def _serve(srv):\n"
+        "    while True:\n"
+        "        try:\n"
+        "            cli, _ = srv.accept()\n"
+        "        except OSError:\n"
+        "            break\n"
+        "        threading.Thread(target=_handle, args=(cli,), daemon=True).start()\n"
+        "srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+        "srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+        "srv.bind(('127.0.0.1', 0))\n"
+        "srv.listen(64)\n"
+        "port = srv.getsockname()[1]\n"
+        "proxy_url = f'http://127.0.0.1:{port}'\n"
+        "threading.Thread(target=_serve, args=(srv,), daemon=True).start()\n"
+        "if len(sys.argv) > 1:\n"
+        "    env = os.environ.copy()\n"
+        "    for k in ('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy'):\n"
+        "        env[k] = proxy_url\n"
+        "    env['NO_PROXY'] = ''\n"
+        "    env['no_proxy'] = ''\n"
+        "    env['CODEX_SANDBOX_PROXY_SOCKET'] = UDS_PATH\n"
+        "    try:\n"
+        "        rc = subprocess.run(sys.argv[1:], env=env, check=False).returncode\n"
+        "    finally:\n"
+        "        srv.close()\n"
+        "    sys.exit(rc)\n"
+        "else:\n"
+        "    stop = threading.Event()\n"
+        "    for sig in (getattr(signal, 'SIGINT', None), getattr(signal, 'SIGTERM', None)):\n"
+        "        if sig is not None:\n"
+        "            signal.signal(sig, lambda *_: stop.set())\n"
+        "    print(proxy_url, flush=True)\n"
+        "    try:\n"
+        "        stop.wait()\n"
+        "    finally:\n"
+        "        srv.close()\n"
+    )

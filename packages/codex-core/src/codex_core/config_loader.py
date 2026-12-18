@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import datetime
 import json
 import math
 import os
@@ -12,12 +13,16 @@ import tomllib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from codex_core.paths import get_codex_home
+from codex_core.permissions import (
+    BUILTIN_PERMISSION_PROFILES,
+    validate_grantable_path,
+)
 from codex_protocol.config import PROTECTED_PROJECT_CONFIG_KEYS, CodexConfig
 from codex_protocol.items import ModelQueueEntry
-from codex_protocol.security import ProjectTrustLevel
+from codex_protocol.security import NetworkPolicy, PermissionProfile, ProjectTrustLevel
 
 TRUST_FILENAME = "trust.toml"
 CONFIG_FILENAME = "config.toml"
@@ -164,7 +169,7 @@ def _toml_key(key: str) -> str:
 
 
 def _toml_value(value: Any) -> str:
-    """Format a scalar or list-of-strings Python value as a TOML literal."""
+    """Format a scalar, temporal, list, or inline dict Python value as a TOML literal."""
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, int):
@@ -175,9 +180,101 @@ def _toml_value(value: Any) -> str:
         return repr(value)
     if isinstance(value, str):
         return _toml_quote(value)
+    if isinstance(value, datetime.datetime | datetime.date | datetime.time):
+        return value.isoformat()
     if isinstance(value, list):
         return "[" + ", ".join(_toml_value(item) for item in value) + "]"
+    if isinstance(value, dict):
+        inner = ", ".join(
+            f"{_toml_key(str(k))} = {_toml_value(v)}"
+            for k, v in value.items()
+            if v is not None
+        )
+        return "{" + inner + "}"
     raise TypeError(f"Unsupported TOML value type: {type(value).__name__}")
+
+
+def _is_array_of_tables(value: Any) -> bool:
+    """Return True when ``value`` is a non-empty list of TOML tables (dicts)."""
+    return (
+        isinstance(value, list)
+        and len(value) > 0
+        and all(isinstance(item, dict) for item in value)
+    )
+
+
+def _serialize_toml_table(
+    data: dict[str, Any],
+    prefix: list[str],
+    lines: list[str],
+    *,
+    emit_header: bool,
+) -> None:
+    """Recursively serialize a TOML mapping preserving nested tables and table arrays."""
+    scalars: list[tuple[str, Any]] = []
+    table_arrays: list[tuple[str, list[dict[str, Any]]]] = []
+    subtables: list[tuple[str, dict[str, Any]]] = []
+
+    for key, value in data.items():
+        if value is None:
+            continue
+        if isinstance(value, dict):
+            subtables.append((key, value))
+        elif _is_array_of_tables(value):
+            table_arrays.append((key, value))
+        else:
+            scalars.append((key, value))
+
+    if emit_header and (scalars or (not table_arrays and not subtables)):
+        if lines and lines[-1] != "":
+            lines.append("")
+        header = ".".join(_toml_key(part) for part in prefix)
+        lines.append(f"[{header}]")
+
+    for key, value in scalars:
+        lines.append(f"{_toml_key(key)} = {_toml_value(value)}")
+
+    for key, items in table_arrays:
+        arr_prefix = [*prefix, key]
+        arr_header = ".".join(_toml_key(part) for part in arr_prefix)
+        for item in items:
+            if lines and lines[-1] != "":
+                lines.append("")
+            lines.append(f"[[{arr_header}]]")
+            _serialize_toml_table(item, arr_prefix, lines, emit_header=False)
+
+    for key, sub in subtables:
+        _serialize_toml_table(sub, [*prefix, key], lines, emit_header=True)
+
+
+def _dump_toml_dict(data: dict[str, Any]) -> str:
+    """Serialize a TOML-compatible dictionary to a validated TOML string."""
+    lines: list[str] = []
+    _serialize_toml_table(data, [], lines, emit_header=False)
+    payload = "\n".join(lines).rstrip() + "\n" if lines else ""
+    if payload:
+        tomllib.loads(payload)
+    return payload
+
+
+def _atomic_write_toml(path: Path, payload: str, *, prefix: str = ".config.") -> Path:
+    """Validate and atomically write a TOML payload to ``path``."""
+    if payload:
+        tomllib.loads(payload)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix=".toml.tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+    return path
 
 
 def _merge_projects_mapping(
@@ -314,13 +411,22 @@ def save_user_config(config: CodexConfig, *, home: Path | None = None) -> Path:
         f"approval_policy = {_toml_value(config.approval_policy.value)}",
         f"approvals_reviewer = {_toml_value(config.approvals_reviewer.value)}",
         f"sandbox_mode = {_toml_value(config.sandbox_mode.value)}",
+        f"sandbox_extra_readable_roots = {_toml_value(config.sandbox_extra_readable_roots)}",
+        f"sandbox_extra_writable_roots = {_toml_value(config.sandbox_extra_writable_roots)}",
         f"max_command_output_bytes = {_toml_value(config.max_command_output_bytes)}",
         f"project_doc_max_bytes = {_toml_value(config.project_doc_max_bytes)}",
         f"disabled_skills = {_toml_value(sorted(set(config.disabled_skills)))}",
         f"deleted_providers = {_toml_value(sorted(set(config.deleted_providers)))}",
         f"system_prompt_language = {_toml_value(config.system_prompt_language)}",
         f"chat_storage_in_app_dir = {_toml_value(config.chat_storage_in_app_dir)}",
+        f"retention_archived_only = {_toml_value(config.retention_archived_only)}",
     ]
+    if config.default_permissions is not None and config.default_permissions.strip():
+        lines.append(f"default_permissions = {_toml_value(config.default_permissions.strip())}")
+    if config.session_retention_days is not None:
+        lines.append(f"session_retention_days = {_toml_value(config.session_retention_days)}")
+    if config.max_retained_sessions is not None:
+        lines.append(f"max_retained_sessions = {_toml_value(config.max_retained_sessions)}")
     if config.chat_storage_dir is not None and config.chat_storage_dir.strip():
         lines.append(f"chat_storage_dir = {_toml_value(config.chat_storage_dir.strip())}")
     if config.system_prompt is not None and config.system_prompt.strip():
@@ -433,23 +539,278 @@ def save_user_config(config: CodexConfig, *, home: Path | None = None) -> Path:
             lines.append(f"supported_reasoning_efforts = {_toml_value(efforts)}")
             lines.append("")
 
+    default_profile_ref = PermissionProfile(name="__default__")
+    default_network_ref = NetworkPolicy()
+    for prof_id in sorted(config.permissions):
+        prof = config.permissions[prof_id]
+        prof_key = _toml_key(prof_id)
+        lines.append(f"[permissions.{prof_key}]")
+        lines.append(f"name = {_toml_value(prof.name)}")
+        if prof.extends is not None:
+            lines.append(f"extends = {_toml_value(prof.extends)}")
+        if prof.description:
+            lines.append(f"description = {_toml_value(prof.description)}")
+        lines.append(f"writable_roots = {_toml_value(prof.writable_roots)}")
+        lines.append(f"readable_roots = {_toml_value(prof.readable_roots)}")
+        if (
+            "read_only_paths" in prof.model_fields_set
+            or prof.read_only_paths != default_profile_ref.read_only_paths
+        ):
+            lines.append(f"read_only_paths = {_toml_value(prof.read_only_paths)}")
+        if (
+            "denied_globs" in prof.model_fields_set
+            or prof.denied_globs != default_profile_ref.denied_globs
+        ):
+            lines.append(f"denied_globs = {_toml_value(prof.denied_globs)}")
+        lines.append("")
+
+        if "network" in prof.model_fields_set or prof.network != default_network_ref:
+            net = prof.network
+            lines.append(f"[permissions.{prof_key}.network]")
+            lines.append(f"enabled = {_toml_value(net.enabled)}")
+            lines.append(f"allow_domains = {_toml_value(net.allow_domains)}")
+            lines.append(f"deny_domains = {_toml_value(net.deny_domains)}")
+            lines.append(f"block_private_ips = {_toml_value(net.block_private_ips)}")
+            lines.append("")
+
     payload = "\n".join(lines)
-    tomllib.loads(payload)
+    return _atomic_write_toml(config_path, payload, prefix=".config.")
 
-    fd, tmp_name = tempfile.mkstemp(prefix=".config.", suffix=".toml.tmp", dir=resolved_home)
-    tmp_path = Path(tmp_name)
+
+def _resolve_user_config_path(config_path: Path | None = None) -> Path:
+    """Resolve the user-level ``config.toml`` target path (never project ``.codex``)."""
+    if config_path is not None:
+        return config_path.expanduser().resolve()
+    return (get_codex_home() / CONFIG_FILENAME).resolve()
+
+
+def _path_match_key(raw: str | Path) -> str:
+    """Normalize a path string for cross-platform canonical deduplication and removal."""
+    path_obj = Path(str(raw)).expanduser()
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, config_path)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink()
-        raise
+        resolved = path_obj.resolve()
+    except OSError:
+        resolved = path_obj
+    return os.path.normcase(os.path.normpath(str(resolved)))
 
-    return config_path
+
+def _validate_user_config_dict(raw_data: dict[str, Any]) -> CodexConfig:
+    """Merge a user config TOML dictionary onto defaults and validate as ``CodexConfig``."""
+    merged = deep_merge(CodexConfig().model_dump(mode="json"), raw_data)
+    raw_deleted = merged.get("deleted_providers")
+    raw_providers = merged.get("model_providers")
+    if isinstance(raw_deleted, list) and isinstance(raw_providers, dict):
+        for pid in raw_deleted:
+            if isinstance(pid, str):
+                raw_providers.pop(pid, None)
+    return CodexConfig.model_validate(merged)
+
+
+def _extract_str_list(container: dict[str, Any], key: str) -> list[str]:
+    """Read a string list from ``container[key]``, returning ``[]`` when absent."""
+    raw = container.get(key)
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise ValueError(f"Expected list of strings for config key '{key}'.")
+    return list(raw)
+
+
+def grant_permission_path(
+    raw_path: str | Path,
+    *,
+    access: Literal["ro", "rw"] = "ro",
+    profile: str | None = None,
+    config_path: Path | None = None,
+) -> tuple[CodexConfig, Path]:
+    """Validate and persist a granted readable/writable root in user ``config.toml``.
+
+    Always operates on user-level configuration (never project ``.codex/config.toml``),
+    preserving unrelated keys atomically. Returns ``(updated_config, canonical_path)``.
+    """
+    if access not in ("ro", "rw"):
+        raise ValueError(f"Invalid access mode {access!r}; expected 'ro' or 'rw'.")
+
+    canonical = validate_grantable_path(raw_path)
+    canonical_str = str(canonical)
+    canonical_key = _path_match_key(canonical)
+
+    target_config_path = _resolve_user_config_path(config_path)
+    raw_data: dict[str, Any] = (
+        _read_toml_file(target_config_path) if target_config_path.is_file() else {}
+    )
+
+    if profile is None:
+        config_key = (
+            "sandbox_extra_readable_roots" if access == "ro" else "sandbox_extra_writable_roots"
+        )
+        existing = _extract_str_list(raw_data, config_key)
+        if not any(_path_match_key(item) == canonical_key for item in existing):
+            existing.append(canonical_str)
+        raw_data[config_key] = existing
+    else:
+        profile_name = profile.strip()
+        if not profile_name:
+            raise ValueError("Profile name must be a non-empty string.")
+        if profile_name in BUILTIN_PERMISSION_PROFILES:
+            raise ValueError(
+                f"Cannot modify built-in permission profile '{profile_name}'. "
+                "Omit --profile to grant a global extra root, or target a custom profile name."
+            )
+
+        raw_permissions = raw_data.get("permissions")
+        if raw_permissions is None:
+            permissions_table: dict[str, Any] = {}
+            raw_data["permissions"] = permissions_table
+        elif isinstance(raw_permissions, dict):
+            permissions_table = raw_permissions
+        else:
+            raise ValueError("Expected '[permissions]' table in user config.toml.")
+
+        existing_profile = permissions_table.get(profile_name)
+        if existing_profile is None:
+            profile_entry: dict[str, Any] = {
+                "name": profile_name,
+                "extends": ":workspace",
+                "readable_roots": [],
+                "writable_roots": [],
+            }
+            permissions_table[profile_name] = profile_entry
+        elif isinstance(existing_profile, dict):
+            profile_entry = existing_profile
+            profile_entry.setdefault("name", profile_name)
+        else:
+            raise ValueError(
+                f"Expected '[permissions.{profile_name}]' table in user config.toml."
+            )
+
+        field_key = "readable_roots" if access == "ro" else "writable_roots"
+        existing_roots = _extract_str_list(profile_entry, field_key)
+        if not any(_path_match_key(item) == canonical_key for item in existing_roots):
+            existing_roots.append(canonical_str)
+        profile_entry[field_key] = existing_roots
+
+    updated_config = _validate_user_config_dict(raw_data)
+    payload = _dump_toml_dict(raw_data)
+    _atomic_write_toml(target_config_path, payload, prefix=".config.")
+    return updated_config, canonical
+
+
+def revoke_permission_path(
+    raw_path: str | Path,
+    *,
+    access: Literal["ro", "rw", "all"] = "all",
+    profile: str | None = None,
+    config_path: Path | None = None,
+) -> tuple[CodexConfig, bool, Path]:
+    """Remove a granted path from user ``config.toml`` matching canonically.
+
+    Matches case-insensitively on Windows via ``os.path.normcase``. Operates strictly on
+    user-level configuration and returns ``(updated_config, removed, canonical_path)``.
+    """
+    if access not in ("ro", "rw", "all"):
+        raise ValueError(f"Invalid access mode {access!r}; expected 'ro', 'rw', or 'all'.")
+
+    raw_str = str(raw_path).strip()
+    if not raw_str or "\x00" in raw_str:
+        raise ValueError("Permission path must be a non-empty string without null bytes.")
+    canonical = Path(raw_str).expanduser().resolve()
+    target_key = _path_match_key(canonical)
+
+    target_config_path = _resolve_user_config_path(config_path)
+    raw_data: dict[str, Any] = (
+        _read_toml_file(target_config_path) if target_config_path.is_file() else {}
+    )
+
+    removed = False
+    if profile is None:
+        keys_to_prune: tuple[str, ...] = (
+            ("sandbox_extra_readable_roots",)
+            if access == "ro"
+            else ("sandbox_extra_writable_roots",)
+            if access == "rw"
+            else ("sandbox_extra_readable_roots", "sandbox_extra_writable_roots")
+        )
+        for key in keys_to_prune:
+            if key not in raw_data:
+                continue
+            existing = _extract_str_list(raw_data, key)
+            kept = [item for item in existing if _path_match_key(item) != target_key]
+            if len(kept) != len(existing):
+                raw_data[key] = kept
+                removed = True
+    else:
+        profile_name = profile.strip()
+        if not profile_name:
+            raise ValueError("Profile name must be a non-empty string.")
+        if profile_name in BUILTIN_PERMISSION_PROFILES:
+            raise ValueError(
+                f"Cannot modify built-in permission profile '{profile_name}'. "
+                "Omit --profile to revoke a global extra root, or target a custom profile name."
+            )
+
+        raw_permissions = raw_data.get("permissions")
+        if isinstance(raw_permissions, dict):
+            profile_entry = raw_permissions.get(profile_name)
+            if isinstance(profile_entry, dict):
+                fields_to_prune: tuple[str, ...] = (
+                    ("readable_roots",)
+                    if access == "ro"
+                    else ("writable_roots",)
+                    if access == "rw"
+                    else ("readable_roots", "writable_roots")
+                )
+                for field_key in fields_to_prune:
+                    if field_key not in profile_entry:
+                        continue
+                    existing = _extract_str_list(profile_entry, field_key)
+                    kept = [item for item in existing if _path_match_key(item) != target_key]
+                    if len(kept) != len(existing):
+                        profile_entry[field_key] = kept
+                        removed = True
+
+    updated_config = _validate_user_config_dict(raw_data)
+    if removed:
+        payload = _dump_toml_dict(raw_data)
+        _atomic_write_toml(target_config_path, payload, prefix=".config.")
+    return updated_config, removed, canonical
+
+
+def list_permission_paths(
+    *,
+    profile: str | None = None,
+    config: CodexConfig | None = None,
+    config_path: Path | None = None,
+) -> tuple[list[str], list[str]]:
+    """Return ``(readable_roots, writable_roots)`` for global extra roots or a named profile."""
+    if config is not None:
+        effective_config = config
+    else:
+        target_config_path = _resolve_user_config_path(config_path)
+        if target_config_path.is_file():
+            effective_config = _validate_user_config_dict(_read_toml_file(target_config_path))
+        else:
+            effective_config = CodexConfig()
+
+    if profile is None:
+        return (
+            list(effective_config.sandbox_extra_readable_roots),
+            list(effective_config.sandbox_extra_writable_roots),
+        )
+
+    profile_name = profile.strip()
+    if not profile_name:
+        raise ValueError("Profile name must be a non-empty string.")
+
+    custom_profile = effective_config.permissions.get(profile_name)
+    if custom_profile is not None:
+        return list(custom_profile.readable_roots), list(custom_profile.writable_roots)
+
+    builtin_profile = BUILTIN_PERMISSION_PROFILES.get(profile_name)
+    if builtin_profile is not None:
+        return list(builtin_profile.readable_roots), list(builtin_profile.writable_roots)
+
+    raise ValueError(f"Unknown permission profile '{profile_name}'.")
 
 
 def load_config(

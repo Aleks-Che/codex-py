@@ -125,7 +125,7 @@ flowchart TD
   - `schema_version` на каждой записи для миграций;
   - atomic line append + `flush/fsync` на границах (`turn.started`, `tool running/completed`, `turn.completed`);
   - advisory file lock на файл треда (защита от одновременной записи из двух процессов);
-  - redaction известных секретов перед записью (в JSONL rollout и производный SQLite FTS) и ограничительные права файлов (`0o700`/`0o600` на POSIX); политика retention (автоматическая очистка старых сессий) — *planned*.
+  - redaction известных секретов перед записью (в JSONL rollout и производный SQLite FTS), ограничительные права файлов (`0o700`/`0o600` на POSIX) и opt-in политика retention (`session_retention_days`, `max_retained_sessions`, `retention_archived_only`, выключена по умолчанию, включается в настройках или через `codex-py threads prune` / RPC `thread/prune`, защищает активные и заблокированные треды).
 - **SQLite (`~/.codex-py/state.sqlite`, Этап 2)** — исключительно производный индекс (списки тредов, FTS5-поиск, теги), который можно удалить и полностью перестроить из JSONL.
 
 ### Семантика `fork`, `revert` и Checkpoints
@@ -167,13 +167,15 @@ flowchart TD
 - hardlinks и регистронезависимости ФС (Windows / macOS APFS);
 - защищённых путей (`.git`, `.codex`, `.agents`, `.aws`, `**/*.env`).
 
-### Матрица кроссплатформенной песочницы (сквозной трек с Этапа 1 → целевой Этап 4)
+### Матрица кроссплатформенной песочницы (`OS_SANDBOXED`, `integration-tested`)
 
-| ОС | Жизненный цикл процессов (Этап 1) | OS-изоляция (текущий статус и целевая архитектура) |
+Доступ к дисковым путям строго разграничен: по умолчанию видны только минимальные системные библиотеки ОС + `cwd` + явно разрешённые `readable_roots` / `writable_roots`. Дополнительные внешние пути выдаются и отзываются пользователем явно (`codex-py permissions grant-path/revoke-path/list-paths`, TUI `/permissions grant/revoke/paths`, RPC `permissions/*Path`, Desktop Settings; ключи `sandbox_extra_*` запрещены в проектном `.codex/config.toml`).
+
+| ОС | Жизненный цикл процессов | Реализованная OS-изоляция (`enforces_isolation()` + живой негативный probe) |
 |---|---|---|
-| **Windows** | Win32 Job Objects (`CREATE_SUSPENDED` → проверенный assign → `NtResumeProcess`, гарантированный kill дерева) | **Прототип (`prototype`, fail-closed для `OS_SANDBOXED`)**: нативный Rust/Win32 helper (`RestrictedToken + JobObject`). Целевой этап: AppContainer + Workspace DACLs + блокировка сети (`docs/sandbox-spike.md`). |
-| **Linux** | POSIX process groups (`start_new_session=True` + `-pgid`, **best-effort**; гарантированный kill — через PID namespace / cgroups) | `bubblewrap` (`bwrap` с `--unshare-pid`, `--tmpfs $HOME`, `--unshare-net` + live probe); **fail-closed** на неподдерживаемые `denied_globs` и domain-фильтрованную сеть до интеграции `LocalNetworkProxy` в netns. |
-| **macOS** | POSIX process groups (`start_new_session=True` + `-pgid`, **best-effort**) | `sandbox-exec` (Seatbelt SBPL с запретом чтения `$HOME` вне workspace + live probe); **fail-closed** на неподдерживаемые `denied_globs` и domain-фильтрованную сеть до интеграции `LocalNetworkProxy`. |
+| **Windows** | Win32 Job Objects (`CREATE_SUSPENDED` → проверенный assign → `NtResumeProcess`, гарантированный kill дерева) | **Нативный Rust/Win32 AppContainer helper (`codex-win-sandbox.exe`)**: AppContainer LowBox с 0 сетевых capabilities, Scoped DACLs (`--readable-root` / `--writable-root`), `SE_DACL_PROTECTED` для `--read-only-path` и `--deny-path` (материализованные `denied_globs`), lossless RAII-очистка ACE, живой негативный `--probe` и Named Pipe proxy bridge (`ManagedSandboxProxy`, SDDL на AppContainer SID без прав админа). |
+| **Linux** | POSIX process groups (`start_new_session=True` + `-pgid`, **best-effort**; гарантированный kill — через PID namespace / cgroups) | `bubblewrap` (`bwrap` с `--unshare-pid`, `--unshare-net`, `--tmpfs $HOME`, `--tmpfs /tmp`, `--ro-bind` для `readable_roots`, `--ro-bind /dev/null` для `denied_globs` + live probe); при `network.enabled=True` `--unshare-net` сохраняется, а трафик идёт через проброшенный UDS-сокет `LocalNetworkProxy` + внутренний loopback-шим. |
+| **macOS** | POSIX process groups (`start_new_session=True` + `-pgid`, **best-effort**) | `sandbox-exec` (Seatbelt SBPL с запретом чтения `$HOME` вне workspace/`readable_roots`, явными `(deny file-read* file-write*)` для `denied_globs`, `(deny network*)` + live probe); при `network.enabled=True` разрешается исключительно `(allow network-outbound (remote ip "localhost:<proxy_port>"))`. |
 
 ### Изоляция Preview Browser (Этап 6)
 Если встроенный Preview Browser (`QWebEngineView`) открывает `localhost` или внешние страницы, он запускается в **отдельном `QWebEngineProfile` с полным запретом `QWebChannel`** — ни одна просматриваемая веб-страница не может получить доступ к Python/SDK API.

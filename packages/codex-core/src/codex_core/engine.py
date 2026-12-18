@@ -48,7 +48,7 @@ from codex_core.providers import (
     create_provider,
     is_retryable_stream_error,
 )
-from codex_core.rollout import JsonlRolloutStore
+from codex_core.rollout import JsonlRolloutStore, PruneReport
 from codex_core.sandbox import SandboxUnavailableError, execute_sandboxed_command
 from codex_core.security import build_sanitized_env
 from codex_core.skills import (
@@ -1755,17 +1755,11 @@ class CodexEngine:
         await self._sync_index(thread)
         return thread
 
-    async def delete_thread(self, thread_id: str) -> bool:
-        """Delete a thread from rollout store, SQLite index, and in-memory caches."""
-        if self._has_active_turn_for_thread(thread_id):
-            raise RuntimeError(f"Cannot delete thread '{thread_id}' while a turn is active")
-
-        deleted_store = await self._store.delete_thread(thread_id)
-        deleted_index = (
-            await self._index.delete_thread(thread_id) if self._index is not None else False
-        )
+    def _evict_thread_state(self, thread_id: str) -> None:
+        """Remove all per-thread in-memory caches for ``thread_id``."""
         self._seq.pop(thread_id, None)
         self._thread_messages.pop(thread_id, None)
+        self._thread_last_usage.pop(thread_id, None)
         self._thread_open_task_id.pop(thread_id, None)
         self._thread_last_task_id.pop(thread_id, None)
         self._thread_open_task_prompt.pop(thread_id, None)
@@ -1780,7 +1774,64 @@ class CodexEngine:
         self._subagent_depths.pop(thread_id, None)
         for idem_key in [k for k in self._idempotency if k[0] == thread_id]:
             self._idempotency.pop(idem_key, None)
+
+    async def delete_thread(self, thread_id: str) -> bool:
+        """Delete a thread from rollout store, SQLite index, and in-memory caches."""
+        if self._has_active_turn_for_thread(thread_id):
+            raise RuntimeError(f"Cannot delete thread '{thread_id}' while a turn is active")
+
+        deleted_store = await self._store.delete_thread(thread_id)
+        deleted_index = (
+            await self._index.delete_thread(thread_id) if self._index is not None else False
+        )
+        self._evict_thread_state(thread_id)
         return deleted_store or deleted_index
+
+    async def prune_threads(
+        self,
+        *,
+        retention_days: int | None = None,
+        max_sessions: int | None = None,
+        archived_only: bool | None = None,
+        dry_run: bool = False,
+    ) -> PruneReport:
+        """Prune old or excess threads from rollouts, SQLite index, and engine memory."""
+        if retention_days is None and max_sessions is None:
+            effective_days = self._config.session_retention_days
+            effective_max = self._config.max_retained_sessions
+        else:
+            effective_days = retention_days
+            effective_max = max_sessions
+
+        effective_archived_only = (
+            self._config.retention_archived_only if archived_only is None else archived_only
+        )
+        active_ids = {
+            tid for (tid, _), task in self._active_turns.items() if not task.done()
+        } | {tid for tid, _ in self._interrupt_pending_turns}
+
+        report = await self._store.prune_sessions(
+            retention_days=effective_days,
+            max_sessions=effective_max,
+            archived_only=effective_archived_only,
+            active_thread_ids=active_ids,
+            dry_run=dry_run,
+        )
+        if not dry_run and report.pruned_thread_ids:
+            if self._index is not None:
+                await self._index.delete_threads(report.pruned_thread_ids)
+            for thread_id in report.pruned_thread_ids:
+                self._evict_thread_state(thread_id)
+        return report
+
+    async def apply_retention_policy_if_configured(self) -> PruneReport | None:
+        """Apply configured session retention policy when opt-in limits are enabled."""
+        if (
+            self._config.session_retention_days is None
+            and self._config.max_retained_sessions is None
+        ):
+            return None
+        return await self.prune_threads(dry_run=False)
 
     async def rebuild_index(self) -> int:
         """Rebuild the SQLite FTS5 index completely from JSONL rollout files."""

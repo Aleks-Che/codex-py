@@ -99,16 +99,15 @@
 
 ---
 
-## Этап 4. Изоляция (OS Sandbox) и параллельная разработка *(частично выполнено: политики/инструменты — `integration-tested`; OS Sandbox boundary — `prototype` / fail-closed)*
+## Этап 4. Изоляция (OS Sandbox) и параллельная разработка *(выполнено: `integration-tested`)*
 **Цель**: превратить локальный режим в реальную security boundary и добавить мощные git-инструменты.
 1. **Hardened OS Sandbox & Execpolicy** *(до подключения Hooks/Plugins!)*:
-   - [x] Именованные профили (`permissions.py`: `[permissions.<name>]`, полная цепочка `extends` с проверкой циклов, `:read-only`, `:workspace`, `:danger-full-access`) и `PathGuard` с жёстким запретом записи при `READ_ONLY` (`integration-tested`).
+   - [x] Именованные профили (`permissions.py`: `[permissions.<name>]`, полная цепочка `extends` с проверкой циклов, `:read-only`, `:workspace`, `:danger-full-access`), явные `readable_roots` / `sandbox_extra_*` (защищённые в `PROTECTED_PROJECT_CONFIG_KEYS`), `PathGuard` с жёстким запретом записи при `READ_ONLY` и команды управления путями (`codex-py permissions grant-path/revoke-path/list-paths`, TUI `/permissions grant/revoke/paths`, RPC `permissions/*Path`, Desktop Settings) (`integration-tested`).
    - [x] `.rules` execpolicy парсер (`execpolicy.py`: безопасный AST-разбор `prefix_rule`, разбор shell-цепочек `&&`, `||`, `|`, `;`, эскалация одиночного `&` и небезопасного синтаксиса до `PROMPT`, обязательное прохождение `PROMPT` через `approval_gate` fail-closed) (`integration-tested`).
    - [x] Единый путь выполнения команд (`execute_sandboxed_command()` в `sandbox.py`) с fail-closed проверкой `enforces_isolation()` во всех точках запуска (`RunCommandTool`, goal verification, `workflow.py`, `visual_qa.py`, `automations.py`) (`integration-tested`).
-   - [x] Локальный HTTP/CONNECT network proxy (`network_proxy.py`: `DomainMatcher` exact/`*.`/`**`, `deny` wins, защита от private IP / CGNAT / DNS rebinding, строгий HTTP body framing) (`implemented`, пока не проброшен внутрь OS sandbox backends).
+   - [x] **Windows AppContainer + Scoped DACLs + блокировка сети** в `native/codex-win-sandbox` (чистый Rust/Win32 FFI, 0 внешних крейтов: `CreateAppContainerProfile`/`DeriveAppContainerSidFromAppContainerName`, `STARTUPINFOEXW` + `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` с 0 сетевых capabilities, `SE_DACL_PROTECTED` для `--read-only-path` и `--deny-path`, lossless RAII-очистка ACE, живой негативный `--probe`, `--derive-sid`) (`integration-tested`).
+   - [x] Локальный HTTP/CONNECT network proxy (`network_proxy.py`: `DomainMatcher` exact/`*.`/`**`, `deny` wins, защита от private IP / CGNAT / DNS rebinding, строгий HTTP body framing, POSIX UDS, Win32 Named Pipe bridge с SDDL для AppContainer SID, `ManagedSandboxProxy`) и его проброс внутрь OS-бэкендов (`bwrap --unshare-net` + UDS-шим, macOS Seatbelt `(allow network-outbound (remote ip "localhost:<port>"))`, Windows AppContainer `--network proxy-pipe`) + материализация `denied_globs` на всех 3 ОС (`integration-tested`).
    - [x] `AutoReviewGate` (`auto_review.py`: fail-closed LLM guardian с per-`(thread_id, turn_id)` счётчиком последовательных отказов) (`integration-tested`).
-   - [ ] **Windows AppContainer + Workspace DACLs + блокировка сети** в `native/codex-win-sandbox` (*`prototype`*: сейчас реализованы `RestrictedToken + JobObject` и корректный `cmd.exe /d /s /c` quoting; `WindowsRustSandboxBackend` намеренно работает **fail-closed** для `OS_SANDBOXED` до реализации FS/network изоляции).
-   - [ ] **Проброс `LocalNetworkProxy` и поддержка `denied_globs` в OS-бэкендах** (*`prototype`*: `LinuxBwrapSandboxBackend` и `MacOSSeatbeltSandboxBackend` скрывают `$HOME`, изолируют PID namespace на Linux и работают **fail-closed** при запросе `denied_globs` или domain-фильтрованной сети до интеграции proxy/netns).
 2. **Git Worktrees и Checkpoints**:
    - [x] `WorktreeManager` (`worktrees.py`: detached worktrees, `.worktreeinclude` + `AGENTS.override.md`, проверка managed metadata и `repo_root`, атомарный `handoff_to_main` с lock и rollback, `prune_old_worktrees`) (`integration-tested`).
    - [x] `CheckpointManager` (`checkpoints.py`: отдельный от `conversation revert` механизм `filesystem restore` с `lstat`/symlink dirty-check, SHA-256 preflight всех payload и атомарным rollback) (`integration-tested`).
@@ -118,9 +117,9 @@
    - [x] Кроссплатформенный `PtyManager` (`pty_backend.py`: динамически обновляемая политика очистки env, bounded buffer, Win32 Job Objects / POSIX `pty`+`-pgid`) и JSON-RPC методы `terminal/*` в `codex-server` (`integration-tested`).
 
 - **Измеримый DoD**:
-  - [x] Негативные security-тесты подтверждают fail-closed блокировку `OS_SANDBOXED` без реального enforcing backend, `READ_ONLY` запрет записи, блокировку `FORBIDDEN`/`PROMPT` и `REDIRECT`/missing-gate без side effects, 403 на private IP/CGNAT и запрещённые домены в `LocalNetworkProxy`, fail-closed `AutoReviewGate`.
+  - [x] Негативные security-тесты подтверждают fail-closed блокировку `OS_SANDBOXED` при провале probe, `READ_ONLY` запрет записи, блокировку `FORBIDDEN`/`PROMPT` и `REDIRECT`/missing-gate без side effects, 403 на private IP/CGNAT и запрещённые домены в `LocalNetworkProxy`, fail-closed `AutoReviewGate`.
   - [x] Dirty-check и integrity тесты подтверждают отказ `CheckpointManager.restore_checkpoint` перезаписать ручную правку или symlink и полный rollback при ошибке.
-  - [ ] Живые негативные OS-тесты на всех 3 ОС (запрет чтения `$HOME`, запрет записи вне roots, запрет прямого network egress при активном domain allowlist) — откроются после реализации Windows AppContainer и проброса `LocalNetworkProxy` в sandbox.
+  - [x] Живые негативные OS-тесты (`tests/integration/test_os_sandbox_negative.py` + job `os-sandbox-negative` в `.github/workflows/ci.yml`) подтверждают запрет чтения `$HOME` вне workspace, запрет записи в `:read-only` и вне `writable_roots`, цикл `grant-path`/`revoke-path`, защиту `.git/config` и `.env`, запрет прямого network egress и фильтрацию через `LocalNetworkProxy`.
 
 ---
 
@@ -142,12 +141,12 @@
 
 ---
 
-## Этап 6. Продвинутые функции, изолированный WebEngine и дистрибуция *(частично выполнено: `implemented` / `integration-tested`; unattended Automations и подписанные инсталляторы зависят от OS Sandbox и сертификатов)*
+## Этап 6. Продвинутые функции, изолированный WebEngine и дистрибуция *(частично выполнено: `integration-tested`; подписанные нативные инсталляторы — отложены до сертификатов)*
 1. **Automations (Scheduled Tasks)** (`codex-server/automations.py`):
-   - [x] `AutomationScheduler` с поддержкой RFC 5545 RRULE и cron, per-task lock, backoff и очисткой orphan worktree при сбое, Triage-инбоксом, JSON-RPC `automations/*` и **строгим fail-closed gate на enforcing `OS_SANDBOXED`** (`AutomationSecurityError`) (`integration-tested`).
-   - [ ] Unattended-выполнение на Windows и с domain-фильтрованной сетью — заблокировано fail-closed до завершения OS Sandbox в Этапе 4.
-2. **Memories (opt-in)** (`codex-core/memories.py`):
+   - [x] `AutomationScheduler` с поддержкой RFC 5545 RRULE и cron, per-task lock, backoff и очисткой orphan worktree при сбое, Triage-инбоксом, JSON-RPC `automations/*` и **строгим fail-closed gate на enforcing `OS_SANDBOXED`** (`AutomationSecurityError`), подтверждённый живым AppContainer-тестом (`integration-tested`).
+2. **Memories (opt-in) и Session Retention (opt-in)** (`codex-core/memories.py`, `rollout.py`, `engine.py`):
    - [x] `MemoryStore` (по умолчанию `enabled=False`) с автоматическим редактированием секретов (`redact_secrets` / `redact_data`: `sk-`, `ghp_`, `AKIA`, `Bearer`, quoted-значения с пробелами/экранированием, URL credentials, PEM-блоки), `recall` и экстракцией из событий (`integration-tested`).
+   - [x] Opt-in политика retention (`session_retention_days`, `max_retained_sessions`, `retention_archived_only` — выключена по умолчанию, защищена в `PROTECTED_PROJECT_CONFIG_KEYS`, с защитой активных/заблокированных тредов, синхронизацией SQLite, `codex-py threads prune --dry-run`, RPC `thread/prune` и настройками в Desktop UI) (`integration-tested`).
 3. **Опциональные WebEngine-компоненты и Triage UI в Desktop** (`codex-desktop/widgets/`):
    - [x] `IsolatedPreviewBrowserWidget` (`web_preview.py`): lazy-import, отдельный off-the-record `QWebEngineProfile`, **0 `QWebChannel`**, строгий валидатор `http`/`https` (блокирует `file://`, `javascript:`, `data:`) и снятие PNG-скриншотов (`integration-tested`).
    - [x] `web_components.py`: CSP-защищённые и XSS-безопасные HTML-шаблоны для опциональных Monaco Diff Editor и `xterm.js` (`implemented`).

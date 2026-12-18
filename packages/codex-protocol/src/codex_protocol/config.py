@@ -29,6 +29,11 @@ PROTECTED_PROJECT_CONFIG_KEYS: frozenset[str] = frozenset(
         "openai_base_url",
         "notify",
         "otel",
+        "sandbox_extra_readable_roots",
+        "sandbox_extra_writable_roots",
+        "session_retention_days",
+        "max_retained_sessions",
+        "retention_archived_only",
     }
 )
 
@@ -210,6 +215,8 @@ class CodexConfig(BaseModel):
     approvals_reviewer: ApprovalsReviewer = ApprovalsReviewer.USER
     client_disconnect_policy: ClientDisconnectPolicy = ClientDisconnectPolicy.CANCEL
     sandbox_mode: SandboxMode = SandboxMode.WORKSPACE_WRITE
+    sandbox_extra_readable_roots: list[str] = Field(default_factory=list)
+    sandbox_extra_writable_roots: list[str] = Field(default_factory=list)
     default_permissions: str | None = None
     permissions: dict[str, PermissionProfile] = Field(default_factory=dict)
 
@@ -287,6 +294,9 @@ class CodexConfig(BaseModel):
     system_prompts: dict[str, str] = Field(default_factory=dict)
     chat_storage_in_app_dir: bool = False
     chat_storage_dir: str | None = None
+    session_retention_days: int | None = Field(default=None, ge=1)
+    max_retained_sessions: int | None = Field(default=None, ge=1)
+    retention_archived_only: bool = False
     projects: dict[str, ProjectConfigEntry] = Field(default_factory=dict)
 
     def effective_system_prompt(self, language: str | None = None) -> str:

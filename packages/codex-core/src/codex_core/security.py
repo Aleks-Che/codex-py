@@ -79,8 +79,16 @@ def _matches_protected_prefix(relative: Path, protected: str) -> bool:
     return rel_posix == cleaned_lower or rel_posix.startswith(f"{cleaned_lower}/")
 
 
+def _is_within_root(root_norm: str, target_norm: str) -> bool:
+    """Return True when normalized ``target_norm`` resides inside ``root_norm``."""
+    try:
+        return os.path.commonpath([root_norm, target_norm]) == root_norm
+    except ValueError:
+        return False
+
+
 class PathGuard:
-    """Enforces workspace confinement, writable roots, path denial, and hardlink write safety."""
+    """Enforces workspace confinement, readable/writable roots, path denial, and hardlink safety."""
 
     def __init__(
         self,
@@ -89,6 +97,7 @@ class PathGuard:
         read_only_paths: Sequence[str] = _DEFAULT_READ_ONLY_PATHS,
         denied_globs: Sequence[str] = _DEFAULT_DENIED_GLOBS,
         writable_roots: Sequence[str | Path] | None = None,
+        readable_roots: Sequence[str | Path] | None = None,
     ) -> None:
         self._workspace_root = Path(os.path.realpath(workspace_root))
         self._root_norm = _norm_for_containment(self._workspace_root)
@@ -111,7 +120,9 @@ class PathGuard:
                 if raw_str == "*":
                     allow_all_writes = True
                     continue
-                root_obj = Path(raw_str)
+                if _is_unc_path(raw_str):
+                    continue
+                root_obj = Path(raw_str).expanduser()
                 candidate = (
                     root_obj if root_obj.is_absolute() else (self._workspace_root / root_obj)
                 )
@@ -126,6 +137,29 @@ class PathGuard:
         self._writable_roots = tuple(resolved_roots)
         self._writable_root_norms = tuple(resolved_norms)
 
+        resolved_readable: list[Path] = []
+        resolved_readable_norms: list[str] = []
+        seen_readable_norms: set[str] = set()
+
+        if readable_roots is not None:
+            for raw_root in readable_roots:
+                raw_str = str(raw_root).strip()
+                if not raw_str or raw_str == "*" or _is_unc_path(raw_str):
+                    continue
+                root_obj = Path(raw_str).expanduser()
+                candidate = (
+                    root_obj if root_obj.is_absolute() else (self._workspace_root / root_obj)
+                )
+                canonical = Path(os.path.realpath(candidate))
+                norm = _norm_for_containment(canonical)
+                if norm not in seen_readable_norms:
+                    seen_readable_norms.add(norm)
+                    resolved_readable.append(canonical)
+                    resolved_readable_norms.append(norm)
+
+        self._readable_roots = tuple(resolved_readable)
+        self._readable_root_norms = tuple(resolved_readable_norms)
+
     @property
     def workspace_root(self) -> Path:
         """Return the canonicalized workspace root path."""
@@ -135,6 +169,11 @@ class PathGuard:
     def writable_roots(self) -> tuple[Path, ...]:
         """Return the canonicalized writable root paths (empty means read-only unless wildcard)."""
         return self._writable_roots
+
+    @property
+    def readable_roots(self) -> tuple[Path, ...]:
+        """Return the canonicalized extra readable root paths."""
+        return self._readable_roots
 
     @property
     def allow_all_writes(self) -> bool:
@@ -164,22 +203,66 @@ class PathGuard:
             raise PathSecurityError(f"Path '{raw_str}' resolves to a UNC location.")
 
         target_norm = _norm_for_containment(target)
-        try:
-            common = os.path.commonpath([self._root_norm, target_norm])
-        except ValueError as exc:
-            raise PathSecurityError(
-                f"Path '{raw_str}' escapes workspace root '{self._workspace_root}'."
-            ) from exc
+        in_workspace = _is_within_root(self._root_norm, target_norm)
 
-        if common != self._root_norm:
-            raise PathSecurityError(
-                f"Path '{raw_str}' escapes workspace root '{self._workspace_root}'."
+        matched_writable_root: Path | None = None
+        for root_path, root_norm in zip(
+            self._writable_roots, self._writable_root_norms, strict=True
+        ):
+            if _is_within_root(root_norm, target_norm):
+                matched_writable_root = root_path
+                break
+
+        matched_readable_root: Path | None = None
+        for root_path, root_norm in zip(
+            self._readable_roots, self._readable_root_norms, strict=True
+        ):
+            if _is_within_root(root_norm, target_norm):
+                matched_readable_root = root_path
+                break
+
+        base_root: Path | None
+        if write:
+            if not self._allow_all_writes:
+                if not self._writable_root_norms:
+                    raise PathSecurityError(
+                        f"Writing to '{raw_str}' is not permitted in read-only mode "
+                        "(no writable roots)."
+                    )
+                if matched_writable_root is None:
+                    raise PathSecurityError(
+                        f"Writing to '{raw_str}' is not permitted outside allowed writable roots."
+                    )
+            base_root = (
+                self._workspace_root
+                if in_workspace
+                else (matched_writable_root or matched_readable_root)
             )
+        else:
+            if in_workspace:
+                base_root = self._workspace_root
+            elif matched_readable_root is not None:
+                base_root = matched_readable_root
+            elif matched_writable_root is not None:
+                base_root = matched_writable_root
+            elif self._allow_all_writes:
+                base_root = None
+            else:
+                raise PathSecurityError(
+                    f"Path '{raw_str}' escapes workspace root '{self._workspace_root}'."
+                )
 
-        rel_parts = target.parts[len(self._workspace_root.parts) :]
-        relative = Path(*rel_parts) if rel_parts else Path(".")
+        if base_root is not None:
+            rel_parts = target.parts[len(base_root.parts) :]
+        else:
+            rel_parts = target.parts[1:]
 
-        if rel_parts:
+        check_parts = rel_parts
+        if not check_parts and target.is_file():
+            check_parts = (target.name,)
+
+        if check_parts:
+            relative = Path(*check_parts)
             for pattern in self._denied_globs:
                 if _matches_denied_glob(relative, pattern):
                     raise PathSecurityError(
@@ -200,25 +283,6 @@ class PathGuard:
                         )
 
         if write:
-            if not self._allow_all_writes:
-                if not self._writable_root_norms:
-                    raise PathSecurityError(
-                        f"Writing to '{raw_str}' is not permitted in read-only mode "
-                        "(no writable roots)."
-                    )
-                in_writable_root = False
-                for root_norm in self._writable_root_norms:
-                    try:
-                        if os.path.commonpath([root_norm, target_norm]) == root_norm:
-                            in_writable_root = True
-                            break
-                    except ValueError:
-                        continue
-                if not in_writable_root:
-                    raise PathSecurityError(
-                        f"Writing to '{raw_str}' is not permitted outside allowed writable roots."
-                    )
-
             try:
                 st = os.lstat(target)
             except FileNotFoundError:

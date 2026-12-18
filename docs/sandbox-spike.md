@@ -192,3 +192,14 @@ Concrete backend dispatch by `sys.platform`:
 - Because `codex-win-sandbox` has **zero external crates** and compiles in `< 1.5s`, Windows CI (`windows-latest`) can build `cargo build --release --manifest-path native/codex-win-sandbox/Cargo.toml` with zero crates.io network flakiness and bundle the resulting standalone `< 250 KB` `.exe` directly into:
   - the Windows Python wheel (`codex_core/_bin/codex-win-sandbox.exe`), and
   - the Stage 3/6 PySide6 desktop installer bundle (signed alongside the main executable).
+
+---
+
+## 7. Stage 4 Final Implementation Update (AppContainer + Scoped DACLs + Named Pipe Proxy)
+
+The Stage 1/2 `RestrictedToken + JobObject` prototype described above has been upgraded in `native/codex-win-sandbox/src/main.rs` (still pure `std` + Win32 FFI, **0 external crates**) to full **AppContainer LowBox** enforcement:
+
+- **AppContainer Process Isolation**: Spawns child processes via `CreateProcessW` with `EXTENDED_STARTUPINFO_PRESENT` + `STARTUPINFOEXW` + `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` (zero network capabilities by default, blocking all outbound TCP/UDP and non-AppContainer named pipes), suspended and attached to a Win32 Job Object (`KILL_ON_JOB_CLOSE`, `DIE_ON_UNHANDLED_EXCEPTION`, optional `ACTIVE_PROCESS` & `JOB_MEMORY`, `BasicUIRestrictions`) before `ResumeThread`.
+- **Strict Scoped DACLs & Lossless Cleanup**: Grants AppContainer SID access strictly to `cwd`, explicit `--readable-root` (RO), explicit `--writable-root` (RW+DELETE), and an isolated per-run `TEMP`/`TMP` directory (zero automatic grants to `%USERPROFILE%`, Python, or Git). Uses `SE_DACL_PROTECTED` scoping for `--read-only-path` (`.git`, `.codex`) and `--deny-path` (materialized `denied_globs` like `.env`), with RAII `AclGuard` revoking AppContainer ACEs and restoring prior inheritance cleanly on exit (verified zero stale ACEs via `icacls`).
+- **Live Negative `--probe` & `--derive-sid`**: `--probe` executes real AppContainer checks verifying `fs_outside_read_blocked`, `fs_readonly_write_blocked`, `fs_workspace_write_ok`, and `network_blocked` (`appcontainer_enforced: true`). `--derive-sid <name>` outputs the deterministic `S-1-15-2-...` SID so `codex_core.network_proxy.NamedPipeProxyBridge` can grant per-run proxy pipe access to that exact AppContainer SID without admin privileges.
+- **Verification**: 21/21 native Rust tests (`cargo test` + `cargo clippy --all-targets -- -D warnings`) and 8/8 live Python OS-sandbox negative integration tests (`tests/integration/test_os_sandbox_negative.py`) pass on Windows 10.

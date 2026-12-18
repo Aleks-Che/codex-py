@@ -2,17 +2,28 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import fnmatch
+import json
 import os
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Protocol, runtime_checkable
+from uuid import uuid4
 
+from codex_core.network_proxy import (
+    ManagedSandboxProxy,
+    SandboxProxyEndpoint,
+    build_uds_proxy_shim_code,
+    validate_windows_sid,
+)
 from codex_core.permissions import resolve_permission_profile
 from codex_core.process import CommandResult, run_command_bounded
 from codex_protocol import CodexConfig, ExecutionTrustMode, PermissionProfile
@@ -24,6 +35,18 @@ _WIN_SANDBOX_REL_CANDIDATES: tuple[Path, ...] = (
     Path("native") / "codex-win-sandbox" / "target" / "debug" / _WIN_SANDBOX_BINARY_NAME,
 )
 _LIVE_PROBE_TIMEOUT_SECONDS = 5.0
+_WIN_LIVE_PROBE_TIMEOUT_SECONDS = 10.0
+_MAX_WIN_PROFILE_NAME_LEN = 64
+_SANDBOX_UDS_MOUNT_PATH = "/tmp/codex-proxy.sock"
+
+_WIN_LIVE_PROBE_REQUIRED_FIELDS: tuple[str, ...] = (
+    "appcontainer_enforced",
+    "fs_outside_read_blocked",
+    "fs_readonly_write_blocked",
+    "fs_workspace_write_ok",
+    "network_blocked",
+)
+_WIN_LIVE_PROBE_CACHE: dict[tuple[str, int, int], tuple[bool, str]] = {}
 
 
 class SandboxUnavailableError(RuntimeError):
@@ -39,6 +62,13 @@ class SandboxCommandSpec:
     profile: PermissionProfile
     timeout_seconds: float = 60.0
     env: dict[str, str] | None = None
+    denied_paths: tuple[Path, ...] = ()
+    proxy_port: int | None = None
+    proxy_unix_socket: Path | None = None
+    proxy_pipe_name: str | None = None
+    profile_name: str | None = None
+    max_processes: int | None = None
+    max_memory_mb: int | None = None
 
 
 @runtime_checkable
@@ -89,33 +119,254 @@ def _is_subpath(child: Path, parent: Path) -> bool:
         return False
 
 
-def _validate_posix_sandbox_profile(backend_label: str, profile: PermissionProfile) -> None:
-    """Fail closed if ``profile`` requests controls this OS sandbox backend cannot enforce."""
-    if profile.denied_globs:
-        raise SandboxUnavailableError(
-            f"{backend_label} cannot enforce denied_globs ({profile.denied_globs}) on readable "
-            "directory trees; failing closed."
-        )
+def _path_dedup_key(path: Path) -> str:
+    """Return a platform-normalized deduplication key for ``path``."""
+    return os.path.normcase(str(path))
 
-    if profile.network.enabled and (
-        profile.network.allow_domains
-        or profile.network.deny_domains
-        or profile.network.block_private_ips
-    ):
-        raise SandboxUnavailableError(
-            f"{backend_label} cannot enforce network domain allow/deny rules or private-IP "
-            "blocking when network.enabled=True without forced proxy interception; failing closed."
-        )
+
+def _network_requires_proxy(profile: PermissionProfile) -> bool:
+    """Return True iff ``profile.network`` enables networking with filtering rules."""
+    net = profile.network
+    return bool(
+        net.enabled
+        and (net.allow_domains or net.deny_domains or net.block_private_ips)
+    )
+
+
+def _validate_denied_globs(denied_globs: Sequence[str]) -> list[str]:
+    """Validate workspace-relative ``denied_globs`` patterns, failing closed on bad inputs."""
+    normalized: list[str] = []
+    for raw in denied_globs:
+        if "\x00" in raw:
+            raise SandboxUnavailableError(
+                "denied_globs must not contain null bytes; failing closed."
+            )
+        cleaned = raw.strip()
+        if not cleaned:
+            raise SandboxUnavailableError(
+                "denied_globs must not contain empty patterns; failing closed."
+            )
+
+        norm = cleaned.replace("\\", "/")
+        has_drive_prefix = len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha()
+        if (
+            norm.startswith("/")
+            or has_drive_prefix
+            or PurePosixPath(norm).is_absolute()
+            or PureWindowsPath(cleaned).is_absolute()
+        ):
+            raise SandboxUnavailableError(
+                f"denied_globs pattern {raw!r} must be relative (absolute paths are rejected); "
+                "failing closed."
+            )
+
+        parts = [part for part in norm.split("/") if part]
+        if ".." in parts:
+            raise SandboxUnavailableError(
+                f"denied_globs pattern {raw!r} must not contain '..' path traversal; "
+                "failing closed."
+            )
+
+        while parts and parts[0] == ".":
+            parts.pop(0)
+        if not parts:
+            raise SandboxUnavailableError(
+                f"denied_globs pattern {raw!r} is invalid; failing closed."
+            )
+
+        normalized.append("/".join(parts))
+
+    return normalized
+
+
+def _match_glob_parts(
+    path_parts: Sequence[str],
+    pat_parts: Sequence[str],
+    *,
+    case_insensitive: bool,
+) -> bool:
+    """Match relative path segments against glob segments supporting zero-or-more ``**``."""
+    n = len(path_parts)
+    m = len(pat_parts)
+    dp = [False] * (m + 1)
+    dp[m] = True
+    for j in range(m - 1, -1, -1):
+        if pat_parts[j] == "**":
+            dp[j] = dp[j + 1]
+
+    for i in range(n - 1, -1, -1):
+        next_dp = [False] * (m + 1)
+        p_seg = path_parts[i].lower() if case_insensitive else path_parts[i]
+        for j in range(m - 1, -1, -1):
+            g_seg = pat_parts[j]
+            if g_seg == "**":
+                next_dp[j] = next_dp[j + 1] or dp[j]
+            else:
+                g_cmp = g_seg.lower() if case_insensitive else g_seg
+                if fnmatch.fnmatchcase(p_seg, g_cmp):
+                    next_dp[j] = dp[j + 1]
+        dp = next_dp
+
+    return dp[0]
+
+
+def materialize_denied_globs(
+    workspace_root: Path,
+    roots: Sequence[Path],
+    denied_globs: Sequence[str],
+    *,
+    max_entries: int = 50_000,
+) -> tuple[Path, ...]:
+    """Resolve ``denied_globs`` into deduplicated existing concrete paths under allowed roots.
+
+    Validates all patterns first (raising ``SandboxUnavailableError`` on absolute paths or
+    ``..`` traversal) and performs a bounded walk across ``workspace_root`` and explicit
+    ``roots`` without following symlinks outside their scan root.
+    """
+    normalized_patterns = _validate_denied_globs(denied_globs)
+    if not normalized_patterns:
+        return ()
+
+    parsed_patterns: list[list[str]] = [pat.split("/") for pat in normalized_patterns]
+    case_insensitive = sys.platform == "win32"
+
+    scan_roots: list[Path] = []
+    seen_roots: set[str] = set()
+    for raw_root in (workspace_root, *roots):
+        try:
+            resolved_root = raw_root.resolve()
+        except OSError:
+            continue
+        if not resolved_root.exists():
+            continue
+        root_key = _path_dedup_key(resolved_root)
+        if root_key not in seen_roots:
+            seen_roots.add(root_key)
+            scan_roots.append(resolved_root)
+
+    matched: list[Path] = []
+    seen_matched: set[str] = set()
+    visited = 0
+
+    def _record_match(candidate: Path) -> None:
+        try:
+            resolved_candidate = candidate.resolve()
+        except OSError:
+            return
+        if not resolved_candidate.exists():
+            return
+        key = _path_dedup_key(resolved_candidate)
+        if key not in seen_matched:
+            seen_matched.add(key)
+            matched.append(resolved_candidate)
+
+    for root in scan_roots:
+        if visited >= max_entries:
+            break
+
+        if root.is_file():
+            visited += 1
+            if any(
+                _match_glob_parts((root.name,), pat, case_insensitive=case_insensitive)
+                for pat in parsed_patterns
+            ):
+                _record_match(root)
+            continue
+
+        if not root.is_dir():
+            continue
+
+        for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+            current_dir = Path(dirpath)
+            try:
+                rel_dir = current_dir.relative_to(root)
+            except ValueError:
+                dirnames[:] = []
+                continue
+
+            dir_prefix: tuple[str, ...] = () if str(rel_dir) == "." else rel_dir.parts
+            dirnames.sort()
+            filenames.sort()
+
+            next_dirnames: list[str] = []
+            for dname in dirnames:
+                visited += 1
+                if visited > max_entries:
+                    next_dirnames = []
+                    break
+                dpath = current_dir / dname
+                rel_parts = (*dir_prefix, dname)
+                if dpath.is_symlink():
+                    try:
+                        target = dpath.resolve()
+                    except OSError:
+                        continue
+                    if _is_subpath(target, root) and any(
+                        _match_glob_parts(rel_parts, pat, case_insensitive=case_insensitive)
+                        for pat in parsed_patterns
+                    ):
+                        _record_match(dpath)
+                    continue
+
+                if any(
+                    _match_glob_parts(rel_parts, pat, case_insensitive=case_insensitive)
+                    for pat in parsed_patterns
+                ):
+                    _record_match(dpath)
+                else:
+                    next_dirnames.append(dname)
+
+            dirnames[:] = next_dirnames
+            if visited > max_entries:
+                break
+
+            for fname in filenames:
+                visited += 1
+                if visited > max_entries:
+                    break
+                fpath = current_dir / fname
+                if fpath.is_symlink():
+                    try:
+                        target = fpath.resolve()
+                    except OSError:
+                        continue
+                    if not _is_subpath(target, root):
+                        continue
+                rel_parts = (*dir_prefix, fname)
+                if any(
+                    _match_glob_parts(rel_parts, pat, case_insensitive=case_insensitive)
+                    for pat in parsed_patterns
+                ):
+                    _record_match(fpath)
+
+            if visited > max_entries:
+                break
+
+    return tuple(matched)
+
+
+def _validate_readable_roots(backend_label: str, profile: PermissionProfile) -> None:
+    """Reject wildcard entries in ``readable_roots`` fail-closed."""
+    for raw_root in profile.readable_roots:
+        if raw_root.strip() == "*":
+            raise SandboxUnavailableError(
+                f"{backend_label} cannot enforce wildcard readable_roots '*'; failing closed."
+            )
+
+
+def _validate_posix_sandbox_profile(backend_label: str, profile: PermissionProfile) -> None:
+    """Validate that ``profile`` contains only enforceable controls for a POSIX sandbox."""
+    _validate_readable_roots(backend_label, profile)
+    _validate_denied_globs(profile.denied_globs)
 
 
 class WindowsRustSandboxBackend:
-    """Windows sandbox helper backend backed by native ``codex-win-sandbox.exe``.
+    """Windows OS sandbox backend powered by native AppContainer ``codex-win-sandbox.exe``.
 
-    Note: The current native helper enforces RestrictedToken + JobObject ONLY and does
-    NOT enforce AppContainer/DACL filesystem boundaries or network restrictions. It
-    therefore fails closed for ``ExecutionTrustMode.OS_SANDBOXED`` while keeping
-    ``resolve_binary()``, ``is_binary_present()``, and ``build_argv()`` available for
-    explicit diagnostic use.
+    Enforces Windows AppContainer token isolation, scoped per-run NTFS DACLs (strict disk
+    isolation limited to ``cwd``, explicit ``readable_roots``, and explicit ``writable_roots``),
+    zero AppContainer network capabilities (with optional host Named Pipe proxy bridging), and
+    Job Object process/memory/UI restrictions.
     """
 
     name: str = "windows-rust-sandbox"
@@ -167,35 +418,183 @@ class WindowsRustSandboxBackend:
         return None
 
     def is_binary_present(self) -> bool:
-        """Return True iff ``codex-win-sandbox.exe`` is present on disk (diagnostic only)."""
+        """Return True iff ``codex-win-sandbox.exe`` is present on disk."""
         return self.resolve_binary() is not None
+
+    def validate_profile(self, profile: PermissionProfile) -> None:
+        """Validate that ``profile`` can be enforced by AppContainer; raise fail-closed."""
+        _validate_readable_roots("Windows AppContainer sandbox", profile)
+        for raw_root in profile.writable_roots:
+            if raw_root.strip() == "*":
+                raise SandboxUnavailableError(
+                    "Windows AppContainer sandbox cannot enforce wildcard writable root '*'; "
+                    "failing closed."
+                )
+        _validate_denied_globs(profile.denied_globs)
+
+    def probe_live(self, *, force: bool = False) -> tuple[bool, str]:
+        """Run ``codex-win-sandbox.exe --probe`` and verify all AppContainer security checks."""
+        if sys.platform != "win32":
+            return (
+                False,
+                f"Windows AppContainer live probe cannot run on platform '{sys.platform}'.",
+            )
+
+        exe = self.resolve_binary()
+        if exe is None or not exe.is_file():
+            return (
+                False,
+                f"{_WIN_SANDBOX_BINARY_NAME} not found; Windows AppContainer sandbox unavailable.",
+            )
+
+        try:
+            resolved_exe = exe.resolve()
+            stat_info = resolved_exe.stat()
+            cache_key = (
+                os.path.normcase(str(resolved_exe)),
+                stat_info.st_mtime_ns,
+                stat_info.st_size,
+            )
+        except OSError as exc:
+            return False, f"Windows AppContainer helper stat failed: {exc}"
+
+        if not force and cache_key in _WIN_LIVE_PROBE_CACHE:
+            return _WIN_LIVE_PROBE_CACHE[cache_key]
+
+        try:
+            proc = subprocess.run(
+                [str(resolved_exe), "--probe"],
+                capture_output=True,
+                text=True,
+                timeout=_WIN_LIVE_PROBE_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            result = (False, f"Windows AppContainer live probe execution failed: {exc}")
+            _WIN_LIVE_PROBE_CACHE[cache_key] = result
+            return result
+
+        if proc.returncode != 0:
+            result = (
+                False,
+                "Windows AppContainer live probe exited non-zero "
+                f"(rc={proc.returncode}, stdout={proc.stdout.strip()!r}, "
+                f"stderr={proc.stderr.strip()!r}).",
+            )
+            _WIN_LIVE_PROBE_CACHE[cache_key] = result
+            return result
+
+        try:
+            payload = json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            result = (
+                False,
+                f"Windows AppContainer live probe returned invalid JSON: {exc}",
+            )
+            _WIN_LIVE_PROBE_CACHE[cache_key] = result
+            return result
+
+        if not isinstance(payload, dict):
+            result = (
+                False,
+                "Windows AppContainer live probe returned a non-object JSON payload.",
+            )
+            _WIN_LIVE_PROBE_CACHE[cache_key] = result
+            return result
+
+        failed_checks = [
+            field_name
+            for field_name in _WIN_LIVE_PROBE_REQUIRED_FIELDS
+            if payload.get(field_name) is not True
+        ]
+        if failed_checks:
+            result = (
+                False,
+                "Windows AppContainer live probe failed enforcement checks: "
+                f"{', '.join(failed_checks)}.",
+            )
+        else:
+            result = (
+                True,
+                "Windows AppContainer live probe verified filesystem DACL and network isolation.",
+            )
+
+        _WIN_LIVE_PROBE_CACHE[cache_key] = result
+        return result
+
+    def derive_sid(self, profile_name: str) -> str:
+        """Derive and strictly validate the Windows AppContainer SID for ``profile_name``."""
+        if not profile_name or "\x00" in profile_name:
+            raise SandboxUnavailableError("AppContainer profile_name must be non-empty.")
+        if len(profile_name) > _MAX_WIN_PROFILE_NAME_LEN:
+            raise SandboxUnavailableError(
+                f"AppContainer profile_name exceeds {_MAX_WIN_PROFILE_NAME_LEN} characters."
+            )
+
+        exe = self.resolve_binary()
+        if exe is None:
+            raise SandboxUnavailableError(
+                f"{_WIN_SANDBOX_BINARY_NAME} not found; cannot derive AppContainer SID."
+            )
+
+        try:
+            proc = subprocess.run(
+                [str(exe), "--derive-sid", profile_name],
+                capture_output=True,
+                text=True,
+                timeout=_WIN_LIVE_PROBE_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise SandboxUnavailableError(
+                f"Failed to execute {_WIN_SANDBOX_BINARY_NAME} --derive-sid: {exc}"
+            ) from exc
+
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+            raise SandboxUnavailableError(
+                f"Failed to derive Windows AppContainer SID for '{profile_name}': {detail}"
+            )
+
+        raw_sid = proc.stdout.strip()
+        try:
+            validated_sid = validate_windows_sid(raw_sid)
+        except ValueError as exc:
+            raise SandboxUnavailableError(
+                f"Derived invalid Windows AppContainer SID for '{profile_name}': {exc}"
+            ) from exc
+
+        if not validated_sid.startswith("S-1-15-2-"):
+            raise SandboxUnavailableError(
+                f"Derived SID '{validated_sid}' is not a Windows AppContainer package SID."
+            )
+
+        return validated_sid
 
     def enforces_isolation(
         self,
         profile: PermissionProfile | None = None,
     ) -> tuple[bool, str]:
-        """Always fail closed until Windows AppContainer/DACL FS and network isolation exist."""
-        del profile
-        if not self.is_binary_present():
+        """Return whether ``codex-win-sandbox.exe`` passes live AppContainer checks & profile."""
+        if self.resolve_binary() is None:
             return (
                 False,
-                f"{_WIN_SANDBOX_BINARY_NAME} not found, and the current Windows native helper "
-                "lacks AppContainer/DACL filesystem and network isolation.",
+                f"{_WIN_SANDBOX_BINARY_NAME} not found; Windows AppContainer sandbox unavailable.",
             )
-        return (
-            False,
-            "Windows native helper 'codex-win-sandbox.exe' only enforces RestrictedToken + "
-            "JobObject and lacks AppContainer/DACL filesystem boundaries (writable_roots, "
-            "read_only_paths, denied_globs) and network isolation; OS_SANDBOXED fails closed.",
-        )
+        if profile is not None:
+            try:
+                self.validate_profile(profile)
+            except SandboxUnavailableError as exc:
+                return False, str(exc)
+        return self.probe_live()
 
     def is_available(self) -> bool:
-        """Return False fail-closed because enforced Windows OS sandboxing is not implemented."""
+        """Return True iff the Windows AppContainer sandbox passes live enforcement probing."""
         enforced, _reason = self.enforces_isolation()
         return enforced
 
     def build_argv(self, spec: SandboxCommandSpec) -> list[str]:
-        """Build fail-closed argv invoking ``codex-win-sandbox.exe`` (diagnostic helper)."""
+        """Build fail-closed argv invoking AppContainer ``codex-win-sandbox.exe``."""
         exe = self.resolve_binary()
         if exe is None:
             raise SandboxUnavailableError(
@@ -203,24 +602,133 @@ class WindowsRustSandboxBackend:
                 "native/codex-win-sandbox."
             )
 
-        mode = "workspace-write" if spec.profile.writable_roots else "read-only"
+        self.validate_profile(spec.profile)
+
+        if spec.max_processes is not None and spec.max_processes <= 0:
+            raise SandboxUnavailableError("max_processes must be a positive integer.")
+        if spec.max_memory_mb is not None and spec.max_memory_mb <= 0:
+            raise SandboxUnavailableError("max_memory_mb must be a positive integer.")
+
+        resolved_cwd = spec.cwd.resolve()
+
+        resolved_readable: list[Path] = []
+        seen_readable: set[str] = set()
+        for raw_root in spec.profile.readable_roots:
+            cleaned = raw_root.strip()
+            if not cleaned:
+                continue
+            root_path = _resolve_root_path(cleaned, resolved_cwd).resolve()
+            key = _path_dedup_key(root_path)
+            if key not in seen_readable:
+                seen_readable.add(key)
+                resolved_readable.append(root_path)
+
+        resolved_writable: list[Path] = []
+        seen_writable: set[str] = set()
+        for raw_root in spec.profile.writable_roots:
+            cleaned = raw_root.strip()
+            if not cleaned:
+                continue
+            root_path = _resolve_root_path(cleaned, resolved_cwd).resolve()
+            key = _path_dedup_key(root_path)
+            if key not in seen_writable:
+                seen_writable.add(key)
+                resolved_writable.append(root_path)
+
+        mode = "workspace-write" if resolved_writable else "read-only"
         timeout_ms = max(1, int(spec.timeout_seconds * 1000))
 
-        return [
+        argv: list[str] = [
             str(exe),
             "--cwd",
-            str(spec.cwd.resolve()),
+            str(resolved_cwd),
             "--mode",
             mode,
             "--timeout-ms",
             str(timeout_ms),
-            "--",
-            "cmd.exe",
-            "/d",
-            "/s",
-            "/c",
-            spec.command,
         ]
+
+        for root_path in resolved_readable:
+            argv.extend(["--readable-root", str(root_path)])
+
+        for root_path in resolved_writable:
+            argv.extend(["--writable-root", str(root_path)])
+
+        overlay_bases: list[Path] = []
+        seen_bases: set[str] = set()
+        for base in (resolved_cwd, *resolved_writable):
+            base_key = _path_dedup_key(base)
+            if base_key not in seen_bases:
+                seen_bases.add(base_key)
+                overlay_bases.append(base)
+
+        seen_ro_paths: set[str] = set()
+        for protected in spec.profile.read_only_paths:
+            cleaned = protected.strip()
+            if not cleaned:
+                continue
+            prot_path = Path(cleaned)
+            candidates = (
+                [prot_path]
+                if prot_path.is_absolute()
+                else [base / prot_path for base in overlay_bases]
+            )
+            for candidate in candidates:
+                resolved_candidate = candidate.resolve()
+                if not resolved_candidate.exists():
+                    continue
+                cand_key = _path_dedup_key(resolved_candidate)
+                if cand_key not in seen_ro_paths:
+                    seen_ro_paths.add(cand_key)
+                    argv.extend(["--read-only-path", str(resolved_candidate)])
+
+        effective_denied: tuple[Path, ...] = spec.denied_paths
+        if not effective_denied and spec.profile.denied_globs:
+            effective_denied = materialize_denied_globs(
+                resolved_cwd,
+                [*resolved_readable, *resolved_writable],
+                spec.profile.denied_globs,
+            )
+
+        seen_denied: set[str] = set()
+        for denied_path in effective_denied:
+            resolved_denied = denied_path.resolve()
+            if not resolved_denied.exists():
+                continue
+            denied_key = _path_dedup_key(resolved_denied)
+            if denied_key not in seen_denied:
+                seen_denied.add(denied_key)
+                argv.extend(["--deny-path", str(resolved_denied)])
+
+        if not spec.profile.network.enabled:
+            argv.extend(["--network", "off"])
+            if spec.profile_name is not None:
+                argv.extend(["--profile-name", spec.profile_name])
+        else:
+            if not spec.proxy_pipe_name or not spec.profile_name:
+                raise SandboxUnavailableError(
+                    "Windows AppContainer sandbox requires proxy_pipe_name and profile_name "
+                    "when network.enabled=True; failing closed."
+                )
+            argv.extend(
+                [
+                    "--network",
+                    "proxy-pipe",
+                    "--proxy-pipe",
+                    spec.proxy_pipe_name,
+                    "--profile-name",
+                    spec.profile_name,
+                ]
+            )
+
+        if spec.max_processes is not None:
+            argv.extend(["--max-processes", str(spec.max_processes)])
+        if spec.max_memory_mb is not None:
+            argv.extend(["--max-memory-mb", str(spec.max_memory_mb)])
+
+        cmd_exe = os.environ.get("COMSPEC") or r"C:\Windows\System32\cmd.exe"
+        argv.extend(["--", cmd_exe, "/d", "/s", "/c", spec.command])
+        return argv
 
 
 class LinuxBwrapSandboxBackend:
@@ -347,13 +855,20 @@ class LinuxBwrapSandboxBackend:
 
         self.validate_profile(spec.profile)
 
+        use_uds_proxy = spec.profile.network.enabled and spec.proxy_unix_socket is not None
+        if _network_requires_proxy(spec.profile) and spec.proxy_unix_socket is None:
+            raise SandboxUnavailableError(
+                "Linux bwrap sandbox requires proxy_unix_socket when network.enabled=True "
+                "with domain/IP filtering; failing closed."
+            )
+
         argv: list[str] = [
             bwrap_bin,
             "--die-with-parent",
             "--new-session",
             "--unshare-pid",
         ]
-        if not spec.profile.network.enabled:
+        if not spec.profile.network.enabled or use_uds_proxy:
             argv.append("--unshare-net")
 
         argv.extend(["--ro-bind", "/", "/"])
@@ -361,13 +876,37 @@ class LinuxBwrapSandboxBackend:
 
         has_wildcard_root = "*" in spec.profile.writable_roots
 
-        # Hide host $HOME secrets with a fresh tmpfs before binding workspace/writable roots.
+        # Hide host $HOME secrets (and /tmp when not wildcard) with fresh tmpfs mounts
+        # before binding workspace, readable roots, and writable roots.
         home_dir = _resolve_home_dir()
-        if home_dir is not None and not has_wildcard_root:
-            argv.extend(["--tmpfs", str(home_dir)])
-            if _is_subpath(spec.cwd, home_dir) and spec.cwd != home_dir:
+        tmp_dir = Path("/tmp")
+        if not has_wildcard_root:
+            if home_dir is not None:
+                argv.extend(["--tmpfs", str(home_dir)])
+            if home_dir is None or home_dir != tmp_dir:
+                argv.extend(["--tmpfs", "/tmp"])
+            cwd_hidden = (
+                (home_dir is not None and _is_subpath(spec.cwd, home_dir) and spec.cwd != home_dir)
+                or (_is_subpath(spec.cwd, tmp_dir) and spec.cwd != tmp_dir)
+            )
+            if cwd_hidden:
                 cwd_str = str(spec.cwd)
                 argv.extend(["--ro-bind", cwd_str, cwd_str])
+
+        resolved_readable: list[Path] = []
+        seen_readable: set[str] = set()
+        for raw_root in spec.profile.readable_roots:
+            cleaned = raw_root.strip()
+            if not cleaned:
+                continue
+            root_path = _resolve_root_path(cleaned, spec.cwd)
+            if not root_path.exists():
+                continue
+            key = str(root_path)
+            if key not in seen_readable:
+                seen_readable.add(key)
+                resolved_readable.append(root_path)
+                argv.extend(["--ro-bind", key, key])
 
         bound_roots: list[Path] = []
         for raw_root in spec.profile.writable_roots:
@@ -387,17 +926,57 @@ class LinuxBwrapSandboxBackend:
             if not cleaned:
                 continue
             prot_path = Path(cleaned)
-            if prot_path.is_absolute():
-                overlay_str = str(prot_path)
+            candidates = (
+                [prot_path]
+                if prot_path.is_absolute()
+                else [base / prot_path for base in overlay_bases]
+            )
+            for candidate in candidates:
+                overlay_str = str(candidate)
                 if overlay_str not in seen_overlays:
                     seen_overlays.add(overlay_str)
-                    argv.extend(["--ro-bind", overlay_str, overlay_str])
+                    flag = "--ro-bind" if candidate.exists() else "--ro-bind-try"
+                    argv.extend([flag, overlay_str, overlay_str])
+
+        effective_denied: tuple[Path, ...] = spec.denied_paths
+        if not effective_denied and spec.profile.denied_globs:
+            effective_denied = materialize_denied_globs(
+                spec.cwd,
+                [*resolved_readable, *bound_roots],
+                spec.profile.denied_globs,
+            )
+
+        seen_denied: set[str] = set()
+        for denied_path in effective_denied:
+            if not denied_path.exists():
+                continue
+            denied_str = str(denied_path)
+            if denied_str in seen_denied:
+                continue
+            seen_denied.add(denied_str)
+            if denied_path.is_dir():
+                argv.extend(["--tmpfs", denied_str])
             else:
-                for base in overlay_bases:
-                    overlay_str = str(base / prot_path)
-                    if overlay_str not in seen_overlays:
-                        seen_overlays.add(overlay_str)
-                        argv.extend(["--ro-bind", overlay_str, overlay_str])
+                argv.extend(["--ro-bind", "/dev/null", denied_str])
+
+        if use_uds_proxy and spec.proxy_unix_socket is not None:
+            argv.extend(["--bind", str(spec.proxy_unix_socket), _SANDBOX_UDS_MOUNT_PATH])
+            shim_code = build_uds_proxy_shim_code(_SANDBOX_UDS_MOUNT_PATH)
+            argv.extend(
+                [
+                    "--chdir",
+                    str(spec.cwd),
+                    "--",
+                    "/usr/bin/env",
+                    "python3",
+                    "-c",
+                    shim_code,
+                    "/bin/sh",
+                    "-c",
+                    spec.command,
+                ]
+            )
+            return argv
 
         argv.extend(["--chdir", str(spec.cwd), "--", "/bin/sh", "-c", spec.command])
         return argv
@@ -510,6 +1089,16 @@ class MacOSSeatbeltSandboxBackend:
         """Generate an SBPL Seatbelt policy restricting ``$HOME`` reads, writes, and network."""
         self.validate_profile(spec.profile)
 
+        if _network_requires_proxy(spec.profile) and spec.proxy_port is None:
+            raise SandboxUnavailableError(
+                "macOS Seatbelt sandbox requires proxy_port when network.enabled=True "
+                "with domain/IP filtering; failing closed."
+            )
+        if spec.proxy_port is not None and not (1 <= spec.proxy_port <= 65535):
+            raise SandboxUnavailableError(
+                f"macOS Seatbelt sandbox received invalid proxy_port: {spec.proxy_port!r}"
+            )
+
         lines: list[str] = [
             "(version 1)",
             "(allow default)",
@@ -525,6 +1114,20 @@ class MacOSSeatbeltSandboxBackend:
             lines.append(f'(deny file-read* (subpath "{escaped_home}"))')
             escaped_cwd = _escape_sbpl_string(os.path.realpath(spec.cwd))
             lines.append(f'(allow file-read* (subpath "{escaped_cwd}"))')
+
+        resolved_readable: list[Path] = []
+        seen_readable: set[str] = set()
+        for raw_root in spec.profile.readable_roots:
+            cleaned = raw_root.strip()
+            if not cleaned:
+                continue
+            root_path = _resolve_root_path(cleaned, spec.cwd)
+            real_root = os.path.realpath(root_path)
+            if real_root not in seen_readable:
+                seen_readable.add(real_root)
+                resolved_readable.append(root_path)
+                escaped = _escape_sbpl_string(real_root)
+                lines.append(f'(allow file-read* (subpath "{escaped}"))')
 
         resolved_roots: list[Path] = []
         for raw_root in spec.profile.writable_roots:
@@ -556,8 +1159,33 @@ class MacOSSeatbeltSandboxBackend:
                     escaped = _escape_sbpl_string(real_candidate)
                     lines.append(f'(deny file-write* (subpath "{escaped}"))')
 
+        effective_denied: tuple[Path, ...] = spec.denied_paths
+        if not effective_denied and spec.profile.denied_globs:
+            effective_denied = materialize_denied_globs(
+                spec.cwd,
+                [*resolved_readable, *resolved_roots],
+                spec.profile.denied_globs,
+            )
+
+        seen_denied: set[str] = set()
+        for denied_path in effective_denied:
+            if not denied_path.exists():
+                continue
+            real_denied = os.path.realpath(denied_path)
+            if real_denied in seen_denied:
+                continue
+            seen_denied.add(real_denied)
+            escaped = _escape_sbpl_string(real_denied)
+            matcher_kind = "subpath" if denied_path.is_dir() else "literal"
+            lines.append(f'(deny file-read* file-write* ({matcher_kind} "{escaped}"))')
+
         if not spec.profile.network.enabled:
             lines.append("(deny network*)")
+        elif spec.proxy_port is not None:
+            lines.append("(deny network*)")
+            lines.append(
+                f'(allow network-outbound (remote ip "localhost:{spec.proxy_port}"))'
+            )
         else:
             lines.append("(allow network*)")
 
@@ -630,8 +1258,9 @@ async def execute_sandboxed_command(
     - Resolves the effective ``PermissionProfile`` via ``resolve_permission_profile()`` when
       ``profile`` is not supplied.
     - Under ``ExecutionTrustMode.OS_SANDBOXED``, validates and selects an OS sandbox backend
-      (raising ``SandboxUnavailableError`` fail-closed without ever falling back to host shell)
-      and executes the wrapped ``argv`` via ``run_command_bounded(..., argv=argv)``.
+      (raising ``SandboxUnavailableError`` fail-closed without ever falling back to host shell),
+      materializes ``denied_globs``, starts a scoped ``ManagedSandboxProxy`` when networking is
+      enabled, and executes the wrapped ``argv`` via ``run_command_bounded(..., argv=argv)``.
     - Under ``ExecutionTrustMode.TRUSTED_LOCAL_DEV``, runs ``run_command_bounded()`` directly.
     """
     effective_workspace_root = workspace_root if workspace_root is not None else cwd
@@ -668,24 +1297,91 @@ async def execute_sandboxed_command(
                 "OS_SANDBOXED requested but no enforcing sandbox backend was returned."
             )
 
-        spec = SandboxCommandSpec(
-            command=command,
-            cwd=cwd,
-            profile=effective_profile,
-            timeout_seconds=timeout_seconds,
-            env=dict(env) if env is not None else None,
-        )
-        wrapped_argv = selected_backend.build_argv(spec)
-        return await run_command_bounded(
-            command,
-            cwd=cwd,
-            env=env,
-            timeout_seconds=timeout_seconds,
-            max_output_bytes=effective_max_output,
-            on_stdout=on_stdout,
-            on_stderr=on_stderr,
-            argv=wrapped_argv,
-        )
+        resolved_cwd = cwd.resolve()
+        scan_roots: list[Path] = []
+        for raw_root in (*effective_profile.readable_roots, *effective_profile.writable_roots):
+            cleaned = raw_root.strip()
+            if not cleaned or cleaned == "*":
+                continue
+            scan_roots.append(_resolve_root_path(cleaned, resolved_cwd))
+
+        denied_paths: tuple[Path, ...] = ()
+        if effective_profile.denied_globs:
+            denied_paths = materialize_denied_globs(
+                effective_workspace_root.resolve(),
+                [resolved_cwd, *scan_roots],
+                effective_profile.denied_globs,
+            )
+
+        effective_env: dict[str, str] | None = dict(env) if env is not None else None
+        proxy_port: int | None = None
+        proxy_unix_socket: Path | None = None
+        proxy_pipe_name: str | None = None
+        profile_name: str | None = None
+
+        async with contextlib.AsyncExitStack() as stack:
+            if effective_profile.network.enabled:
+                endpoint: SandboxProxyEndpoint | None = None
+                if isinstance(selected_backend, WindowsRustSandboxBackend):
+                    profile_name = f"codex.py.net.{os.getpid()}.{uuid4().hex[:12]}"
+                    sid = await asyncio.to_thread(selected_backend.derive_sid, profile_name)
+                    endpoint = await stack.enter_async_context(
+                        ManagedSandboxProxy(
+                            effective_profile.network,
+                            transport="named_pipe",
+                            allowed_sid=sid,
+                        )
+                    )
+                    proxy_pipe_name = endpoint.pipe_name
+                elif isinstance(selected_backend, LinuxBwrapSandboxBackend):
+                    endpoint = await stack.enter_async_context(
+                        ManagedSandboxProxy(
+                            effective_profile.network,
+                            transport="unix",
+                        )
+                    )
+                    proxy_unix_socket = endpoint.unix_socket_path
+                elif isinstance(selected_backend, MacOSSeatbeltSandboxBackend):
+                    endpoint = await stack.enter_async_context(
+                        ManagedSandboxProxy(
+                            effective_profile.network,
+                            transport="tcp",
+                        )
+                    )
+                    proxy_port = endpoint.port
+
+                if endpoint is not None:
+                    base_env = (
+                        dict(effective_env)
+                        if effective_env is not None
+                        else dict(os.environ)
+                    )
+                    base_env.update(endpoint.proxy_env)
+                    effective_env = base_env
+
+            spec = SandboxCommandSpec(
+                command=command,
+                cwd=cwd,
+                profile=effective_profile,
+                timeout_seconds=timeout_seconds,
+                env=effective_env,
+                denied_paths=denied_paths,
+                proxy_port=proxy_port,
+                proxy_unix_socket=proxy_unix_socket,
+                proxy_pipe_name=proxy_pipe_name,
+                profile_name=profile_name,
+            )
+            wrapped_argv = selected_backend.build_argv(spec)
+            return await run_command_bounded(
+                command,
+                cwd=cwd,
+                env=effective_env,
+                timeout_seconds=timeout_seconds,
+                max_output_bytes=effective_max_output,
+                on_stdout=on_stdout,
+                on_stderr=on_stderr,
+                argv=wrapped_argv,
+            )
 
     if effective_trust_mode == ExecutionTrustMode.TRUSTED_LOCAL_DEV:
         return await run_command_bounded(

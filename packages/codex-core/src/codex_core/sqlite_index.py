@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import os
 import sys
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -461,6 +462,36 @@ class SqliteThreadIndex:
                     )
                 await db.commit()
                 return deleted
+
+    async def delete_threads(self, thread_ids: Sequence[str]) -> int:
+        """Delete multiple threads from both metadata and FTS5 tables in one transaction."""
+        unique_ids = list(dict.fromkeys(thread_ids))
+        if not unique_ids:
+            return 0
+        async with self._lock:
+            if not self._db_path.exists():
+                return 0
+            async with aiosqlite.connect(self._db_path) as db:
+                await self._ensure_schema(db)
+                deleted_count = 0
+                chunk_size = 500
+                for idx in range(0, len(unique_ids), chunk_size):
+                    batch = unique_ids[idx : idx + chunk_size]
+                    placeholders = ", ".join("?" for _ in batch)
+                    cursor = await db.execute(
+                        f"DELETE FROM threads WHERE id IN ({placeholders})",
+                        tuple(batch),
+                    )
+                    if cursor.rowcount > 0:
+                        deleted_count += cursor.rowcount
+                    await cursor.close()
+                    if self._fts5_enabled:
+                        await db.execute(
+                            f"DELETE FROM threads_fts WHERE thread_id IN ({placeholders})",
+                            tuple(batch),
+                        )
+                await db.commit()
+                return deleted_count
 
     def _list_rollout_files_sync(self, sessions_dir: Path) -> list[Path]:
         if not sessions_dir.exists():

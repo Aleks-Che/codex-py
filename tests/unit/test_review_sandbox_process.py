@@ -154,7 +154,10 @@ def test_f5_windows_helper_resolves_adjacent_to_sys_executable(
 # ---------------------------------------------------------------------------
 
 
-def test_h2_windows_backend_fails_closed_for_os_sandboxed(tmp_path: Path) -> None:
+def test_h2_windows_backend_fails_closed_for_os_sandboxed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     fake_exe = tmp_path / "codex-win-sandbox.exe"
     fake_exe.write_bytes(b"MZ")
 
@@ -164,7 +167,7 @@ def test_h2_windows_backend_fails_closed_for_os_sandboxed(tmp_path: Path) -> Non
 
     enforced, reason = backend.enforces_isolation()
     assert enforced is False
-    assert "AppContainer" in reason or "DACL" in reason
+    assert reason
 
     # Diagnostic argv building remains available for explicit diagnostic use.
     profile = PermissionProfile(
@@ -176,9 +179,11 @@ def test_h2_windows_backend_fails_closed_for_os_sandboxed(tmp_path: Path) -> Non
     )
     argv = backend.build_argv(SandboxCommandSpec(command="echo ok", cwd=tmp_path, profile=profile))
     assert argv[0] == str(fake_exe)
+    assert "--network" in argv
 
-    # select_sandbox_backend MUST fail closed on Windows even if the helper binary exists.
-    with pytest.raises(SandboxUnavailableError, match=r"AppContainer|DACL|fails closed"):
+    # select_sandbox_backend MUST fail closed when the configured Windows helper fails probe.
+    monkeypatch.setenv("CODEX_WIN_SANDBOX_BIN", str(fake_exe))
+    with pytest.raises(SandboxUnavailableError):
         select_sandbox_backend(ExecutionTrustMode.OS_SANDBOXED, platform="win32")
 
 
@@ -189,11 +194,13 @@ def test_h2_linux_bwrap_rejects_unsupported_policies_and_hides_home(
     fake_home = tmp_path / "home_alice"
     workspace = fake_home / "project"
     workspace.mkdir(parents=True)
+    env_file = workspace / ".env"
+    env_file.write_text("SECRET=1\n", encoding="utf-8")
     monkeypatch.setenv("HOME", str(fake_home))
 
     backend = LinuxBwrapSandboxBackend(bwrap_path="/usr/bin/bwrap")
 
-    # 1. Rejects non-empty denied_globs fail-closed
+    # 1. Valid denied_globs materialize concrete /dev/null overlays; traversal globs fail closed
     globs_profile = PermissionProfile(
         name="with-globs",
         writable_roots=[str(workspace)],
@@ -201,10 +208,20 @@ def test_h2_linux_bwrap_rejects_unsupported_policies_and_hides_home(
         denied_globs=["**/*.env"],
         network=NetworkPolicy(enabled=False),
     )
+    globs_argv = backend.build_argv(
+        SandboxCommandSpec(command="ls", cwd=workspace, profile=globs_profile)
+    )
+    assert "/dev/null" in globs_argv
+    assert str(env_file.resolve()) in globs_argv
+
+    bad_glob_profile = globs_profile.model_copy(update={"denied_globs": ["../outside.env"]})
     with pytest.raises(SandboxUnavailableError, match="denied_globs"):
-        backend.build_argv(SandboxCommandSpec(command="ls", cwd=workspace, profile=globs_profile))
+        backend.build_argv(
+            SandboxCommandSpec(command="ls", cwd=workspace, profile=bad_glob_profile)
+        )
 
     # 2. Rejects network.enabled=True with allow_domains / deny_domains / block_private_ips
+    #    when no UDS proxy socket is provided (fail-closed)
     for net_policy in (
         NetworkPolicy(enabled=True, allow_domains=["pypi.org"], block_private_ips=False),
         NetworkPolicy(enabled=True, deny_domains=["evil.example"], block_private_ips=False),
@@ -258,11 +275,13 @@ def test_h2_macos_seatbelt_rejects_unsupported_policies_and_hides_home(
     fake_home = tmp_path / "Users_alice"
     workspace = fake_home / "project"
     workspace.mkdir(parents=True)
+    env_file = workspace / ".env"
+    env_file.write_text("SECRET=1\n", encoding="utf-8")
     monkeypatch.setenv("HOME", str(fake_home))
 
     backend = MacOSSeatbeltSandboxBackend(sandbox_exec_path="/usr/bin/sandbox-exec")
 
-    # 1. Rejects non-empty denied_globs
+    # 1. Valid denied_globs materialize literal SBPL deny rules; traversal globs fail closed
     globs_profile = PermissionProfile(
         name="with-globs",
         writable_roots=[str(workspace)],
@@ -270,12 +289,19 @@ def test_h2_macos_seatbelt_rejects_unsupported_policies_and_hides_home(
         denied_globs=["**/*.env"],
         network=NetworkPolicy(enabled=False),
     )
+    globs_sbpl = backend.build_profile(
+        SandboxCommandSpec(command="ls", cwd=workspace, profile=globs_profile)
+    )
+    real_env = os.path.realpath(env_file).replace("\\", "\\\\")
+    assert f'(deny file-read* file-write* (literal "{real_env}"))' in globs_sbpl
+
+    bad_glob_profile = globs_profile.model_copy(update={"denied_globs": ["../outside.env"]})
     with pytest.raises(SandboxUnavailableError, match="denied_globs"):
         backend.build_profile(
-            SandboxCommandSpec(command="ls", cwd=workspace, profile=globs_profile)
+            SandboxCommandSpec(command="ls", cwd=workspace, profile=bad_glob_profile)
         )
 
-    # 2. Rejects filtered network.enabled=True
+    # 2. Rejects filtered network.enabled=True without proxy_port
     filtered_net = PermissionProfile(
         name="filtered-net",
         writable_roots=[str(workspace)],
@@ -309,6 +335,7 @@ def test_h2_macos_seatbelt_rejects_unsupported_policies_and_hides_home(
 
 async def test_c1_execute_sandboxed_command_fail_closed_no_host_fallback(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     marker = tmp_path / "should_never_exist.txt"
     cfg = CodexConfig(
@@ -317,6 +344,19 @@ async def test_c1_execute_sandboxed_command_fail_closed_no_host_fallback(
     )
 
     if sys.platform == "win32":
+        # Live Windows AppContainer in READ_ONLY must block writing marker.
+        res = await execute_sandboxed_command(
+            f'echo pwned > "{marker}"',
+            cwd=tmp_path,
+            config=cfg,
+        )
+        assert res.exit_code != 0
+        assert not marker.exists(), "READ_ONLY AppContainer must block workspace writes!"
+
+        # When the sandbox helper is invalid/unusable, fail closed without host fallback.
+        broken_exe = tmp_path / "broken-sandbox.exe"
+        broken_exe.write_bytes(b"MZ")
+        monkeypatch.setenv("CODEX_WIN_SANDBOX_BIN", str(broken_exe))
         with pytest.raises(SandboxUnavailableError):
             await execute_sandboxed_command(
                 f'echo pwned > "{marker}"',

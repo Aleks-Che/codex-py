@@ -99,6 +99,7 @@ class PermissionProfile(BaseModel):
     extends: str | None = None
     description: str = ""
     writable_roots: list[str] = Field(default_factory=list)
+    readable_roots: list[str] = Field(default_factory=list)
     read_only_paths: list[str] = Field(
         default_factory=lambda: [".git", ".codex", ".agents", ".aws"]
     )

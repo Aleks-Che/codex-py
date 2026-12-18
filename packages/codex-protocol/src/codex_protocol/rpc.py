@@ -618,6 +618,24 @@ class ThreadDeleteResult(BaseModel):
     deleted: bool
 
 
+class ThreadPruneParams(BaseModel):
+    """Parameters for `thread/prune`."""
+
+    retention_days: int | None = Field(default=None, ge=1)
+    max_sessions: int | None = Field(default=None, ge=1)
+    archived_only: bool | None = None
+    dry_run: bool = False
+
+
+class ThreadPruneResult(BaseModel):
+    """Response for `thread/prune`."""
+
+    pruned_thread_ids: list[str] = Field(default_factory=list)
+    skipped_active_ids: list[str] = Field(default_factory=list)
+    freed_bytes: int = 0
+    dry_run: bool = False
+
+
 class ThreadCompactParams(BaseModel):
     """Parameters for `thread/compact/start`."""
 
@@ -706,3 +724,56 @@ class WorkflowAttachReferenceResult(BaseModel):
 
     attached_path: str
     state: WorkflowState | None = None
+
+
+PermissionPathAccess = Literal["ro", "rw"]
+
+
+class PermissionPathGrantParams(BaseModel):
+    """Parameters for `permissions/path/grant`."""
+
+    path: str
+    access: PermissionPathAccess = "ro"
+    profile: str | None = None
+
+
+class PermissionPathGrantResult(BaseModel):
+    """Response for `permissions/path/grant`."""
+
+    path: str
+    access: PermissionPathAccess
+    profile: str | None = None
+    readable_roots: list[str] = Field(default_factory=list)
+    writable_roots: list[str] = Field(default_factory=list)
+
+
+class PermissionPathRevokeParams(BaseModel):
+    """Parameters for `permissions/path/revoke`."""
+
+    path: str
+    access: Literal["ro", "rw", "all"] = "all"
+    profile: str | None = None
+
+
+class PermissionPathRevokeResult(BaseModel):
+    """Response for `permissions/path/revoke`."""
+
+    path: str
+    removed: bool
+    profile: str | None = None
+    readable_roots: list[str] = Field(default_factory=list)
+    writable_roots: list[str] = Field(default_factory=list)
+
+
+class PermissionPathListParams(BaseModel):
+    """Parameters for `permissions/path/list`."""
+
+    profile: str | None = None
+
+
+class PermissionPathListResult(BaseModel):
+    """Response for `permissions/path/list`."""
+
+    profile: str | None = None
+    readable_roots: list[str] = Field(default_factory=list)
+    writable_roots: list[str] = Field(default_factory=list)

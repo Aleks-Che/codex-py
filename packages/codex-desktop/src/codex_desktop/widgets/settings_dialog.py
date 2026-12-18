@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -47,6 +48,7 @@ from codex_core import (
     resolve_chat_storage_root,
     save_user_skill,
     test_provider_connection,
+    validate_grantable_path,
 )
 from codex_desktop.i18n import (
     SUPPORTED_LANGUAGES,
@@ -194,6 +196,11 @@ _QUEUE_EFFORT_OPTIONS: tuple[tuple[str, ReasoningEffort | None], ...] = (
     ("reasoning.medium_code", ReasoningEffort.MEDIUM),
     ("reasoning.high_code", ReasoningEffort.HIGH),
     ("reasoning.extra_high_code", ReasoningEffort.EXTRA_HIGH),
+)
+
+_SANDBOX_ACCESS_OPTIONS: tuple[tuple[str, Literal["ro", "rw"]], ...] = (
+    ("settings.sandbox.access_ro", "ro"),
+    ("settings.sandbox.access_rw", "rw"),
 )
 
 
@@ -534,6 +541,8 @@ async def _default_probe_provider(
 class SettingsDialog(QDialog):
     """Native PySide6 dialog for managing LLM API providers, keyring secrets, and defaults."""
 
+    prune_requested = Signal(object)
+
     def __init__(
         self,
         config: CodexConfig,
@@ -582,6 +591,11 @@ class SettingsDialog(QDialog):
         self._probe_status_unreachable: bool = False
         self._skill_status_key: str | None = None
         self._skill_status_kwargs: dict[str, Any] = {}
+        self._sandbox_entries: list[tuple[str, Literal["ro", "rw"]]] = []
+        self._sandbox_status_key: str | None = None
+        self._sandbox_status_kwargs: dict[str, Any] = {}
+        self._retention_status_key: str | None = None
+        self._retention_status_kwargs: dict[str, Any] = {}
 
         self._build_ui()
         self._wire_signals()
@@ -1283,6 +1297,132 @@ class SettingsDialog(QDialog):
 
         outer.addLayout(form)
 
+        # Sandbox Disk Access section (strict isolation + explicit RO/RW folder grants)
+        self._sandbox_group = QGroupBox(tr("settings.sandbox.group"), tab)
+        self._sandbox_group.setObjectName("sandboxDiskAccessGroup")
+        sandbox_layout = QVBoxLayout(self._sandbox_group)
+        sandbox_layout.setSpacing(6)
+
+        self.sandbox_description_label = self._make_label(
+            "settings.sandbox.description",
+            self._sandbox_group,
+        )
+        self.sandbox_description_label.setProperty("muted", True)
+        self.sandbox_description_label.setWordWrap(True)
+        sandbox_layout.addWidget(self.sandbox_description_label)
+
+        self.sandbox_paths_list = QListWidget(self._sandbox_group)
+        self.sandbox_paths_list.setObjectName("sandboxPathsList")
+        self.sandbox_paths_list.setMinimumHeight(80)
+        self.sandbox_paths_list.setMaximumHeight(140)
+        sandbox_layout.addWidget(self.sandbox_paths_list)
+
+        sandbox_controls = QHBoxLayout()
+        sandbox_controls.setSpacing(6)
+
+        self.sandbox_access_combo = QComboBox(self._sandbox_group)
+        self.sandbox_access_combo.setObjectName("sandboxAccessCombo")
+        for key, mode in _SANDBOX_ACCESS_OPTIONS:
+            self.sandbox_access_combo.addItem(tr(key), mode)
+        sandbox_controls.addWidget(self.sandbox_access_combo)
+
+        self.add_sandbox_path_button = QPushButton(
+            tr("settings.sandbox.add_btn"),
+            self._sandbox_group,
+        )
+        self.add_sandbox_path_button.setObjectName("addSandboxPathButton")
+        sandbox_controls.addWidget(self.add_sandbox_path_button)
+
+        self.remove_sandbox_path_button = QPushButton(
+            tr("settings.sandbox.remove_btn"),
+            self._sandbox_group,
+        )
+        self.remove_sandbox_path_button.setObjectName("removeSandboxPathButton")
+        self.remove_sandbox_path_button.setProperty("role", "danger")
+        self.remove_sandbox_path_button.setEnabled(False)
+        sandbox_controls.addWidget(self.remove_sandbox_path_button)
+        sandbox_controls.addStretch(1)
+        sandbox_layout.addLayout(sandbox_controls)
+
+        self.sandbox_status_label = QLabel("", self._sandbox_group)
+        self.sandbox_status_label.setObjectName("sandboxStatusLabel")
+        self.sandbox_status_label.setProperty("muted", True)
+        self.sandbox_status_label.setWordWrap(True)
+        sandbox_layout.addWidget(self.sandbox_status_label)
+
+        outer.addWidget(self._sandbox_group)
+
+        # Session Retention section (opt-in auto-prune, disabled by default)
+        self._retention_group = QGroupBox(tr("settings.retention.group"), tab)
+        self._retention_group.setObjectName("sessionRetentionGroup")
+        retention_layout = QVBoxLayout(self._retention_group)
+        retention_layout.setSpacing(6)
+
+        self.retention_enabled_checkbox = QCheckBox(
+            tr("settings.retention.enable_checkbox"),
+            self._retention_group,
+        )
+        self.retention_enabled_checkbox.setObjectName("retentionEnabledCheckbox")
+        self.retention_enabled_checkbox.setToolTip(tr("settings.retention.enable_tooltip"))
+        retention_layout.addWidget(self.retention_enabled_checkbox)
+
+        retention_form = QFormLayout()
+        retention_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        retention_form.setHorizontalSpacing(10)
+        retention_form.setVerticalSpacing(6)
+
+        self.retention_days_spin = QSpinBox(self._retention_group)
+        self.retention_days_spin.setObjectName("retentionDaysSpin")
+        self.retention_days_spin.setRange(0, 3_650)
+        self.retention_days_spin.setSingleStep(7)
+        self.retention_days_spin.setSpecialValueText(tr("settings.retention.unlimited"))
+        self.retention_days_spin.setSuffix(tr("settings.retention.days_suffix"))
+        retention_form.addRow(
+            self._make_label("settings.retention.days_label", self._retention_group),
+            self.retention_days_spin,
+        )
+
+        self.max_retained_sessions_spin = QSpinBox(self._retention_group)
+        self.max_retained_sessions_spin.setObjectName("maxRetainedSessionsSpin")
+        self.max_retained_sessions_spin.setRange(0, 100_000)
+        self.max_retained_sessions_spin.setSingleStep(10)
+        self.max_retained_sessions_spin.setSpecialValueText(tr("settings.retention.unlimited"))
+        self.max_retained_sessions_spin.setSuffix(tr("settings.retention.sessions_suffix"))
+        retention_form.addRow(
+            self._make_label("settings.retention.max_sessions_label", self._retention_group),
+            self.max_retained_sessions_spin,
+        )
+
+        self.retention_archived_only_checkbox = QCheckBox(
+            tr("settings.retention.archived_only"),
+            self._retention_group,
+        )
+        self.retention_archived_only_checkbox.setObjectName("retentionArchivedOnlyCheckbox")
+        self.retention_archived_only_checkbox.setToolTip(
+            tr("settings.retention.archived_only_tooltip")
+        )
+        retention_form.addRow("", self.retention_archived_only_checkbox)
+        retention_layout.addLayout(retention_form)
+
+        prune_row = QHBoxLayout()
+        prune_row.setSpacing(8)
+        self.prune_now_button = QPushButton(
+            tr("settings.retention.prune_now_btn"),
+            self._retention_group,
+        )
+        self.prune_now_button.setObjectName("pruneNowButton")
+        self.prune_now_button.setToolTip(tr("settings.retention.prune_now_tooltip"))
+        prune_row.addWidget(self.prune_now_button)
+
+        self.retention_status_label = QLabel("", self._retention_group)
+        self.retention_status_label.setObjectName("retentionStatusLabel")
+        self.retention_status_label.setProperty("muted", True)
+        self.retention_status_label.setWordWrap(True)
+        prune_row.addWidget(self.retention_status_label, stretch=1)
+        retention_layout.addLayout(prune_row)
+
+        outer.addWidget(self._retention_group)
+
         # Editable System Prompt section (per-language EN/RU selector + separate drafts)
         self._active_system_prompt_lang: Language = "en"
         self._system_prompt_drafts: dict[Language, str] = {
@@ -1674,6 +1814,11 @@ class SettingsDialog(QDialog):
         )
         self.chat_storage_dir_edit.textChanged.connect(self._on_chat_storage_dir_changed)
         self.browse_chat_storage_button.clicked.connect(self._on_browse_chat_storage_clicked)
+        self.sandbox_paths_list.currentRowChanged.connect(self._on_sandbox_row_changed)
+        self.add_sandbox_path_button.clicked.connect(self._on_add_sandbox_path_clicked)
+        self.remove_sandbox_path_button.clicked.connect(self._on_remove_sandbox_path_clicked)
+        self.retention_enabled_checkbox.toggled.connect(self._on_retention_enabled_toggled)
+        self.prune_now_button.clicked.connect(self._on_prune_now_clicked)
         self.system_prompt_language_combo.currentIndexChanged.connect(
             self._on_system_prompt_language_changed
         )
@@ -1918,6 +2063,26 @@ class SettingsDialog(QDialog):
             )
         )
         self._refresh_chat_storage_preview()
+        self._sandbox_group.setTitle(tr("settings.sandbox.group"))
+        self._retranslate_combo_items(self.sandbox_access_combo, _SANDBOX_ACCESS_OPTIONS)
+        self.add_sandbox_path_button.setText(tr("settings.sandbox.add_btn"))
+        self.remove_sandbox_path_button.setText(tr("settings.sandbox.remove_btn"))
+        self._rebuild_sandbox_paths_list(select_row=self.sandbox_paths_list.currentRow())
+        self._render_sandbox_status()
+        self._retention_group.setTitle(tr("settings.retention.group"))
+        self.retention_enabled_checkbox.setText(tr("settings.retention.enable_checkbox"))
+        self.retention_enabled_checkbox.setToolTip(tr("settings.retention.enable_tooltip"))
+        self.retention_days_spin.setSpecialValueText(tr("settings.retention.unlimited"))
+        self.retention_days_spin.setSuffix(tr("settings.retention.days_suffix"))
+        self.max_retained_sessions_spin.setSpecialValueText(tr("settings.retention.unlimited"))
+        self.max_retained_sessions_spin.setSuffix(tr("settings.retention.sessions_suffix"))
+        self.retention_archived_only_checkbox.setText(tr("settings.retention.archived_only"))
+        self.retention_archived_only_checkbox.setToolTip(
+            tr("settings.retention.archived_only_tooltip")
+        )
+        self.prune_now_button.setText(tr("settings.retention.prune_now_btn"))
+        self.prune_now_button.setToolTip(tr("settings.retention.prune_now_tooltip"))
+        self._render_retention_status()
         self.system_prompt_language_combo.setToolTip(
             tr("settings.general.system_prompt_lang_tooltip")
         )
@@ -2144,6 +2309,21 @@ class SettingsDialog(QDialog):
             else self.chat_storage_dir_edit.text().strip()
         )
         updated.chat_storage_dir = custom_storage or None
+        updated.sandbox_extra_readable_roots = [
+            path for path, mode in self._sandbox_entries if mode == "ro"
+        ]
+        updated.sandbox_extra_writable_roots = [
+            path for path, mode in self._sandbox_entries if mode == "rw"
+        ]
+        if self.retention_enabled_checkbox.isChecked():
+            ret_days = int(self.retention_days_spin.value())
+            max_sess = int(self.max_retained_sessions_spin.value())
+            updated.session_retention_days = ret_days if ret_days > 0 else None
+            updated.max_retained_sessions = max_sess if max_sess > 0 else None
+        else:
+            updated.session_retention_days = None
+            updated.max_retained_sessions = None
+        updated.retention_archived_only = self.retention_archived_only_checkbox.isChecked()
         active_prompt_lang = self._selected_system_prompt_language()
         self._system_prompt_drafts[active_prompt_lang] = self.system_prompt_edit.toPlainText()
         updated.system_prompt_language = active_prompt_lang
@@ -2354,6 +2534,60 @@ class SettingsDialog(QDialog):
             self.chat_storage_dir_edit.blockSignals(False)
         self._refresh_chat_storage_preview()
 
+        # Load Sandbox Disk Access paths (RW takes precedence if a path appears in both)
+        self._sandbox_entries = []
+        seen_sandbox_keys: dict[str, int] = {}
+        for raw_ro in self._original_config.sandbox_extra_readable_roots:
+            cleaned = raw_ro.strip()
+            if not cleaned:
+                continue
+            key = os.path.normcase(cleaned)
+            if key not in seen_sandbox_keys:
+                seen_sandbox_keys[key] = len(self._sandbox_entries)
+                self._sandbox_entries.append((cleaned, "ro"))
+        for raw_rw in self._original_config.sandbox_extra_writable_roots:
+            cleaned = raw_rw.strip()
+            if not cleaned:
+                continue
+            key = os.path.normcase(cleaned)
+            if key in seen_sandbox_keys:
+                self._sandbox_entries[seen_sandbox_keys[key]] = (cleaned, "rw")
+            else:
+                seen_sandbox_keys[key] = len(self._sandbox_entries)
+                self._sandbox_entries.append((cleaned, "rw"))
+        self._rebuild_sandbox_paths_list(select_row=0 if self._sandbox_entries else -1)
+        self._set_sandbox_status(
+            "settings.sandbox.empty_hint" if not self._sandbox_entries else None
+        )
+
+        # Load Session Retention settings (opt-in: unchecked when both limits are None)
+        retention_enabled = (
+            self._original_config.session_retention_days is not None
+            or self._original_config.max_retained_sessions is not None
+        )
+        self.retention_enabled_checkbox.blockSignals(True)
+        self.retention_days_spin.blockSignals(True)
+        self.max_retained_sessions_spin.blockSignals(True)
+        self.retention_archived_only_checkbox.blockSignals(True)
+        try:
+            self.retention_enabled_checkbox.setChecked(retention_enabled)
+            self.retention_days_spin.setValue(
+                int(self._original_config.session_retention_days or 0)
+            )
+            self.max_retained_sessions_spin.setValue(
+                int(self._original_config.max_retained_sessions or 0)
+            )
+            self.retention_archived_only_checkbox.setChecked(
+                bool(self._original_config.retention_archived_only)
+            )
+        finally:
+            self.retention_enabled_checkbox.blockSignals(False)
+            self.retention_days_spin.blockSignals(False)
+            self.max_retained_sessions_spin.blockSignals(False)
+            self.retention_archived_only_checkbox.blockSignals(False)
+        self._sync_retention_controls_enabled()
+        self.set_retention_status(None)
+
         prompt_lang = normalize_language(self._original_config.system_prompt_language)
         self._active_system_prompt_lang = prompt_lang
         self._system_prompt_drafts = {
@@ -2470,6 +2704,150 @@ class SettingsDialog(QDialog):
         sessions_path = resolve_chat_storage_root(probe_cfg) / "sessions"
         self.chat_storage_path_label.setText(
             tr("settings.general.chat_storage_active_path", path=sessions_path)
+        )
+
+    # ------------------------------------------------------------------
+    # Sandbox Disk Access & Session Retention Helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _format_sandbox_entry(path: str, access: Literal["ro", "rw"]) -> str:
+        badge = tr("settings.sandbox.badge_rw" if access == "rw" else "settings.sandbox.badge_ro")
+        return tr("settings.sandbox.entry_format", mode=badge, path=path)
+
+    def _set_sandbox_status(self, key: str | None, **kwargs: Any) -> None:
+        self._sandbox_status_key = key
+        self._sandbox_status_kwargs = dict(kwargs)
+        self._render_sandbox_status()
+
+    def _render_sandbox_status(self) -> None:
+        if self._sandbox_status_key is None:
+            self.sandbox_status_label.setText("")
+        else:
+            self.sandbox_status_label.setText(
+                tr(self._sandbox_status_key, **self._sandbox_status_kwargs)
+            )
+
+    def set_retention_status(self, key: str | None, **kwargs: Any) -> None:
+        """Update the Session Retention status message using a translatable i18n key."""
+        self._retention_status_key = key
+        self._retention_status_kwargs = dict(kwargs)
+        self._render_retention_status()
+
+    def _render_retention_status(self) -> None:
+        if self._retention_status_key is None:
+            self.retention_status_label.setText("")
+        else:
+            self.retention_status_label.setText(
+                tr(self._retention_status_key, **self._retention_status_kwargs)
+            )
+
+    def _rebuild_sandbox_paths_list(self, *, select_row: int = -1) -> None:
+        self.sandbox_paths_list.blockSignals(True)
+        try:
+            self.sandbox_paths_list.clear()
+            for path_str, access in self._sandbox_entries:
+                item = QListWidgetItem(self._format_sandbox_entry(path_str, access))
+                item.setData(Qt.ItemDataRole.UserRole, (path_str, access))
+                item.setToolTip(path_str)
+                self.sandbox_paths_list.addItem(item)
+            if 0 <= select_row < len(self._sandbox_entries):
+                self.sandbox_paths_list.setCurrentRow(select_row)
+            else:
+                select_row = -1
+        finally:
+            self.sandbox_paths_list.blockSignals(False)
+        self.remove_sandbox_path_button.setEnabled(0 <= select_row < len(self._sandbox_entries))
+
+    def sandbox_paths(self) -> tuple[list[str], list[str]]:
+        """Return ``(readable_roots, writable_roots)`` currently listed in the dialog."""
+        readable = [path for path, mode in self._sandbox_entries if mode == "ro"]
+        writable = [path for path, mode in self._sandbox_entries if mode == "rw"]
+        return readable, writable
+
+    def add_sandbox_path(
+        self,
+        path: str | Path,
+        access: Literal["ro", "rw"] = "ro",
+    ) -> bool:
+        """Validate and grant ``path`` with ``access`` ('ro' or 'rw') to sandbox roots."""
+        try:
+            resolved = validate_grantable_path(path)
+        except ValueError as exc:
+            self._set_sandbox_status("settings.sandbox.invalid_path_error", error=str(exc))
+            return False
+
+        canonical = str(resolved)
+        norm_key = os.path.normcase(canonical)
+        for idx, (existing_path, _existing_mode) in enumerate(self._sandbox_entries):
+            if os.path.normcase(existing_path) == norm_key:
+                self._sandbox_entries[idx] = (canonical, access)
+                self._rebuild_sandbox_paths_list(select_row=idx)
+                self._set_sandbox_status("settings.sandbox.duplicate_path", path=canonical)
+                return True
+
+        self._sandbox_entries.append((canonical, access))
+        self._rebuild_sandbox_paths_list(select_row=len(self._sandbox_entries) - 1)
+        self._set_sandbox_status(None)
+        return True
+
+    def remove_selected_sandbox_path(self) -> bool:
+        """Remove the currently selected folder grant from the sandbox disk access list."""
+        row = self.sandbox_paths_list.currentRow()
+        if not (0 <= row < len(self._sandbox_entries)):
+            return False
+        self._sandbox_entries.pop(row)
+        next_row = min(row, len(self._sandbox_entries) - 1) if self._sandbox_entries else -1
+        self._rebuild_sandbox_paths_list(select_row=next_row)
+        self._set_sandbox_status(
+            "settings.sandbox.empty_hint" if not self._sandbox_entries else None
+        )
+        return True
+
+    def _on_sandbox_row_changed(self, row: int) -> None:
+        self.remove_sandbox_path_button.setEnabled(0 <= row < len(self._sandbox_entries))
+
+    def _on_add_sandbox_path_clicked(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(
+            self,
+            tr("settings.sandbox.browse_title"),
+            str(self._skills_cwd),
+        )
+        if not chosen:
+            return
+        raw_mode = self.sandbox_access_combo.currentData()
+        access: Literal["ro", "rw"] = "rw" if raw_mode == "rw" else "ro"
+        self.add_sandbox_path(chosen, access=access)
+
+    def _on_remove_sandbox_path_clicked(self) -> None:
+        self.remove_selected_sandbox_path()
+
+    def _sync_retention_controls_enabled(self) -> None:
+        enabled = self.retention_enabled_checkbox.isChecked()
+        self.retention_days_spin.setEnabled(enabled)
+        self.max_retained_sessions_spin.setEnabled(enabled)
+        self.retention_archived_only_checkbox.setEnabled(enabled)
+        self.prune_now_button.setEnabled(enabled)
+
+    def _on_retention_enabled_toggled(self, checked: bool) -> None:
+        if (
+            checked
+            and self.retention_days_spin.value() == 0
+            and self.max_retained_sessions_spin.value() == 0
+        ):
+            self.retention_days_spin.setValue(30)
+        self._sync_retention_controls_enabled()
+
+    def _on_prune_now_clicked(self) -> None:
+        days_val = int(self.retention_days_spin.value())
+        max_val = int(self.max_retained_sessions_spin.value())
+        self.prune_requested.emit(
+            {
+                "retention_days": days_val if days_val > 0 else None,
+                "max_sessions": max_val if max_val > 0 else None,
+                "archived_only": self.retention_archived_only_checkbox.isChecked(),
+                "dry_run": True,
+            }
         )
 
     # ------------------------------------------------------------------

@@ -15,12 +15,19 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel, Field, ValidationError
 
 from codex_protocol import (
+    JSONRPC_INVALID_PARAMS,
     ApprovalDecision,
     ApprovalPolicy,
     ApprovalRequestedEvent,
     CodexConfig,
     InitializeParams,
     InitializeResult,
+    PermissionPathGrantParams,
+    PermissionPathGrantResult,
+    PermissionPathListParams,
+    PermissionPathListResult,
+    PermissionPathRevokeParams,
+    PermissionPathRevokeResult,
     ProtocolEvent,
     RpcError,
     RpcNotification,
@@ -38,6 +45,8 @@ from codex_protocol import (
     ThreadForkResult,
     ThreadListParams,
     ThreadListResult,
+    ThreadPruneParams,
+    ThreadPruneResult,
     ThreadResumeParams,
     ThreadResumeResult,
     ThreadRevertParams,
@@ -553,6 +562,10 @@ class _AutomationTriageAckParams(BaseModel):
     item_id: str
 
 
+class _InvalidParamsError(ValueError):
+    """Raised by RPC handlers when semantic parameter validation fails (-32602)."""
+
+
 class CodexAppServer:
     """Routes bidirectional JSON-RPC requests to codex-core subsystems."""
 
@@ -587,6 +600,7 @@ class CodexAppServer:
         self._pty_manager = PtyManager(env_policy=env_policy)
         self._automations: AutomationScheduler | None = automations
         self._initialized = False
+        self._retention_applied = False
         self._turn_tasks: set[asyncio.Task[Turn]] = set()
         self._known_threads: set[str] = set()
         self._unsubscribed_threads: set[str] = set()
@@ -599,6 +613,9 @@ class CodexAppServer:
             "initialize": self._handle_initialize,
             "config/read": self._handle_config_read,
             "config/update": self._handle_config_update,
+            "permissions/grantPath": self._handle_permissions_grant_path,
+            "permissions/revokePath": self._handle_permissions_revoke_path,
+            "permissions/listPaths": self._handle_permissions_list_paths,
             "thread/start": self._handle_thread_start,
             "thread/resume": self._handle_thread_resume,
             "thread/fork": self._handle_thread_fork,
@@ -606,6 +623,7 @@ class CodexAppServer:
             "thread/list": self._handle_thread_list,
             "thread/archive": self._handle_thread_archive,
             "thread/delete": self._handle_thread_delete,
+            "thread/prune": self._handle_thread_prune,
             "thread/compact/start": self._handle_thread_compact_start,
             "thread/subscribe": self._handle_thread_subscribe,
             "thread/read_events": self._handle_thread_read_events,
@@ -768,7 +786,12 @@ class CodexAppServer:
         except ValidationError as exc:
             return RpcResponse(
                 id=request.id,
-                error=RpcError(code=-32602, message=f"Invalid params: {exc}"),
+                error=RpcError(code=JSONRPC_INVALID_PARAMS, message=f"Invalid params: {exc}"),
+            )
+        except _InvalidParamsError as exc:
+            return RpcResponse(
+                id=request.id,
+                error=RpcError(code=JSONRPC_INVALID_PARAMS, message=str(exc)),
             )
         except AutomationSecurityError as exc:
             return RpcResponse(
@@ -903,8 +926,59 @@ class CodexAppServer:
         if not task.cancelled():
             _ = task.exception()
 
+    def _forget_thread(self, thread_id: str) -> None:
+        self._known_threads.discard(thread_id)
+        self._unsubscribed_threads.discard(thread_id)
+        self._sink_delivered_seq.pop(thread_id, None)
+        self._thread_owners.pop(thread_id, None)
+        for session in self._clients.values():
+            session.subscribed_threads.discard(thread_id)
+            session.delivered_seq.pop(thread_id, None)
+
+    def _sync_live_permission_config(self, persisted_cfg: CodexConfig) -> CodexConfig:
+        """Apply persisted permission roots/profiles to live engine config."""
+        current_cfg = self.engine.config
+        merged_permissions = {
+            name: prof.model_copy(deep=True)
+            for name, prof in current_cfg.permissions.items()
+        }
+        for name, prof in persisted_cfg.permissions.items():
+            merged_permissions[name] = prof.model_copy(deep=True)
+        live_cfg = current_cfg.model_copy(
+            update={
+                "sandbox_extra_readable_roots": list(persisted_cfg.sandbox_extra_readable_roots),
+                "sandbox_extra_writable_roots": list(persisted_cfg.sandbox_extra_writable_roots),
+                "permissions": merged_permissions,
+            },
+            deep=True,
+        )
+        self.engine.update_config(live_cfg)
+        self._config = live_cfg
+        return live_cfg
+
+    async def _apply_startup_retention_once(self) -> None:
+        if self._retention_applied:
+            return
+        self._retention_applied = True
+        if self._engine is None and (
+            self._config is None
+            or (
+                self._config.session_retention_days is None
+                and self._config.max_retained_sessions is None
+            )
+        ):
+            return
+        try:
+            report = await self.engine.apply_retention_policy_if_configured()
+            if report is not None and not report.dry_run:
+                for thread_id in report.pruned_thread_ids:
+                    self._forget_thread(thread_id)
+        except Exception:
+            logger.exception("Failed to apply session retention policy during initialize")
+
     async def _handle_initialize(self, params: dict[str, Any]) -> dict[str, Any]:
         InitializeParams.model_validate(params)
+        await self._apply_startup_retention_once()
         result = InitializeResult(
             capabilities=ServerCapabilities(
                 supports_pty=True,
@@ -928,6 +1002,74 @@ class CodexAppServer:
 
             save_user_config(new_cfg)
         return {"config": new_cfg.model_dump(mode="json")}
+
+    async def _handle_permissions_grant_path(self, params: dict[str, Any]) -> dict[str, Any]:
+        from codex_core import grant_permission_path, list_permission_paths
+
+        parsed = PermissionPathGrantParams.model_validate(params)
+        try:
+            persisted_cfg, canonical = grant_permission_path(
+                parsed.path,
+                access=parsed.access,
+                profile=parsed.profile,
+            )
+        except ValueError as exc:
+            raise _InvalidParamsError(str(exc)) from exc
+
+        live_cfg = self._sync_live_permission_config(persisted_cfg)
+        ro_roots, rw_roots = list_permission_paths(profile=parsed.profile, config=live_cfg)
+        return PermissionPathGrantResult(
+            path=str(canonical),
+            access=parsed.access,
+            profile=parsed.profile,
+            readable_roots=ro_roots,
+            writable_roots=rw_roots,
+        ).model_dump(mode="json")
+
+    async def _handle_permissions_revoke_path(self, params: dict[str, Any]) -> dict[str, Any]:
+        from codex_core import list_permission_paths, revoke_permission_path
+
+        parsed = PermissionPathRevokeParams.model_validate(params)
+        try:
+            persisted_cfg, removed, canonical = revoke_permission_path(
+                parsed.path,
+                access=parsed.access,
+                profile=parsed.profile,
+            )
+        except ValueError as exc:
+            raise _InvalidParamsError(str(exc)) from exc
+
+        live_cfg = (
+            self._sync_live_permission_config(persisted_cfg) if removed else self.engine.config
+        )
+        try:
+            ro_roots, rw_roots = list_permission_paths(profile=parsed.profile, config=live_cfg)
+        except ValueError:
+            ro_roots, rw_roots = [], []
+        return PermissionPathRevokeResult(
+            path=str(canonical),
+            removed=removed,
+            profile=parsed.profile,
+            readable_roots=ro_roots,
+            writable_roots=rw_roots,
+        ).model_dump(mode="json")
+
+    async def _handle_permissions_list_paths(self, params: dict[str, Any]) -> dict[str, Any]:
+        from codex_core import list_permission_paths
+
+        parsed = PermissionPathListParams.model_validate(params)
+        try:
+            ro_roots, rw_roots = list_permission_paths(
+                profile=parsed.profile,
+                config=self.engine.config,
+            )
+        except ValueError as exc:
+            raise _InvalidParamsError(str(exc)) from exc
+        return PermissionPathListResult(
+            profile=parsed.profile,
+            readable_roots=ro_roots,
+            writable_roots=rw_roots,
+        ).model_dump(mode="json")
 
     async def _handle_thread_start(self, params: dict[str, Any]) -> dict[str, Any]:
         parsed = ThreadStartParams.model_validate(params)
@@ -1022,14 +1164,26 @@ class CodexAppServer:
         parsed = ThreadDeleteParams.model_validate(params)
         deleted = await self.engine.delete_thread(parsed.thread_id)
         if deleted:
-            self._known_threads.discard(parsed.thread_id)
-            self._unsubscribed_threads.discard(parsed.thread_id)
-            self._sink_delivered_seq.pop(parsed.thread_id, None)
-            self._thread_owners.pop(parsed.thread_id, None)
-            for session in self._clients.values():
-                session.subscribed_threads.discard(parsed.thread_id)
-                session.delivered_seq.pop(parsed.thread_id, None)
+            self._forget_thread(parsed.thread_id)
         return ThreadDeleteResult(deleted=deleted).model_dump(mode="json")
+
+    async def _handle_thread_prune(self, params: dict[str, Any]) -> dict[str, Any]:
+        parsed = ThreadPruneParams.model_validate(params)
+        report = await self.engine.prune_threads(
+            retention_days=parsed.retention_days,
+            max_sessions=parsed.max_sessions,
+            archived_only=parsed.archived_only,
+            dry_run=parsed.dry_run,
+        )
+        if not report.dry_run:
+            for thread_id in report.pruned_thread_ids:
+                self._forget_thread(thread_id)
+        return ThreadPruneResult(
+            pruned_thread_ids=list(report.pruned_thread_ids),
+            skipped_active_ids=list(report.skipped_active_ids),
+            freed_bytes=report.freed_bytes,
+            dry_run=report.dry_run,
+        ).model_dump(mode="json")
 
     async def _handle_thread_compact_start(self, params: dict[str, Any]) -> dict[str, Any]:
         parsed = ThreadCompactParams.model_validate(params)

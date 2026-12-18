@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import re
+import shlex
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
@@ -72,6 +73,9 @@ SLASH_COMMANDS_HELP: list[tuple[str, str]] = [
     ("/help", "List available slash commands"),
     ("/model [name]", "View or switch the active model"),
     ("/permissions [on-request|never]", "View or switch approval policy"),
+    ("/permissions grant <path> [ro|rw]", "Grant a disk path to the sandbox"),
+    ("/permissions revoke <path> [ro|rw|all]", "Revoke a granted sandbox disk path"),
+    ("/permissions paths", "List granted sandbox disk paths"),
     ("/plan", "Toggle between plan mode and default mode"),
     ("/diff", "Show `git diff --stat` for the workspace"),
     ("/review", "Run a read-only P1/P2 review on the current uncommitted diff"),
@@ -82,6 +86,18 @@ SLASH_COMMANDS_HELP: list[tuple[str, str]] = [
     ("/init", "Create a starter AGENTS.md in the workspace if missing"),
     ("/quit", "Exit the TUI cleanly"),
 ]
+
+
+def _split_slash_args(raw: str) -> list[str]:
+    """Split slash-command args preserving Windows backslashes and stripping outer quotes."""
+    tokens = shlex.split(raw, posix=False)
+    cleaned: list[str] = []
+    for token in tokens:
+        if len(token) >= 2 and token[0] == token[-1] and token[0] in ('"', "'"):
+            cleaned.append(token[1:-1])
+        else:
+            cleaned.append(token)
+    return cleaned
 
 
 def expand_at_mentions(text: str, cwd: Path) -> list[InputItem]:
@@ -616,10 +632,123 @@ class CodexTuiApp(App[None]):
                 self._log_notice(f"Current approval policy: {self.approval_policy.value}")
                 return
             try:
+                perm_tokens = _split_slash_args(arg)
+            except ValueError as exc:
+                self._log_error(f"Invalid /permissions arguments: {exc}")
+                return
+
+            subcmd = perm_tokens[0].lower() if perm_tokens else ""
+            if subcmd in {"grant", "revoke", "paths"}:
+                if self._client is None:
+                    self._log_error("Not connected to codex-server.")
+                    return
+
+                if subcmd == "paths":
+                    if len(perm_tokens) != 1:
+                        self._log_error("Usage: /permissions paths")
+                        return
+                    try:
+                        listed = await self._client.permissions_list_paths()
+                    except (RpcCallError, Exception) as exc:
+                        self._log_error(f"Failed to list permission paths: {exc}")
+                        return
+                    lines = ["Granted sandbox permission paths:"]
+                    if listed.readable_roots:
+                        lines.append("  Read-only (ro):")
+                        for root in listed.readable_roots:
+                            lines.append(f"    - {root}")
+                    else:
+                        lines.append("  Read-only (ro): (none)")
+                    if listed.writable_roots:
+                        lines.append("  Read-write (rw):")
+                        for root in listed.writable_roots:
+                            lines.append(f"    - {root}")
+                    else:
+                        lines.append("  Read-write (rw): (none)")
+                    self._log_notice("\n".join(lines))
+                    return
+
+                if subcmd == "grant":
+                    if len(perm_tokens) not in {2, 3} or not perm_tokens[1].strip():
+                        self._log_error(
+                            "Usage: /permissions grant <path> [ro|rw] "
+                            "(quote paths containing spaces)"
+                        )
+                        return
+                    target_path = perm_tokens[1]
+                    mode_raw = perm_tokens[2].lower() if len(perm_tokens) == 3 else "ro"
+                    grant_access: Literal["ro", "rw"]
+                    if mode_raw == "ro":
+                        grant_access = "ro"
+                    elif mode_raw == "rw":
+                        grant_access = "rw"
+                    else:
+                        self._log_error(
+                            f"Invalid access mode '{perm_tokens[2]}'. Expected 'ro' or 'rw'."
+                        )
+                        return
+                    try:
+                        granted = await self._client.permissions_grant_path(
+                            target_path,
+                            access=grant_access,
+                        )
+                    except (RpcCallError, Exception) as exc:
+                        self._log_error(f"Failed to grant path permission: {exc}")
+                        return
+                    self._log_notice(
+                        f"Granted {granted.access} access to {granted.path} "
+                        f"(ro={len(granted.readable_roots)}, rw={len(granted.writable_roots)})"
+                    )
+                    return
+
+                # subcmd == "revoke"
+                if len(perm_tokens) not in {2, 3} or not perm_tokens[1].strip():
+                    self._log_error(
+                        "Usage: /permissions revoke <path> [ro|rw|all] "
+                        "(quote paths containing spaces)"
+                    )
+                    return
+                target_path = perm_tokens[1]
+                mode_raw = perm_tokens[2].lower() if len(perm_tokens) == 3 else "all"
+                revoke_access: Literal["ro", "rw", "all"]
+                if mode_raw == "ro":
+                    revoke_access = "ro"
+                elif mode_raw == "rw":
+                    revoke_access = "rw"
+                elif mode_raw == "all":
+                    revoke_access = "all"
+                else:
+                    self._log_error(
+                        f"Invalid access mode '{perm_tokens[2]}'. Expected 'ro', 'rw', or 'all'."
+                    )
+                    return
+                try:
+                    revoked = await self._client.permissions_revoke_path(
+                        target_path,
+                        access=revoke_access,
+                    )
+                except (RpcCallError, Exception) as exc:
+                    self._log_error(f"Failed to revoke path permission: {exc}")
+                    return
+                if revoked.removed:
+                    self._log_notice(
+                        f"Revoked {revoke_access} access for {revoked.path} "
+                        f"(ro={len(revoked.readable_roots)}, rw={len(revoked.writable_roots)})"
+                    )
+                else:
+                    self._log_notice(
+                        f"Path was not present in granted permissions: {revoked.path}"
+                    )
+                return
+
+            try:
                 new_policy = ApprovalPolicy(arg.lower())
             except ValueError:
                 valid = ", ".join(p.value for p in ApprovalPolicy)
-                self._log_error(f"Invalid permissions policy '{arg}'. Choose one of: {valid}")
+                self._log_error(
+                    f"Invalid permissions policy '{arg}'. Choose one of: {valid} "
+                    "(or subcommands: grant <path> [ro|rw], revoke <path> [ro|rw|all], paths)"
+                )
                 return
             self.approval_policy = new_policy
             self._update_status_bar()

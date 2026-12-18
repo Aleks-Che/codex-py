@@ -8,11 +8,12 @@ import json
 import platform
 import sys
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import typer
 from pydantic import ValidationError
 from rich.console import Console
+from rich.markup import escape as rich_escape
 from rich.table import Table
 
 from codex_cli._helpers import (
@@ -21,15 +22,27 @@ from codex_cli._helpers import (
     parse_ws_address,
 )
 from codex_cli.tui import CodexTuiApp
-from codex_core import get_codex_home, load_config, parse_toml_override
+from codex_core import (
+    get_codex_home,
+    grant_permission_path,
+    list_permission_paths,
+    load_config,
+    parse_toml_override,
+    revoke_permission_path,
+)
 from codex_protocol import (
     PROTOCOL_VERSION,
     ApprovalDecision,
     ApprovalPolicy,
     ApprovalRequestedEvent,
     ErrorEvent,
+    PermissionPathGrantResult,
+    PermissionPathListResult,
+    PermissionPathRevokeResult,
     ProtocolEvent,
     Thread,
+    ThreadListResult,
+    ThreadPruneResult,
     ThreadResumeResult,
     ThreadStartedEvent,
     TurnCompletedEvent,
@@ -44,6 +57,16 @@ app = typer.Typer(
     help="Cross-platform Python clone of OpenAI Codex (CLI / SDK / App Server).",
     no_args_is_help=True,
 )
+permissions_app = typer.Typer(
+    help="Manage explicit sandbox disk path permissions.",
+    no_args_is_help=True,
+)
+threads_app = typer.Typer(
+    help="List and manage saved conversation threads.",
+    invoke_without_command=True,
+)
+app.add_typer(permissions_app, name="permissions")
+app.add_typer(threads_app, name="threads")
 console = Console()
 err_console = Console(stderr=True)
 
@@ -80,6 +103,9 @@ def _emit_cli_error(
         code = "transport_error"
         detail = str(exc) or exc.__class__.__name__
         message = f"Transport error: {detail}"
+    elif isinstance(exc, (ValueError, ValidationError)):
+        code = "invalid_argument"
+        message = str(exc) or exc.__class__.__name__
     else:
         code = "internal_error"
         message = str(exc) or exc.__class__.__name__
@@ -248,12 +274,245 @@ def chat_command(
     tui.run()
 
 
-@app.command("threads")
+def _format_bytes(num_bytes: int) -> str:
+    """Format a byte count into a concise human-readable string."""
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    value = float(num_bytes)
+    for unit in ("KB", "MB", "GB", "TB"):
+        value /= 1024.0
+        if value < 1024.0 or unit == "TB":
+            return f"{value:.1f} {unit}"
+    return f"{num_bytes} B"
+
+
+def _print_permission_roots(
+    readable_roots: list[str],
+    writable_roots: list[str],
+    *,
+    profile: str | None = None,
+) -> None:
+    """Render readable and writable permission roots in a concise Rich table."""
+    title = (
+        f"Sandbox Permission Paths (profile: {rich_escape(profile)})"
+        if profile
+        else "Sandbox Permission Paths"
+    )
+    if not readable_roots and not writable_roots:
+        scope = f" for profile '{profile}'" if profile else ""
+        console.print(f"No extra permission paths configured{scope}.")
+        return
+
+    table = Table(title=title)
+    table.add_column("Mode", style="cyan", no_wrap=True)
+    table.add_column("Path", style="green", overflow="fold")
+    for root in readable_roots:
+        table.add_row("ro", rich_escape(root))
+    for root in writable_roots:
+        table.add_row("rw", rich_escape(root))
+    console.print(table)
+
+
+@permissions_app.command("grant-path")
+def permissions_grant_path(
+    path: Annotated[str, typer.Argument(help="Directory path to grant to the sandbox.")],
+    mode: Annotated[
+        str,
+        typer.Option(
+            "--mode",
+            help="Access mode: 'ro' (read-only) or 'rw' (read-write).",
+        ),
+    ] = "ro",
+    profile: Annotated[
+        str | None,
+        typer.Option(
+            "--profile",
+            help="Optional custom permission profile name to update instead of global extra roots.",
+        ),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Emit JSON output to stdout.",
+        ),
+    ] = False,
+) -> None:
+    """Grant explicit read-only or read-write sandbox access to a directory."""
+    normalized_mode = mode.strip().lower()
+    access: Literal["ro", "rw"]
+    if normalized_mode == "ro":
+        access = "ro"
+    elif normalized_mode == "rw":
+        access = "rw"
+    else:
+        _emit_cli_error(
+            ValueError(f"Invalid --mode '{mode}'. Expected 'ro' or 'rw'."),
+            json_output=json_output,
+        )
+        raise typer.Exit(code=1)
+
+    try:
+        updated_cfg, canonical = grant_permission_path(
+            path,
+            access=access,
+            profile=profile,
+        )
+        ro_roots, rw_roots = list_permission_paths(profile=profile, config=updated_cfg)
+    except (ValueError, ValidationError, OSError) as exc:
+        _emit_cli_error(exc, json_output=json_output)
+        raise typer.Exit(code=1) from None
+
+    result = PermissionPathGrantResult(
+        path=str(canonical),
+        access=access,
+        profile=profile,
+        readable_roots=ro_roots,
+        writable_roots=rw_roots,
+    )
+    if json_output:
+        sys.stdout.write(result.model_dump_json() + "\n")
+        sys.stdout.flush()
+        return
+
+    scope = f" (profile: {rich_escape(profile)})" if profile else ""
+    console.print(
+        f"Granted [cyan]{access}[/cyan] access to "
+        f"[green]{rich_escape(result.path)}[/green]{scope}.",
+        soft_wrap=True,
+    )
+    _print_permission_roots(result.readable_roots, result.writable_roots, profile=profile)
+
+
+@permissions_app.command("revoke-path")
+def permissions_revoke_path(
+    path: Annotated[str, typer.Argument(help="Directory path to revoke from the sandbox.")],
+    mode: Annotated[
+        str,
+        typer.Option(
+            "--mode",
+            help="Access mode to revoke: 'ro', 'rw', or 'all'.",
+        ),
+    ] = "all",
+    profile: Annotated[
+        str | None,
+        typer.Option(
+            "--profile",
+            help="Optional custom permission profile name to update instead of global extra roots.",
+        ),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Emit JSON output to stdout.",
+        ),
+    ] = False,
+) -> None:
+    """Revoke previously granted sandbox access to a directory."""
+    normalized_mode = mode.strip().lower()
+    access: Literal["ro", "rw", "all"]
+    if normalized_mode == "ro":
+        access = "ro"
+    elif normalized_mode == "rw":
+        access = "rw"
+    elif normalized_mode == "all":
+        access = "all"
+    else:
+        _emit_cli_error(
+            ValueError(f"Invalid --mode '{mode}'. Expected 'ro', 'rw', or 'all'."),
+            json_output=json_output,
+        )
+        raise typer.Exit(code=1)
+
+    try:
+        updated_cfg, removed, canonical = revoke_permission_path(
+            path,
+            access=access,
+            profile=profile,
+        )
+    except (ValueError, ValidationError, OSError) as exc:
+        _emit_cli_error(exc, json_output=json_output)
+        raise typer.Exit(code=1) from None
+
+    try:
+        ro_roots, rw_roots = list_permission_paths(profile=profile, config=updated_cfg)
+    except ValueError:
+        ro_roots, rw_roots = [], []
+
+    result = PermissionPathRevokeResult(
+        path=str(canonical),
+        removed=removed,
+        profile=profile,
+        readable_roots=ro_roots,
+        writable_roots=rw_roots,
+    )
+    if json_output:
+        sys.stdout.write(result.model_dump_json() + "\n")
+        sys.stdout.flush()
+        return
+
+    scope = f" (profile: {rich_escape(profile)})" if profile else ""
+    if removed:
+        console.print(
+            f"Revoked [cyan]{access}[/cyan] access for "
+            f"[green]{rich_escape(result.path)}[/green]{scope}.",
+            soft_wrap=True,
+        )
+    else:
+        console.print(
+            f"Path [yellow]{rich_escape(result.path)}[/yellow] was not present in "
+            f"granted permissions{scope}.",
+            soft_wrap=True,
+        )
+    _print_permission_roots(result.readable_roots, result.writable_roots, profile=profile)
+
+
+@permissions_app.command("list-paths")
+def permissions_list_paths(
+    profile: Annotated[
+        str | None,
+        typer.Option(
+            "--profile",
+            help="Optional permission profile name to inspect instead of global extra roots.",
+        ),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Emit JSON output to stdout.",
+        ),
+    ] = False,
+) -> None:
+    """List configured explicit sandbox readable and writable roots."""
+    try:
+        ro_roots, rw_roots = list_permission_paths(profile=profile)
+    except (ValueError, ValidationError, OSError) as exc:
+        _emit_cli_error(exc, json_output=json_output)
+        raise typer.Exit(code=1) from None
+
+    result = PermissionPathListResult(
+        profile=profile,
+        readable_roots=ro_roots,
+        writable_roots=rw_roots,
+    )
+    if json_output:
+        sys.stdout.write(result.model_dump_json() + "\n")
+        sys.stdout.flush()
+        return
+
+    _print_permission_roots(result.readable_roots, result.writable_roots, profile=profile)
+
+
+@threads_app.callback(invoke_without_command=True)
 def threads_command(
+    ctx: typer.Context,
     include_all: Annotated[
         bool,
         typer.Option(
             "--all",
+            "--archived",
             help="Include archived threads in the listing.",
         ),
     ] = False,
@@ -264,8 +523,25 @@ def threads_command(
             help="Filter threads by substring match on title, ID, or cwd.",
         ),
     ] = None,
+    limit: Annotated[
+        int,
+        typer.Option(
+            "--limit",
+            min=1,
+            help="Maximum number of threads to return.",
+        ),
+    ] = 50,
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Emit JSON output to stdout.",
+        ),
+    ] = False,
 ) -> None:
     """List saved conversation threads."""
+    if ctx.invoked_subcommand is not None:
+        return
 
     async def _list() -> list[Thread]:
         transport = InProcessTransport(CodexAppServer())
@@ -273,13 +549,19 @@ def threads_command(
             return await client.thread_list(
                 include_archived=include_all,
                 query=query,
+                limit=limit,
             )
 
     try:
         threads = asyncio.run(_list())
     except (RpcCallError, ConnectionError, TimeoutError, OSError) as exc:
-        _emit_cli_error(exc)
+        _emit_cli_error(exc, json_output=json_output)
         raise typer.Exit(code=1) from exc
+
+    if json_output:
+        sys.stdout.write(ThreadListResult(threads=threads).model_dump_json() + "\n")
+        sys.stdout.flush()
+        return
 
     table = Table(title="Saved Threads")
     table.add_column("ID", style="cyan", no_wrap=True)
@@ -292,13 +574,132 @@ def threads_command(
         updated = thread.updated_at.strftime("%Y-%m-%d %H:%M:%S")
         table.add_row(
             thread.id,
-            thread.title,
-            thread.model,
+            rich_escape(thread.title),
+            rich_escape(thread.model),
             updated,
             "yes" if thread.archived else "no",
         )
 
     console.print(table)
+
+
+@threads_app.command("prune")
+def threads_prune(
+    days: Annotated[
+        int | None,
+        typer.Option(
+            "--days",
+            min=1,
+            help="Prune sessions older than this many days.",
+        ),
+    ] = None,
+    max_sessions: Annotated[
+        int | None,
+        typer.Option(
+            "--max-sessions",
+            min=1,
+            help="Keep at most this many most-recent sessions.",
+        ),
+    ] = None,
+    archived_only: Annotated[
+        bool,
+        typer.Option(
+            "--archived-only",
+            help="Only prune archived sessions.",
+        ),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Preview which sessions would be pruned without deleting anything.",
+        ),
+    ] = False,
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Emit JSON output to stdout.",
+        ),
+    ] = False,
+) -> None:
+    """Prune old or excess saved conversation threads."""
+    try:
+        loaded = load_config()
+    except (ValueError, ValidationError, OSError) as exc:
+        _emit_cli_error(exc, json_output=json_output)
+        raise typer.Exit(code=1) from None
+
+    if days is None and max_sessions is None:
+        effective_days = loaded.config.session_retention_days
+        effective_max = loaded.config.max_retained_sessions
+    else:
+        effective_days = days
+        effective_max = max_sessions
+
+    effective_archived_only = (
+        True if archived_only else loaded.config.retention_archived_only
+    )
+
+    if effective_days is None and effective_max is None:
+        empty_result = ThreadPruneResult(dry_run=dry_run)
+        if json_output:
+            sys.stdout.write(empty_result.model_dump_json() + "\n")
+            sys.stdout.flush()
+            return
+        console.print(
+            "Session retention is disabled by default (neither --days nor --max-sessions "
+            "was specified and no retention limits are configured). "
+            "Pass --days <N> and/or --max-sessions <N>, or configure "
+            "session_retention_days / max_retained_sessions in settings."
+        )
+        return
+
+    # Suppress startup auto-retention on initialize so --dry-run never deletes before pruning.
+    server_config = loaded.config.model_copy(
+        update={
+            "session_retention_days": None,
+            "max_retained_sessions": None,
+        },
+        deep=True,
+    )
+
+    async def _prune() -> ThreadPruneResult:
+        transport = InProcessTransport(CodexAppServer(config=server_config))
+        async with AsyncCodex(transport, client_name="codex-py-cli") as client:
+            return await client.thread_prune(
+                retention_days=effective_days,
+                max_sessions=effective_max,
+                archived_only=effective_archived_only,
+                dry_run=dry_run,
+            )
+
+    try:
+        result = asyncio.run(_prune())
+    except (RpcCallError, ConnectionError, TimeoutError, OSError) as exc:
+        _emit_cli_error(exc, json_output=json_output)
+        raise typer.Exit(code=1) from exc
+
+    if json_output:
+        sys.stdout.write(result.model_dump_json() + "\n")
+        sys.stdout.flush()
+        return
+
+    count = len(result.pruned_thread_ids)
+    freed = _format_bytes(result.freed_bytes)
+    if result.dry_run:
+        console.print(f"Dry run: {count} session(s) would be pruned (~{freed} freed).")
+        if result.pruned_thread_ids:
+            console.print(f"Would prune: {', '.join(result.pruned_thread_ids)}")
+    else:
+        console.print(f"Pruned {count} session(s) ({freed} freed).")
+        if result.pruned_thread_ids:
+            console.print(f"Pruned IDs: {', '.join(result.pruned_thread_ids)}")
+    if result.skipped_active_ids:
+        console.print(
+            f"Skipped active session(s) ({len(result.skipped_active_ids)}): "
+            f"{', '.join(result.skipped_active_ids)}"
+        )
 
 
 @app.command("review")

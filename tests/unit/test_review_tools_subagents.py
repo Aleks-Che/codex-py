@@ -307,6 +307,7 @@ async def test_h1_inherited_permission_profile_preserves_parent_restrictions_and
 )
 async def test_c1_run_command_and_visual_qa_fail_closed_under_os_sandboxed_on_windows(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     workspace = tmp_path / "ws"
     workspace.mkdir()
@@ -319,16 +320,27 @@ async def test_c1_run_command_and_visual_qa_fail_closed_under_os_sandboxed_on_wi
     )
     cmd_tool = RunCommandTool(config=cfg)
 
+    # 1. Under real AppContainer + READ_ONLY, writes outside & inside workspace are blocked!
     for target in (outside_sentinel, inside_sentinel):
-        cmd = _python_cmd(
-            f"import pathlib; pathlib.Path(r'{target}').write_text('PWNED', encoding='utf-8')"
-        )
+        cmd = f'echo PWNED > "{target}"'
         res = await cmd_tool.execute({"command": cmd}, cwd=workspace)
         assert res.is_error is True
-        assert "sandbox" in res.output.lower()
         assert not target.exists(), f"OS_SANDBOXED fell back to host and created {target}!"
 
-    # VisualQARunner & CaptureVisualQATool must also fail closed under OS_SANDBOXED.
+    # 2. When the sandbox binary fails probe/is unavailable, both RunCommandTool and
+    #    VisualQARunner fail closed with a clear sandbox error and zero side effect.
+    broken_exe = tmp_path / "broken-sandbox.exe"
+    broken_exe.write_bytes(b"MZ")
+    monkeypatch.setenv("CODEX_WIN_SANDBOX_BIN", str(broken_exe))
+
+    res_broken = await cmd_tool.execute(
+        {"command": f'echo PWNED > "{inside_sentinel}"'},
+        cwd=workspace,
+    )
+    assert res_broken.is_error is True
+    assert "sandbox" in res_broken.output.lower()
+    assert not inside_sentinel.exists()
+
     qa_sentinel = workspace / "qa_pwned.txt"
     qa_runner = VisualQARunner(artifacts_root=tmp_path / "workflows", config=cfg)
     qa_cmd = _python_cmd(

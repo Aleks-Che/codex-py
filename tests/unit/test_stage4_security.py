@@ -590,9 +590,21 @@ def test_linux_bwrap_argv_builder(tmp_path: Path) -> None:
     )
     assert "--unshare-net" not in net_argv
 
-    # Fail closed when denied_globs or domain-filtered network rules are requested.
+    # Valid denied_globs materialize /dev/null overlays; traversal globs and unproxied
+    # domain-filtered network rules fail closed.
+    env_file = tmp_path / ".env"
+    env_file.write_text("SECRET=1\n", encoding="utf-8")
+    globs_argv = backend.build_argv(
+        SandboxCommandSpec(command="echo hi", cwd=tmp_path, profile=profile)
+    )
+    assert "/dev/null" in globs_argv
+    assert str(env_file.resolve()) in globs_argv
+
+    bad_glob_profile = profile.model_copy(update={"denied_globs": ["../outside.env"]})
     with pytest.raises(SandboxUnavailableError, match="denied_globs"):
-        backend.build_argv(SandboxCommandSpec(command="echo hi", cwd=tmp_path, profile=profile))
+        backend.build_argv(
+            SandboxCommandSpec(command="echo hi", cwd=tmp_path, profile=bad_glob_profile)
+        )
 
     filtered_net_profile = enforceable_profile.model_copy(
         update={"network": NetworkPolicy(enabled=True, allow_domains=["pypi.org"])}
@@ -645,9 +657,21 @@ def test_macos_seatbelt_argv_and_sbpl_builder(tmp_path: Path) -> None:
     assert "(allow network*)" in net_sbpl
     assert "(deny network*)" not in net_sbpl
 
-    # Fail closed when denied_globs or domain-filtered network rules are requested.
+    # Valid denied_globs materialize literal SBPL deny rules; traversal globs and unproxied
+    # domain-filtered network rules fail closed.
+    env_file = tmp_path / ".env"
+    env_file.write_text("SECRET=1\n", encoding="utf-8")
+    globs_sbpl = backend.build_profile(
+        SandboxCommandSpec(command="ls -la", cwd=tmp_path, profile=profile)
+    )
+    assert "file-read* file-write*" in globs_sbpl
+    assert ".env" in globs_sbpl
+
+    bad_glob_profile = profile.model_copy(update={"denied_globs": ["../outside.env"]})
     with pytest.raises(SandboxUnavailableError, match="denied_globs"):
-        backend.build_argv(SandboxCommandSpec(command="ls -la", cwd=tmp_path, profile=profile))
+        backend.build_argv(
+            SandboxCommandSpec(command="ls -la", cwd=tmp_path, profile=bad_glob_profile)
+        )
 
     filtered_net_profile = enforceable_profile.model_copy(
         update={"network": NetworkPolicy(enabled=True, allow_domains=["pypi.org"])}
@@ -694,21 +718,21 @@ def test_windows_rust_sandbox_argv_builder(tmp_path: Path) -> None:
     assert backend.is_available() is False
     argv = backend.build_argv(spec)
 
-    assert argv == [
-        str(fake_exe),
+    assert argv[0] == str(fake_exe)
+    assert argv[1:7] == [
         "--cwd",
         str(tmp_path.resolve()),
         "--mode",
         "read-only",
         "--timeout-ms",
         "12500",
-        "--",
-        "cmd.exe",
-        "/d",
-        "/s",
-        "/c",
-        "echo hello",
     ]
+    assert "--network" in argv
+    net_idx = argv.index("--network")
+    assert argv[net_idx + 1] == "off"
+    sep_idx = argv.index("--")
+    assert argv[sep_idx + 1].lower().endswith("cmd.exe")
+    assert argv[sep_idx + 2 :] == ["/d", "/s", "/c", "echo hello"]
     assert "--allow-fallback" not in argv
 
 

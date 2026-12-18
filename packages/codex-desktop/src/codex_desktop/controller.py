@@ -56,6 +56,7 @@ from codex_protocol import (
     TextInput,
     Thread,
     ThreadItem,
+    ThreadPruneResult,
     ThreadStartedEvent,
     TokenUsage,
     ToolExecutionStatus,
@@ -1006,6 +1007,35 @@ class DesktopBackendController:
                 if primary_key not in self._project_by_primary:
                     self.add_project(project_root)
         return threads
+
+    async def prune_threads(
+        self,
+        *,
+        retention_days: int | None = None,
+        max_sessions: int | None = None,
+        archived_only: bool | None = None,
+        dry_run: bool = False,
+    ) -> ThreadPruneResult:
+        """Prune old persisted sessions via the connected backend and refresh UI state."""
+        if not self._started or self._client is None:
+            return ThreadPruneResult(dry_run=dry_run)
+
+        result = await self._client.thread_prune(
+            retention_days=retention_days,
+            max_sessions=max_sessions,
+            archived_only=archived_only,
+            dry_run=dry_run,
+        )
+        if not dry_run and result.pruned_thread_ids:
+            for tid in result.pruned_thread_ids:
+                self._threads.pop(tid, None)
+                self._hydrated_threads.discard(tid)
+                self._thread_pins.pop(tid, None)
+                if self._saved_active_thread_id == tid:
+                    self._saved_active_thread_id = None
+            self._save_desktop_state()
+            await self.refresh_threads()
+        return result
 
     async def load_thread_history(
         self,
