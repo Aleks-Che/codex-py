@@ -687,6 +687,7 @@ def test_select_sandbox_backend_fail_closed(monkeypatch: pytest.MonkeyPatch) -> 
 
     monkeypatch.setattr("shutil.which", lambda _name: None)
     monkeypatch.delenv("CODEX_WIN_SANDBOX_BIN", raising=False)
+    monkeypatch.delenv("CODEX_ALLOW_DEV_SANDBOX_BIN", raising=False)
 
     with pytest.raises(SandboxUnavailableError):
         select_sandbox_backend(ExecutionTrustMode.OS_SANDBOXED, platform="linux")

@@ -29,7 +29,19 @@ from codex_core import (
     validate_grantable_path,
     validate_windows_sid,
 )
-from codex_protocol import CodexConfig, ProviderCapabilities, TextInput, TurnStatus
+from codex_core.engine import _CURRENT_THREAD_ID
+from codex_core.permissions import resolve_permission_profile
+from codex_protocol import (
+    CodexConfig,
+    ExecutionTrustMode,
+    PermissionProfile,
+    ProviderCapabilities,
+    SandboxMode,
+    TextInput,
+    ThreadStartedEvent,
+    TurnCompletedEvent,
+    TurnStatus,
+)
 
 
 class _StaticProvider:
@@ -304,3 +316,236 @@ async def test_apply_retention_policy_when_configured_respects_archived_only(
     assert await index.get_thread(old_archived.id) is None
     assert store.rollout_path(old_unarchived.id).exists()
     assert await index.get_thread(old_unarchived.id) is not None
+
+
+async def test_h11_prune_threads_protects_thread_paused_mid_start_turn_task(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    engine, store, index = _make_engine(tmp_path, provider=_StaticProvider(reply="reply-ok"))
+
+    starting_thread = await engine.start_thread(cwd=str(workspace), title="Starting thread")
+    first_turn = await engine.run_turn(
+        thread_id=starting_thread.id,
+        inputs=[TextInput(text="initial history message")],
+    )
+    assert first_turn.status == TurnStatus.COMPLETED
+
+    _backdate_rollout_file(
+        store.rollout_path(starting_thread.id),
+        datetime.now(UTC) - timedelta(hours=3),
+    )
+    newer_thread = await engine.start_thread(cwd=str(workspace), title="Newer thread")
+
+    entered_get_thread = asyncio.Event()
+    resume_get_thread = asyncio.Event()
+    original_get_thread = store.get_thread
+
+    async def _paused_get_thread(thread_id: str) -> Any:
+        if thread_id == starting_thread.id and not entered_get_thread.is_set():
+            entered_get_thread.set()
+            await resume_get_thread.wait()
+        return await original_get_thread(thread_id)
+
+    store.get_thread = _paused_get_thread  # type: ignore[method-assign]
+
+    start_coro = asyncio.create_task(
+        engine.start_turn_task(
+            thread_id=starting_thread.id,
+            inputs=[TextInput(text="second turn prompt")],
+        )
+    )
+    try:
+        await asyncio.wait_for(entered_get_thread.wait(), timeout=5.0)
+        # Turn has not yet registered in _active_turns, but must already be protected.
+        assert not any(tid == starting_thread.id for tid, _ in engine._active_turns)
+        assert engine._pending_turn_threads.get(starting_thread.id, 0) == 1
+
+        report = await engine.prune_threads(max_sessions=1)
+
+        assert report.pruned_thread_ids == []
+        assert report.skipped_active_ids == [starting_thread.id]
+        assert report.freed_bytes == 0
+        assert store.rollout_path(starting_thread.id).exists()
+        assert await index.get_thread(starting_thread.id) is not None
+        assert store.rollout_path(newer_thread.id).exists()
+    finally:
+        resume_get_thread.set()
+
+    _turn, exec_task = await asyncio.wait_for(start_coro, timeout=5.0)
+    completed = await asyncio.wait_for(exec_task, timeout=5.0)
+    assert completed.status == TurnStatus.COMPLETED
+    assert starting_thread.id not in engine._pending_turn_threads
+
+    # Original ThreadStartedEvent and prior turn history must survive intact.
+    events = await store.read_events(starting_thread.id, after_seq=0)
+    assert isinstance(events[0], ThreadStartedEvent)
+    assert events[0].thread.id == starting_thread.id
+    completed_events = [ev for ev in events if isinstance(ev, TurnCompletedEvent)]
+    assert len(completed_events) == 2
+
+
+async def test_h11_prune_threads_guard_catches_turn_starting_after_snapshot(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    engine, store, index = _make_engine(tmp_path, provider=_StaticProvider(reply="guarded-ok"))
+
+    raced_thread = await engine.start_thread(cwd=str(workspace), title="Raced thread")
+    _backdate_rollout_file(
+        store.rollout_path(raced_thread.id),
+        datetime.now(UTC) - timedelta(hours=3),
+    )
+    await engine.start_thread(cwd=str(workspace), title="Newer thread")
+
+    entered_get_thread = asyncio.Event()
+    resume_get_thread = asyncio.Event()
+    original_get_thread = store.get_thread
+    original_reconstruct = store.reconstruct_thread
+    start_task_holder: list[asyncio.Task[Any]] = []
+
+    async def _paused_get_thread(thread_id: str) -> Any:
+        if thread_id == raced_thread.id and not entered_get_thread.is_set():
+            entered_get_thread.set()
+            await resume_get_thread.wait()
+        return await original_get_thread(thread_id)
+
+    async def _interleaving_reconstruct(thread_id: str) -> Any:
+        result = await original_reconstruct(thread_id)
+        if thread_id == raced_thread.id and not start_task_holder:
+            # Start a turn AFTER prune_threads already computed its initial active_ids snapshot.
+            task = asyncio.create_task(
+                engine.start_turn_task(
+                    thread_id=raced_thread.id,
+                    inputs=[TextInput(text="raced startup")],
+                )
+            )
+            start_task_holder.append(task)
+            await asyncio.wait_for(entered_get_thread.wait(), timeout=5.0)
+        return result
+
+    store.get_thread = _paused_get_thread  # type: ignore[method-assign]
+    store.reconstruct_thread = _interleaving_reconstruct  # type: ignore[method-assign]
+
+    try:
+        report = await engine.prune_threads(max_sessions=1)
+        assert report.pruned_thread_ids == []
+        assert report.skipped_active_ids == [raced_thread.id]
+        assert store.rollout_path(raced_thread.id).exists()
+        assert await index.get_thread(raced_thread.id) is not None
+    finally:
+        resume_get_thread.set()
+
+    assert len(start_task_holder) == 1
+    _turn, exec_task = await asyncio.wait_for(start_task_holder[0], timeout=5.0)
+    completed = await asyncio.wait_for(exec_task, timeout=5.0)
+    assert completed.status == TurnStatus.COMPLETED
+    events = await store.read_events(raced_thread.id, after_seq=0)
+    assert isinstance(events[0], ThreadStartedEvent)
+
+
+async def test_h8_update_permission_roots_preserves_thread_modes_and_dynamic_config(
+    tmp_path: Path,
+) -> None:
+    ws_a = tmp_path / "project_a"
+    ws_b = tmp_path / "project_b"
+    shared_ro = tmp_path / "shared_ro"
+    ws_a.mkdir()
+    ws_b.mkdir()
+    shared_ro.mkdir()
+    (shared_ro / "doc.txt").write_text("hello", encoding="utf-8")
+
+    store = JsonlRolloutStore(sessions_dir=tmp_path / "sessions")
+    index = SqliteThreadIndex(db_path=tmp_path / "state.sqlite")
+    # Explicitly construct with config=None so _explicit_config stays None.
+    engine = CodexEngine(
+        provider=_StaticProvider(),
+        store=store,
+        index=index,
+        config=None,
+        enable_subagents=False,
+    )
+    assert engine._explicit_config is None
+
+    thread_a = await engine.start_thread(cwd=str(ws_a), title="Read-only project")
+    thread_b = await engine.start_thread(cwd=str(ws_b), title="Workspace-write project")
+
+    engine._thread_configs[thread_a.id] = CodexConfig(
+        sandbox_mode=SandboxMode.READ_ONLY,
+        default_permissions=":read-only",
+        execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
+        model="model-a",
+        model_provider="provider-a",
+    )
+    engine._thread_configs[thread_b.id] = CodexConfig(
+        sandbox_mode=SandboxMode.WORKSPACE_WRITE,
+        default_permissions=":workspace",
+        model="model-b",
+        model_provider="provider-b",
+    )
+
+    extra_ro = str(shared_ro.resolve())
+    engine.update_permission_roots(
+        sandbox_extra_readable_roots=[extra_ro],
+        sandbox_extra_writable_roots=[],
+    )
+
+    # _explicit_config MUST remain None so future per-CWD config loading still works.
+    assert engine._explicit_config is None
+    assert engine._config.sandbox_extra_readable_roots == [extra_ro]
+    assert engine._config.sandbox_extra_writable_roots == []
+
+    cfg_a = engine._thread_configs[thread_a.id]
+    cfg_b = engine._thread_configs[thread_b.id]
+    assert cfg_a.sandbox_mode == SandboxMode.READ_ONLY
+    assert cfg_a.default_permissions == ":read-only"
+    assert cfg_a.execution_trust_mode == ExecutionTrustMode.OS_SANDBOXED
+    assert cfg_a.model == "model-a"
+    assert cfg_a.model_provider == "provider-a"
+    assert cfg_a.sandbox_extra_readable_roots == [extra_ro]
+    assert cfg_a.sandbox_extra_writable_roots == []
+
+    assert cfg_b.sandbox_mode == SandboxMode.WORKSPACE_WRITE
+    assert cfg_b.default_permissions == ":workspace"
+    assert cfg_b.model == "model-b"
+    assert cfg_b.model_provider == "provider-b"
+    assert cfg_b.sandbox_extra_readable_roots == [extra_ro]
+    assert cfg_b.sandbox_extra_writable_roots == []
+
+    # Live per-thread effective config exposes the new readable root to both threads
+    # while keeping Thread A strictly read-only.
+    tok_a = _CURRENT_THREAD_ID.set(thread_a.id)
+    try:
+        profile_a = resolve_permission_profile(
+            engine._current_effective_config(), workspace_root=ws_a
+        )
+        assert extra_ro in profile_a.readable_roots
+        assert profile_a.writable_roots == []
+    finally:
+        _CURRENT_THREAD_ID.reset(tok_a)
+
+    tok_b = _CURRENT_THREAD_ID.set(thread_b.id)
+    try:
+        profile_b = resolve_permission_profile(
+            engine._current_effective_config(), workspace_root=ws_b
+        )
+        assert extra_ro in profile_b.readable_roots
+        assert "." in profile_b.writable_roots or str(ws_b.resolve()) in profile_b.writable_roots
+    finally:
+        _CURRENT_THREAD_ID.reset(tok_b)
+
+    # Passing permissions updates named profiles too without altering modes or _explicit_config.
+    custom_profile = PermissionProfile(name="custom", readable_roots=[extra_ro])
+    engine.update_permission_roots(
+        sandbox_extra_readable_roots=[extra_ro],
+        sandbox_extra_writable_roots=[],
+        permissions={"custom": custom_profile},
+    )
+    assert engine._explicit_config is None
+    assert engine._config.permissions["custom"].readable_roots == [extra_ro]
+    assert engine._thread_configs[thread_a.id].permissions["custom"].readable_roots == [extra_ro]
+    assert engine._thread_configs[thread_a.id].sandbox_mode == SandboxMode.READ_ONLY
+    assert engine._thread_configs[thread_b.id].permissions["custom"].readable_roots == [extra_ro]
+    assert engine._thread_configs[thread_b.id].sandbox_mode == SandboxMode.WORKSPACE_WRITE

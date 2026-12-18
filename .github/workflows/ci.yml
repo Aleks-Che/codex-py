@@ -50,7 +50,7 @@ jobs:
       - name: Unit & smoke tests with coverage (pytest)
         env:
           QT_QPA_PLATFORM: offscreen
-        run: uv run pytest --cov --cov-report=term-missing:skip-covered --cov-report=xml:coverage.xml
+        run: uv run pytest tests/unit tests/e2e --cov --cov-report=term-missing:skip-covered --cov-report=xml:coverage.xml
 
       - name: CLI doctor smoke check
         run: uv run codex-py doctor
@@ -214,11 +214,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap
-          if uv run python -c "import sys; from codex_core.sandbox import LinuxBwrapSandboxBackend; ok, msg = LinuxBwrapSandboxBackend().probe_live(force=True); print(msg); sys.exit(0 if ok else 1)"; then
-            CODEX_REQUIRE_OS_SANDBOX=1 uv run pytest tests/integration/test_os_sandbox_negative.py -v
-          else
-            echo "::warning::Ubuntu runner AppArmor policy blocks unprivileged bwrap user namespaces; running suite with graceful skip."
-            uv run pytest tests/integration/test_os_sandbox_negative.py -v
-          fi
+          sudo apt-get install -y --no-install-recommends bubblewrap curl
+          uv run python -c "import sys; from codex_core.sandbox import LinuxBwrapSandboxBackend; ok, msg = LinuxBwrapSandboxBackend().probe_live(force=True); print(msg); sys.exit(0 if ok else 1)"
+          CODEX_REQUIRE_OS_SANDBOX=1 uv run pytest tests/integration/test_os_sandbox_negative.py -v

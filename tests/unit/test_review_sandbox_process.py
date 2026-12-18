@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -13,14 +15,18 @@ import pytest
 from codex_core import process as process_mod
 from codex_core import sandbox as sandbox_mod
 from codex_core.network_proxy import DomainMatcher, LocalNetworkProxy
-from codex_core.process import run_command_bounded
+from codex_core.process import CommandResult, run_command_bounded
 from codex_core.sandbox import (
     LinuxBwrapSandboxBackend,
     MacOSSeatbeltSandboxBackend,
     SandboxCommandSpec,
     SandboxUnavailableError,
     WindowsRustSandboxBackend,
+    _cleanup_placeholder_dirs,
+    _prepare_read_only_placeholders,
+    _resolve_system_python_posix,
     execute_sandboxed_command,
+    materialize_denied_globs,
     select_sandbox_backend,
 )
 from codex_protocol import (
@@ -129,6 +135,7 @@ def test_f5_windows_helper_resolves_adjacent_to_sys_executable(
     fake_sandbox_file.write_text("# stub", encoding="utf-8")
 
     monkeypatch.delenv("CODEX_WIN_SANDBOX_BIN", raising=False)
+    monkeypatch.delenv("CODEX_ALLOW_DEV_SANDBOX_BIN", raising=False)
     monkeypatch.setenv("PATH", "")
     monkeypatch.chdir(unrelated_cwd)
     monkeypatch.setattr(sys, "executable", str(fake_python))
@@ -344,14 +351,25 @@ async def test_c1_execute_sandboxed_command_fail_closed_no_host_fallback(
     )
 
     if sys.platform == "win32":
-        # Live Windows AppContainer in READ_ONLY must block writing marker.
-        res = await execute_sandboxed_command(
-            f'echo pwned > "{marker}"',
-            cwd=tmp_path,
-            config=cfg,
-        )
-        assert res.exit_code != 0
-        assert not marker.exists(), "READ_ONLY AppContainer must block workspace writes!"
+        backend = WindowsRustSandboxBackend()
+        if backend.is_available():
+            # Live Windows AppContainer in READ_ONLY must block writing marker.
+            res = await execute_sandboxed_command(
+                f'echo pwned > "{marker}"',
+                cwd=tmp_path,
+                config=cfg,
+            )
+            assert res.exit_code != 0
+            assert not marker.exists(), "READ_ONLY AppContainer must block workspace writes!"
+        else:
+            # Without a trusted helper binary, OS_SANDBOXED MUST fail closed without fallback.
+            with pytest.raises(SandboxUnavailableError):
+                await execute_sandboxed_command(
+                    f'echo pwned > "{marker}"',
+                    cwd=tmp_path,
+                    config=cfg,
+                )
+            assert not marker.exists(), "Command must NEVER fall back to host shell!"
 
         # When the sandbox helper is invalid/unusable, fail closed without host fallback.
         broken_exe = tmp_path / "broken-sandbox.exe"
@@ -695,3 +713,301 @@ async def test_network_proxy_blocks_cgnat_live_requests() -> None:
                 writer.close()
                 with contextlib.suppress(OSError):
                     await writer.wait_closed()
+
+
+# ---------------------------------------------------------------------------
+# 6. R5 Security Fixes: C1, H2, H3, H4, H5, H6
+# ---------------------------------------------------------------------------
+
+
+def test_r5_c1_windows_helper_never_resolves_from_untrusted_cwd_or_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Untrusted malicious workspace containing fake release & debug binaries
+    malicious_ws = tmp_path / "untrusted_project"
+    fake_release = (
+        malicious_ws
+        / "native"
+        / "codex-win-sandbox"
+        / "target"
+        / "release"
+        / "codex-win-sandbox.exe"
+    )
+    fake_release.parent.mkdir(parents=True)
+    fake_release.write_bytes(b"MZ_FAKE_WORKSPACE_HELPER")
+
+    fake_debug = (
+        malicious_ws
+        / "native"
+        / "codex-win-sandbox"
+        / "target"
+        / "debug"
+        / "codex-win-sandbox.exe"
+    )
+    fake_debug.parent.mkdir(parents=True)
+    fake_debug.write_bytes(b"MZ_FAKE_WORKSPACE_DEBUG")
+
+    # Ambient PATH directory containing a fake helper binary
+    fake_path_dir = tmp_path / "ambient_path_bin"
+    fake_path_dir.mkdir()
+    fake_path_helper = fake_path_dir / "codex-win-sandbox.exe"
+    fake_path_helper.write_bytes(b"MZ_FAKE_PATH_HELPER")
+
+    # Isolated package location and sys.executable OUTSIDE the repo checkout with NO helper present
+    with tempfile.TemporaryDirectory(prefix="codex-c1-isolated-") as raw_iso_dir:
+        iso_root = Path(raw_iso_dir)
+        iso_pkg = iso_root / "isolated_install" / "codex_core"
+        iso_pkg.mkdir(parents=True)
+        fake_sandbox_py = iso_pkg / "sandbox.py"
+        fake_sandbox_py.write_text("# stub", encoding="utf-8")
+        iso_exe = iso_root / "isolated_exe" / "python.exe"
+        iso_exe.parent.mkdir()
+        iso_exe.write_bytes(b"MZ")
+
+        spawned: list[object] = []
+
+        def _forbid_subprocess_run(*args: object, **kwargs: object) -> object:
+            spawned.append((args, kwargs))
+            raise AssertionError(f"Untrusted helper must NEVER be executed: {args!r}")
+
+        monkeypatch.delenv("CODEX_WIN_SANDBOX_BIN", raising=False)
+        monkeypatch.delenv("CODEX_ALLOW_DEV_SANDBOX_BIN", raising=False)
+        monkeypatch.setenv("PATH", str(fake_path_dir))
+        monkeypatch.chdir(malicious_ws)
+        monkeypatch.setattr(sys, "executable", str(iso_exe))
+        monkeypatch.setattr(sandbox_mod, "__file__", str(fake_sandbox_py))
+        monkeypatch.setattr(subprocess, "run", _forbid_subprocess_run)
+
+        backend = WindowsRustSandboxBackend()
+        assert backend.resolve_binary() is None
+        assert backend.is_binary_present() is False
+        ok, _reason = backend.probe_live(force=True)
+        assert ok is False
+        assert spawned == []
+
+        # Even with CODEX_ALLOW_DEV_SANDBOX_BIN=1, untrusted cwd is NEVER searched!
+        monkeypatch.setenv("CODEX_ALLOW_DEV_SANDBOX_BIN", "1")
+        assert backend.resolve_binary() is None
+        assert spawned == []
+
+        # Dev checkout lookup works ONLY when anchored to sandbox.__file__ AND opt-in is set.
+        trusted_dev_helper = (
+            iso_root
+            / "isolated_install"
+            / "native"
+            / "codex-win-sandbox"
+            / "target"
+            / "release"
+            / "codex-win-sandbox.exe"
+        )
+        trusted_dev_helper.parent.mkdir(parents=True)
+        trusted_dev_helper.write_bytes(b"MZ_TRUSTED_DEV")
+        assert backend.resolve_binary() == trusted_dev_helper.resolve()
+
+        # Without opt-in, even package-anchored dev checkout binary is ignored.
+        monkeypatch.delenv("CODEX_ALLOW_DEV_SANDBOX_BIN", raising=False)
+        assert backend.resolve_binary() is None
+
+
+def test_r5_h2_external_read_only_paths_never_emitted_by_any_backend(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    git_dir = workspace / ".git"
+    git_dir.mkdir()
+
+    external_secret_dir = tmp_path / "external_secret"
+    external_secret_dir.mkdir()
+    external_secret_file = external_secret_dir / "secret.txt"
+    external_secret_file.write_text("SECRET", encoding="utf-8")
+
+    fake_win_exe = tmp_path / "codex-win-sandbox.exe"
+    fake_win_exe.write_bytes(b"MZ")
+
+    profile = PermissionProfile(
+        name="h2-unit",
+        writable_roots=[str(workspace.resolve())],
+        readable_roots=[],
+        read_only_paths=[
+            ".git",
+            str(external_secret_dir.resolve()),
+            str(external_secret_file.resolve()),
+            "../external_secret",
+        ],
+        denied_globs=[],
+        network=NetworkPolicy(enabled=False),
+    )
+    spec = SandboxCommandSpec(command="echo hi", cwd=workspace, profile=profile)
+
+    # 1. Windows backend: .git included, external_secret excluded
+    win_argv = WindowsRustSandboxBackend(binary_path=fake_win_exe).build_argv(spec)
+    assert str(git_dir.resolve()) in win_argv
+    assert str(external_secret_dir.resolve()) not in win_argv
+    assert str(external_secret_file.resolve()) not in win_argv
+
+    # 2. Linux backend: .git included, external_secret excluded
+    linux_argv = LinuxBwrapSandboxBackend(bwrap_path="/usr/bin/bwrap").build_argv(spec)
+    assert str(git_dir.resolve()) in linux_argv
+    assert str(external_secret_dir.resolve()) not in linux_argv
+    assert str(external_secret_file.resolve()) not in linux_argv
+
+    # 3. macOS backend: .git included, external_secret excluded
+    macos_sbpl = MacOSSeatbeltSandboxBackend(
+        sandbox_exec_path="/usr/bin/sandbox-exec"
+    ).build_profile(spec)
+    assert ".git" in macos_sbpl
+    assert "external_secret" not in macos_sbpl
+
+
+async def test_r5_h3_materialize_denied_globs_fails_closed_and_spawns_nothing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "ws_h3"
+    nested = workspace / "a"
+    nested.mkdir(parents=True)
+    (nested / ".env").write_text("SECRET=1\n", encoding="utf-8")
+
+    # Direct call with max_entries=1 MUST raise SandboxUnavailableError (never partial tuple!)
+    with pytest.raises(SandboxUnavailableError, match="max_entries=1"):
+        materialize_denied_globs(workspace, [], ["**/*.env"], max_entries=1)
+
+    # Full walk with sufficient max_entries succeeds and returns a/.env
+    matched = materialize_denied_globs(workspace, [], ["**/*.env"], max_entries=10)
+    assert matched == ((nested / ".env").resolve(),)
+
+    # Through execute_sandboxed_command: zero command is spawned when denied_globs overflows.
+    spawned = False
+
+    async def _forbid_run(*args: object, **kwargs: object) -> CommandResult:
+        nonlocal spawned
+        spawned = True
+        raise AssertionError(f"Should never spawn on denied_globs overflow: {args!r}, {kwargs!r}")
+
+    orig_materialize = sandbox_mod.materialize_denied_globs
+    monkeypatch.setattr(
+        sandbox_mod,
+        "materialize_denied_globs",
+        lambda ws, roots, globs: orig_materialize(ws, roots, globs, max_entries=1),
+    )
+    monkeypatch.setattr(sandbox_mod, "run_command_bounded", _forbid_run)
+
+    class _MockEnforcing:
+        name = "mock-enforcing"
+
+        def is_available(self) -> bool:
+            return True
+
+        def enforces_isolation(self, profile: PermissionProfile | None = None) -> tuple[bool, str]:
+            del profile
+            return True, "ok"
+
+        def build_argv(self, spec: SandboxCommandSpec) -> list[str]:
+            del spec
+            raise AssertionError("build_argv must not be called after denied_globs failure")
+
+    cfg = CodexConfig(
+        execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
+        sandbox_mode=SandboxMode.WORKSPACE_WRITE,
+    )
+    with pytest.raises(SandboxUnavailableError, match="max_entries=1"):
+        await execute_sandboxed_command(
+            "echo should-not-run",
+            cwd=workspace,
+            config=cfg,
+            backend=_MockEnforcing(),
+        )
+    assert spawned is False
+
+
+def test_r5_h4_placeholder_helpers_create_cleanup_and_reject_traversal(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws_h4"
+    workspace.mkdir()
+    existing_git = workspace / ".git"
+    existing_git.mkdir()
+    outside = tmp_path / "outside_dir"
+
+    created: list[Path] = []
+    _prepare_read_only_placeholders(
+        [workspace],
+        [".git", ".codex", "nested/protected", "../outside_dir", str(outside)],
+        created,
+    )
+
+    assert (workspace / ".codex").is_dir()
+    assert (workspace / "nested" / "protected").is_dir()
+    assert not outside.exists()
+    # Pre-existing .git must NOT be recorded in created placeholders!
+    assert existing_git.resolve() not in [p.resolve() for p in created]
+
+    _cleanup_placeholder_dirs(created)
+    assert existing_git.is_dir()
+    assert not (workspace / ".codex").exists()
+    assert not (workspace / "nested").exists()
+
+
+async def test_r5_h5_windows_timeout_adds_grace_period_and_maps_exit_124(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_exe = tmp_path / "codex-win-sandbox.exe"
+    fake_exe.write_bytes(b"MZ")
+    backend = WindowsRustSandboxBackend(binary_path=fake_exe)
+    monkeypatch.setattr(backend, "enforces_isolation", lambda _profile=None: (True, "ok"))
+
+    seen_timeouts: list[float] = []
+    seen_argvs: list[list[str]] = []
+
+    async def _fake_run(
+        command: str,
+        *,
+        cwd: Path,
+        env: object = None,
+        timeout_seconds: float = 60.0,
+        max_output_bytes: int | None = None,
+        on_stdout: object = None,
+        on_stderr: object = None,
+        argv: list[str] | None = None,
+    ) -> CommandResult:
+        del command, cwd, env, max_output_bytes, on_stdout, on_stderr
+        seen_timeouts.append(timeout_seconds)
+        assert argv is not None
+        seen_argvs.append(list(argv))
+        return CommandResult(exit_code=124, stdout="", stderr="timed out", timed_out=False)
+
+    monkeypatch.setattr(sandbox_mod, "run_command_bounded", _fake_run)
+
+    cfg = CodexConfig(
+        execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
+        sandbox_mode=SandboxMode.READ_ONLY,
+    )
+    res = await execute_sandboxed_command(
+        "echo slow",
+        cwd=tmp_path,
+        config=cfg,
+        timeout_seconds=2.0,
+        backend=backend,
+    )
+    assert res.exit_code == 124
+    assert res.timed_out is True
+    assert seen_timeouts == [7.0]
+    tm_idx = seen_argvs[0].index("--timeout-ms")
+    assert seen_argvs[0][tm_idx + 1] == "2000"
+
+
+def test_r5_h6_posix_system_python_skips_home_venv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_home = tmp_path / "fake_home"
+    venv_bin = fake_home / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    home_py = venv_bin / "python3"
+    home_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    home_py.chmod(0o755)
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("PATH", str(venv_bin))
+
+    chosen = _resolve_system_python_posix()
+    assert not str(Path(chosen)).startswith(str(fake_home))

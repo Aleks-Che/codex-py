@@ -936,7 +936,9 @@ class CodexAppServer:
             session.delivered_seq.pop(thread_id, None)
 
     def _sync_live_permission_config(self, persisted_cfg: CodexConfig) -> CodexConfig:
-        """Apply persisted permission roots/profiles to live engine config."""
+        """Apply persisted permission roots/profiles to live engine config narrowly."""
+        readable_roots = list(persisted_cfg.sandbox_extra_readable_roots)
+        writable_roots = list(persisted_cfg.sandbox_extra_writable_roots)
         current_cfg = self.engine.config
         merged_permissions = {
             name: prof.model_copy(deep=True)
@@ -944,32 +946,64 @@ class CodexAppServer:
         }
         for name, prof in persisted_cfg.permissions.items():
             merged_permissions[name] = prof.model_copy(deep=True)
-        live_cfg = current_cfg.model_copy(
-            update={
-                "sandbox_extra_readable_roots": list(persisted_cfg.sandbox_extra_readable_roots),
-                "sandbox_extra_writable_roots": list(persisted_cfg.sandbox_extra_writable_roots),
-                "permissions": merged_permissions,
-            },
-            deep=True,
+        self.engine.update_permission_roots(
+            sandbox_extra_readable_roots=readable_roots,
+            sandbox_extra_writable_roots=writable_roots,
+            permissions=merged_permissions,
         )
-        self.engine.update_config(live_cfg)
-        self._config = live_cfg
-        return live_cfg
+        if self._config is not None:
+            cfg_permissions = {
+                name: prof.model_copy(deep=True)
+                for name, prof in self._config.permissions.items()
+            }
+            for name, prof in persisted_cfg.permissions.items():
+                cfg_permissions[name] = prof.model_copy(deep=True)
+            self._config = self._config.model_copy(
+                update={
+                    "sandbox_extra_readable_roots": list(readable_roots),
+                    "sandbox_extra_writable_roots": list(writable_roots),
+                    "permissions": cfg_permissions,
+                },
+                deep=True,
+            )
+        return self.engine.config
 
     async def _apply_startup_retention_once(self) -> None:
         if self._retention_applied:
             return
         self._retention_applied = True
-        if self._engine is None and (
-            self._config is None
-            or (
-                self._config.session_retention_days is None
-                and self._config.max_retained_sessions is None
-            )
-        ):
-            return
         try:
-            report = await self.engine.apply_retention_policy_if_configured()
+            if self._engine is not None:
+                engine_cfg = self._engine.config
+                if (
+                    engine_cfg.session_retention_days is None
+                    and engine_cfg.max_retained_sessions is None
+                ):
+                    return
+                report = await self._engine.apply_retention_policy_if_configured()
+                if report is None:
+                    report = await self._engine.prune_threads(
+                        retention_days=engine_cfg.session_retention_days,
+                        max_sessions=engine_cfg.max_retained_sessions,
+                        archived_only=engine_cfg.retention_archived_only,
+                        dry_run=False,
+                    )
+            else:
+                if self._config is not None:
+                    effective_cfg = self._config
+                else:
+                    from codex_core import load_config
+
+                    effective_cfg = load_config(cwd=None).config
+                if (
+                    effective_cfg.session_retention_days is None
+                    and effective_cfg.max_retained_sessions is None
+                ):
+                    return
+                if self._config is None:
+                    self._config = effective_cfg
+                report = await self.engine.apply_retention_policy_if_configured()
+
             if report is not None and not report.dry_run:
                 for thread_id in report.pruned_thread_ids:
                     self._forget_thread(thread_id)
@@ -1036,16 +1070,12 @@ class CodexAppServer:
                 access=parsed.access,
                 profile=parsed.profile,
             )
+            live_cfg = (
+                self._sync_live_permission_config(persisted_cfg) if removed else self.engine.config
+            )
+            ro_roots, rw_roots = list_permission_paths(profile=parsed.profile, config=live_cfg)
         except ValueError as exc:
             raise _InvalidParamsError(str(exc)) from exc
-
-        live_cfg = (
-            self._sync_live_permission_config(persisted_cfg) if removed else self.engine.config
-        )
-        try:
-            ro_roots, rw_roots = list_permission_paths(profile=parsed.profile, config=live_cfg)
-        except ValueError:
-            ro_roots, rw_roots = [], []
         return PermissionPathRevokeResult(
             path=str(canonical),
             removed=removed,

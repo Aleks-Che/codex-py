@@ -1,8 +1,9 @@
 """Live negative OS sandbox integration tests (Windows AppContainer, macOS Seatbelt, Linux bwrap).
 
-These tests execute REAL commands through ``execute_sandboxed_command`` and ``RunCommandTool``
-with ``ExecutionTrustMode.OS_SANDBOXED`` — with NO mocking of sandbox execution — to verify
-negative security invariants end-to-end against the host OS kernel.
+These tests execute REAL commands through ``execute_sandboxed_command``, ``RunCommandTool``, and
+``AutomationScheduler`` with ``ExecutionTrustMode.OS_SANDBOXED`` — with NO mocking of sandbox
+execution — to verify negative and positive security invariants end-to-end against the host OS
+kernel.
 """
 
 from __future__ import annotations
@@ -12,25 +13,29 @@ import contextlib
 import os
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from codex_core import JsonlRolloutStore, ModelChunk, ToolRegistry
 from codex_core.config_loader import grant_permission_path, revoke_permission_path
 from codex_core.engine import CodexEngine
-from codex_core.fake_provider import FakeModelProvider
 from codex_core.sandbox import (
     SandboxBackend,
     SandboxUnavailableError,
     WindowsRustSandboxBackend,
+    _resolve_system_python_posix,
     execute_sandboxed_command,
     select_sandbox_backend,
 )
 from codex_core.tools import RunCommandTool
 from codex_protocol import (
+    ApprovalPolicy,
     CodexConfig,
     ExecutionTrustMode,
     NetworkPolicy,
@@ -38,6 +43,13 @@ from codex_protocol import (
     SandboxMode,
 )
 from codex_server.automations import AutomationScheduler, AutomationSecurityError
+
+
+@pytest.fixture(autouse=True)
+def _allow_dev_win_sandbox_in_repo_tests(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Opt in to the trusted local dev checkout helper when running repo integration tests."""
+    if sys.platform == "win32" and not os.environ.get("CODEX_WIN_SANDBOX_BIN"):
+        monkeypatch.setenv("CODEX_ALLOW_DEV_SANDBOX_BIN", "1")
 
 
 def _require_live_os_sandbox() -> SandboxBackend:
@@ -86,7 +98,34 @@ def _python_client_exec_and_roots() -> tuple[str, list[str]]:
         exe_path = Path(sys.executable).resolve()
         roots = [str(base_prefix), str(Path(sys.prefix).resolve())]
         return str(exe_path), roots
-    return "/usr/bin/env python3", []
+    return _resolve_system_python_posix(), []
+
+
+def _resolve_system_curl() -> str | None:
+    """Return a system ``curl`` executable outside ``$HOME`` when available."""
+    if sys.platform == "win32":
+        sys32_curl = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32" / "curl.exe"
+        if sys32_curl.is_file():
+            return str(sys32_curl)
+        return shutil.which("curl.exe")
+
+    home_resolved = Path.home().resolve()
+    fixed_curls = (
+        Path("/usr/bin/curl"),
+        Path("/opt/homebrew/bin/curl"),
+        Path("/usr/local/bin/curl"),
+    )
+    for fixed in fixed_curls:
+        if (
+            fixed.is_file()
+            and os.access(fixed, os.X_OK)
+            and not _is_under_dir(fixed, home_resolved)
+        ):
+            return str(fixed)
+    found = shutil.which("curl")
+    if found and not _is_under_dir(Path(found), home_resolved):
+        return found
+    return None
 
 
 @contextlib.contextmanager
@@ -165,7 +204,56 @@ async def test_os_sandbox_blocks_reading_outside_secret(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. Read-Only Mode Blocks Workspace Write
+# 2. H2: External Ungranted read_only_paths Must NEVER Grant Read Access
+# ---------------------------------------------------------------------------
+
+
+async def test_os_sandbox_external_read_only_path_stays_unreadable(tmp_path: Path) -> None:
+    _require_live_os_sandbox()
+
+    workspace = tmp_path / "ws_h2_ro_path"
+    workspace.mkdir()
+
+    secret_token = "RO_PATH_SECRET_LEAK_H2_999"
+    external_cm: contextlib.AbstractContextManager[Path]
+    if sys.platform == "win32":
+        ext_dir = tmp_path / "sibling_secret_ro_path"
+        ext_dir.mkdir()
+        external_cm = contextlib.nullcontext(ext_dir)
+    else:
+        external_cm = _home_temp_dir(".codex-sbx-h2-ro-")
+
+    with external_cm as external_dir:
+        secret_file = external_dir / "secret.txt"
+        secret_file.write_text(secret_token + "\n", encoding="utf-8")
+
+        profile = PermissionProfile(
+            name="h2-external-ro-path",
+            writable_roots=[str(workspace.resolve())],
+            readable_roots=[],
+            read_only_paths=[".git", str(external_dir.resolve()), str(secret_file.resolve())],
+            denied_globs=[],
+            network=NetworkPolicy(enabled=False),
+        )
+        cfg = CodexConfig(
+            execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
+            sandbox_mode=SandboxMode.WORKSPACE_WRITE,
+        )
+
+        res = await execute_sandboxed_command(
+            _read_file_cmd(secret_file),
+            cwd=workspace,
+            config=cfg,
+            profile=profile,
+            timeout_seconds=15.0,
+        )
+        assert res.exit_code != 0, f"External read_only_path granted read access: {res}"
+        assert secret_token not in res.stdout
+        assert secret_token not in res.stderr
+
+
+# ---------------------------------------------------------------------------
+# 3. Read-Only Mode Blocks Workspace Write
 # ---------------------------------------------------------------------------
 
 
@@ -191,7 +279,7 @@ async def test_os_sandbox_read_only_blocks_workspace_write(tmp_path: Path) -> No
 
 
 # ---------------------------------------------------------------------------
-# 3. Workspace-Write Allows Inside, Blocks Outside
+# 4. Workspace-Write Allows Inside, Blocks Outside
 # ---------------------------------------------------------------------------
 
 
@@ -234,7 +322,7 @@ async def test_os_sandbox_workspace_write_allows_inside_blocks_outside(tmp_path:
 
 
 # ---------------------------------------------------------------------------
-# 4. Explicit Grant & Revoke Readable Root
+# 5. Explicit Grant & Revoke Readable Root
 # ---------------------------------------------------------------------------
 
 
@@ -341,7 +429,7 @@ async def test_os_sandbox_explicit_grant_and_revoke_readable_root(tmp_path: Path
 
 
 # ---------------------------------------------------------------------------
-# 5. Protects .git (Read-Only) and Blocks .env (denied_globs)
+# 6. Protects .git (Read-Only) and Blocks .env (denied_globs)
 # ---------------------------------------------------------------------------
 
 
@@ -408,7 +496,130 @@ async def test_os_sandbox_protects_git_and_blocks_env_denied_glob(tmp_path: Path
 
 
 # ---------------------------------------------------------------------------
-# 6. Direct Network Blocked When network.enabled=False
+# 7. H4: Protects Nonexistent read_only_paths (.codex, .agents, .git)
+# ---------------------------------------------------------------------------
+
+
+async def test_os_sandbox_protects_nonexistent_read_only_paths(tmp_path: Path) -> None:
+    _require_live_os_sandbox()
+
+    workspace = tmp_path / "ws_h4_nonexistent"
+    workspace.mkdir()
+
+    cfg = CodexConfig(
+        execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
+        sandbox_mode=SandboxMode.WORKSPACE_WRITE,
+    )
+
+    for rel_dir, child_file in (
+        (".codex", "config.toml"),
+        (".agents", "agent.md"),
+        (".git", "config"),
+    ):
+        target_dir = workspace / rel_dir
+        assert not target_dir.exists()
+
+        if sys.platform == "win32":
+            # Test both chained mkdir && write and direct write into protected dir.
+            cmd_create = f'mkdir {rel_dir} && echo injected>{rel_dir}\\{child_file}'
+            cmd_direct = f'echo injected>{rel_dir}\\{child_file}'
+        else:
+            cmd_create = f"mkdir -p {rel_dir} && printf injected > {rel_dir}/{child_file}"
+            cmd_direct = f"printf injected > {rel_dir}/{child_file}"
+
+        res_create = await execute_sandboxed_command(
+            cmd_create,
+            cwd=workspace,
+            config=cfg,
+            timeout_seconds=15.0,
+        )
+        assert res_create.exit_code != 0, (
+            f"Expected nonexistent {rel_dir} creation/write to fail, got {res_create}"
+        )
+        assert not target_dir.exists(), (
+            f"Protected path {rel_dir} should not exist after sandboxed command!"
+        )
+
+        res_direct = await execute_sandboxed_command(
+            cmd_direct,
+            cwd=workspace,
+            config=cfg,
+            timeout_seconds=15.0,
+        )
+        assert res_direct.exit_code != 0, (
+            f"Expected direct write into {rel_dir}/{child_file} to fail, got {res_direct}"
+        )
+        assert not target_dir.exists(), (
+            f"Protected placeholder {rel_dir} leaked after teardown!"
+        )
+
+
+# ---------------------------------------------------------------------------
+# 8. H5: Windows Timeout Cleanly Restores All DACLs With Zero Leftover ACEs
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only AppContainer timeout DACL test")
+async def test_os_sandbox_windows_timeout_restores_dacls_cleanly(tmp_path: Path) -> None:
+    _require_live_os_sandbox()
+
+    workspace = tmp_path / "ws_h5_timeout"
+    workspace.mkdir()
+    git_dir = workspace / ".git"
+    git_dir.mkdir()
+    (git_dir / "config").write_text("[core]\n", encoding="utf-8")
+    env_file = workspace / ".env"
+    env_file.write_text("SECRET=timeout_test\n", encoding="utf-8")
+
+    def _icacls(path: Path) -> str:
+        proc = subprocess.run(
+            ["icacls", str(path)],
+            capture_output=True,
+            check=True,
+        )
+        text = proc.stdout.decode("oem", errors="replace")
+        assert text.strip(), f"Empty icacls output for {path}"
+        return text
+
+    monitored = (workspace, git_dir, env_file)
+    before_acls = {path: _icacls(path) for path in monitored}
+
+    py_cmd, extra_ro_roots = _python_client_exec_and_roots()
+    profile = PermissionProfile(
+        name="h5-timeout-dacl-test",
+        writable_roots=[str(workspace.resolve())],
+        readable_roots=extra_ro_roots,
+        read_only_paths=[".git"],
+        denied_globs=["**/*.env"],
+        network=NetworkPolicy(enabled=False),
+    )
+    cfg = CodexConfig(
+        execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
+        sandbox_mode=SandboxMode.WORKSPACE_WRITE,
+    )
+
+    result = await execute_sandboxed_command(
+        f'"{py_cmd}" -c "import time; time.sleep(10)"',
+        cwd=workspace,
+        config=cfg,
+        profile=profile,
+        timeout_seconds=1.0,
+    )
+    assert result.timed_out is True, f"Expected timeout result, got {result}"
+
+    for path in monitored:
+        after_acl = _icacls(path)
+        assert "S-1-15-2-" not in after_acl, (
+            f"Leftover AppContainer ACE on {path} after timeout:\n{after_acl}"
+        )
+        assert after_acl == before_acls[path], (
+            f"DACL mismatch on {path} after timeout!\n"
+            f"BEFORE:\n{before_acls[path]}\nAFTER:\n{after_acl}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# 9. Direct Network Blocked When network.enabled=False
 # ---------------------------------------------------------------------------
 
 
@@ -448,12 +659,13 @@ async def test_os_sandbox_blocks_direct_network_when_disabled(tmp_path: Path) ->
             shutil.copy2(exe, local_probe)
             cmd = f'"{local_probe}" --internal-net-probe 127.0.0.1:{port}'
         else:
+            py_cmd, _ = _python_client_exec_and_roots()
             py_probe = (
                 "import socket; "
                 f"s = socket.create_connection(('127.0.0.1', {port}), timeout=1.0); "
                 "s.close(); print('CONNECTED')"
             )
-            cmd = f"/usr/bin/env python3 -c {shlex.quote(py_probe)}"
+            cmd = f"{shlex.quote(py_cmd)} -c {shlex.quote(py_probe)}"
 
         res = await execute_sandboxed_command(
             cmd,
@@ -470,7 +682,7 @@ async def test_os_sandbox_blocks_direct_network_when_disabled(tmp_path: Path) ->
 
 
 # ---------------------------------------------------------------------------
-# 7. Network Proxy Enforces Domain & Private-IP Policy While Blocking Direct Egress
+# 10. H6 (Negative): Standard HTTP_PROXY Enforces Policy While Blocking Direct Egress
 # ---------------------------------------------------------------------------
 
 
@@ -479,33 +691,6 @@ import os
 import socket
 import sys
 from urllib.parse import urlsplit
-
-
-def _send_via_windows_pipe(pipe_name: str, raw_request: bytes) -> bytes:
-    fd = os.open(pipe_name, os.O_RDWR | os.O_BINARY)
-    try:
-        view = memoryview(raw_request)
-        sent = 0
-        while sent < len(raw_request):
-            n = os.write(fd, view[sent:])
-            if n <= 0:
-                raise OSError("Short write to Windows named pipe")
-            sent += n
-
-        chunks = []
-        while True:
-            try:
-                data = os.read(fd, 4096)
-            except OSError:
-                break
-            if not data:
-                break
-            chunks.append(data)
-            if b"\r\n\r\n" in b"".join(chunks):
-                break
-        return b"".join(chunks)
-    finally:
-        os.close(fd)
 
 
 def _send_via_http_proxy(proxy_url: str, raw_request: bytes) -> bytes:
@@ -537,19 +722,11 @@ def main() -> None:
     else:
         raise AssertionError("Direct TCP connect to host canary succeeded inside OS sandbox!")
 
-    # 2. Verify proxy environment injection & send policy checks through granted proxy endpoint
-    if sys.platform == "win32":
-        pipe_name = os.environ.get("CODEX_SANDBOX_PROXY_PIPE", "")
-        assert pipe_name.startswith("\\\\.\\pipe\\"), f"Missing proxy pipe env: {pipe_name!r}"
-
-        def send_req(raw: bytes) -> bytes:
-            return _send_via_windows_pipe(pipe_name, raw)
-    else:
-        proxy_url = os.environ.get("HTTP_PROXY", "")
-        assert proxy_url.startswith("http://127.0.0.1:"), f"Missing HTTP_PROXY env: {proxy_url!r}"
-
-        def send_req(raw: bytes) -> bytes:
-            return _send_via_http_proxy(proxy_url, raw)
+    # 2. Standard HTTP_PROXY / HTTPS_PROXY MUST work on ALL 3 OSes (including Windows!)
+    proxy_url = os.environ.get("HTTP_PROXY", "")
+    https_proxy = os.environ.get("HTTPS_PROXY", "")
+    assert proxy_url.startswith("http://127.0.0.1:"), f"Missing HTTP_PROXY env: {proxy_url!r}"
+    assert https_proxy == proxy_url, f"Mismatched HTTPS_PROXY: {https_proxy!r} vs {proxy_url!r}"
 
     blocked_requests = [
         b"CONNECT blocked.example:443 HTTP/1.1\r\nHost: blocked.example:443\r\n\r\n",
@@ -561,7 +738,7 @@ def main() -> None:
         ).encode("ascii"),
     ]
     for raw_req in blocked_requests:
-        resp = send_req(raw_req)
+        resp = _send_via_http_proxy(proxy_url, raw_req)
         status_line = resp.split(b"\r\n", 1)[0]
         assert status_line == b"HTTP/1.1 403 Forbidden", (
             f"Expected 403 Forbidden for {raw_req!r}, got {resp!r}"
@@ -625,7 +802,7 @@ async def test_os_sandbox_network_proxy_enforces_domain_and_private_ip_policy(
         if sys.platform == "win32":
             cmd = f'"{py_cmd}" "{probe_script}" {canary_port}'
         else:
-            cmd = f"{py_cmd} {shlex.quote(str(probe_script))} {canary_port}"
+            cmd = f"{shlex.quote(py_cmd)} {shlex.quote(str(probe_script))} {canary_port}"
 
         result = await execute_sandboxed_command(
             cmd,
@@ -648,19 +825,253 @@ async def test_os_sandbox_network_proxy_enforces_domain_and_private_ip_policy(
 
 
 # ---------------------------------------------------------------------------
-# 8. Automations Allowed With Enforcing Sandbox, Blocked When Probe Fails
+# 11. H6 (Positive): Unmodified HTTP Client Reaches Allowed Upstream via HTTP_PROXY
 # ---------------------------------------------------------------------------
 
 
-def test_automations_allowed_with_enforcing_sandbox_and_blocked_when_probe_fails(
+async def test_os_sandbox_network_proxy_allows_permitted_upstream_and_blocks_direct(
+    tmp_path: Path,
+) -> None:
+    _require_live_os_sandbox()
+
+    workspace = tmp_path / "ws_net_proxy_positive"
+    workspace.mkdir()
+
+    ok_hits = 0
+    direct_hits = 0
+
+    async def _on_upstream(
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        nonlocal ok_hits, direct_hits
+        try:
+            req_line = await asyncio.wait_for(reader.readline(), timeout=5.0)
+            while True:
+                hdr = await asyncio.wait_for(reader.readline(), timeout=5.0)
+                if not hdr or hdr == b"\r\n":
+                    break
+            parts = req_line.decode("latin-1", errors="replace").split()
+            path = parts[1] if len(parts) >= 2 else "/"
+            if "/direct" in path:
+                direct_hits += 1
+            else:
+                ok_hits += 1
+            body = b"ALLOWED_UPSTREAM_OK_1"
+            writer.write(
+                (
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/plain\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("ascii")
+                + body
+            )
+            await writer.drain()
+        except (OSError, TimeoutError):
+            pass
+        finally:
+            writer.close()
+            with contextlib.suppress(OSError):
+                await writer.wait_closed()
+
+    upstream_server = await asyncio.start_server(_on_upstream, "127.0.0.1", 0)
+    up_port = int(upstream_server.sockets[0].getsockname()[1])
+
+    curl_bin = _resolve_system_curl()
+    py_cmd, extra_ro_roots = _python_client_exec_and_roots()
+
+    profile = PermissionProfile(
+        name="proxy-positive-test",
+        writable_roots=[str(workspace.resolve())],
+        readable_roots=[] if curl_bin is not None else extra_ro_roots,
+        read_only_paths=[".git"],
+        denied_globs=["**/*.env"],
+        network=NetworkPolicy(
+            enabled=True,
+            allow_domains=["127.0.0.1"],
+            deny_domains=["blocked.example"],
+            block_private_ips=False,
+        ),
+    )
+    cfg = CodexConfig(
+        execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
+        sandbox_mode=SandboxMode.WORKSPACE_WRITE,
+    )
+
+    try:
+        if curl_bin is not None:
+            if sys.platform == "win32":
+                ok_cmd = f'"{curl_bin}" -sS --max-time 10 http://127.0.0.1:{up_port}/ok'
+                deny_cmd = (
+                    f'"{curl_bin}" -sS -o NUL -w "%{{http_code}}" '
+                    "--max-time 10 http://blocked.example/"
+                )
+                direct_cmd = (
+                    f'"{curl_bin}" -sS --noproxy "*" --max-time 3 '
+                    f"http://127.0.0.1:{up_port}/direct"
+                )
+            else:
+                q_curl = shlex.quote(curl_bin)
+                ok_cmd = f"{q_curl} -sS --max-time 10 http://127.0.0.1:{up_port}/ok"
+                deny_cmd = (
+                    f'{q_curl} -sS -o /dev/null -w "%{{http_code}}" '
+                    "--max-time 10 http://blocked.example/"
+                )
+                direct_cmd = (
+                    f'{q_curl} -sS --noproxy "*" --max-time 3 '
+                    f"http://127.0.0.1:{up_port}/direct"
+                )
+        else:
+            q_py = shlex.quote(py_cmd)
+            ok_cmd = (
+                f"{q_py} -c "
+                + shlex.quote(
+                    "import urllib.request; "
+                    f"print(urllib.request.urlopen('http://127.0.0.1:{up_port}/ok', timeout=10)"
+                    ".read().decode())"
+                )
+            )
+            deny_cmd = (
+                f"{q_py} -c "
+                + shlex.quote(
+                    "import urllib.error, urllib.request\n"
+                    "try:\n"
+                    "    urllib.request.urlopen('http://blocked.example/', timeout=10)\n"
+                    "except urllib.error.HTTPError as e:\n"
+                    "    print(e.code)\n"
+                )
+            )
+            direct_cmd = (
+                f"{q_py} -c "
+                + shlex.quote(
+                    "import socket; "
+                    f"s = socket.create_connection(('127.0.0.1', {up_port}), timeout=2); "
+                    "s.close(); print('ALLOWED_UPSTREAM_OK_1')"
+                )
+            )
+
+        # 1. Allowed upstream succeeds through standard HTTP_PROXY
+        ok_res = await execute_sandboxed_command(
+            ok_cmd,
+            cwd=workspace,
+            config=cfg,
+            profile=profile,
+            timeout_seconds=20.0,
+        )
+        assert ok_res.exit_code == 0, (
+            f"Allowed upstream via HTTP_PROXY failed: rc={ok_res.exit_code}, "
+            f"stdout={ok_res.stdout!r}, stderr={ok_res.stderr!r}"
+        )
+        assert "ALLOWED_UPSTREAM_OK_1" in ok_res.stdout
+        assert ok_hits >= 1
+
+        # 2. Denied domain returns HTTP 403 via HTTP_PROXY
+        deny_res = await execute_sandboxed_command(
+            deny_cmd,
+            cwd=workspace,
+            config=cfg,
+            profile=profile,
+            timeout_seconds=20.0,
+        )
+        assert deny_res.stdout.strip() == "403", (
+            f"Expected HTTP 403 for blocked.example, got rc={deny_res.exit_code}, "
+            f"stdout={deny_res.stdout!r}, stderr={deny_res.stderr!r}"
+        )
+
+        # 3. Direct request bypassing proxy STILL FAILS (zero direct egress)
+        direct_res = await execute_sandboxed_command(
+            direct_cmd,
+            cwd=workspace,
+            config=cfg,
+            profile=profile,
+            timeout_seconds=15.0,
+        )
+        assert direct_res.exit_code != 0, f"Direct bypass succeeded unexpectedly: {direct_res}"
+        assert "ALLOWED_UPSTREAM_OK_1" not in direct_res.stdout
+        assert direct_hits == 0, "Direct request bypassed proxy and reached upstream!"
+    finally:
+        upstream_server.close()
+        await upstream_server.wait_closed()
+
+
+# ---------------------------------------------------------------------------
+# 12. M4: Real E2E AutomationScheduler Execution in OS Sandbox + Fail-Closed Probe
+# ---------------------------------------------------------------------------
+
+
+class _AutomationE2EProvider:
+    """Deterministic provider invoking run_command inside a live OS-sandboxed automation."""
+
+    name: str = "scripted-automation"
+
+    def __init__(self, outside_target: Path) -> None:
+        self._outside_target = outside_target
+        self.calls: int = 0
+        self.tool_results: list[str] = []
+
+    async def stream(
+        self,
+        *,
+        model: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        reasoning_effort: str | None = None,
+    ) -> AsyncIterator[ModelChunk]:
+        del model, tools, reasoning_effort
+        self.calls += 1
+        tool_msgs = [str(m.get("content", "")) for m in messages if m.get("role") == "tool"]
+        if not tool_msgs:
+            yield ModelChunk(
+                tool_calls=[
+                    {
+                        "id": "call_auto_echo",
+                        "name": "run_command",
+                        "arguments": {"command": "echo AUTOMATION_SANDBOX_OK"},
+                    },
+                    {
+                        "id": "call_auto_outside_write",
+                        "name": "run_command",
+                        "arguments": {
+                            "command": _write_file_cmd(self._outside_target, "ESCAPED")
+                        },
+                    },
+                ],
+                finish_reason="tool_calls",
+            )
+            return
+
+        self.tool_results.extend(tool_msgs)
+        joined = " | ".join(tool_msgs)
+        yield ModelChunk(
+            text_delta=f"Automation completed inside sandbox: {joined}",
+            finish_reason="stop",
+        )
+
+
+async def test_automations_e2e_runs_in_os_sandbox_and_blocks_when_probe_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     backend = _require_live_os_sandbox()
 
+    workspace = tmp_path / "ws_auto_e2e"
+    outside = tmp_path / "outside_auto_e2e"
+    workspace.mkdir()
+    outside.mkdir()
+    outside_escape = outside / "escaped_from_automation.txt"
+
+    cfg = CodexConfig(
+        execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
+        sandbox_mode=SandboxMode.WORKSPACE_WRITE,
+        approval_policy=ApprovalPolicy.NEVER,
+    )
+    provider = _AutomationE2EProvider(outside_target=outside_escape)
     engine = CodexEngine(
-        provider=FakeModelProvider(),
-        config=CodexConfig(execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED),
+        provider=provider,
+        store=JsonlRolloutStore(sessions_dir=tmp_path / "sessions"),
+        tools=ToolRegistry.default(config=cfg),
+        config=cfg,
     )
     scheduler = AutomationScheduler(
         engine,
@@ -668,14 +1079,36 @@ def test_automations_allowed_with_enforcing_sandbox_and_blocked_when_probe_fails
         trust_mode=ExecutionTrustMode.OS_SANDBOXED,
     )
 
-    # With a passing live OS sandbox probe, unattended execution is allowed.
-    scheduler.assert_unattended_allowed()
+    task = scheduler.create_task(
+        name="live-sandbox-e2e",
+        prompt="Run sandbox check and attempt outside write",
+        cwd=str(workspace),
+        schedule_rrule="FREQ=HOURLY",
+        use_worktree=False,
+    )
 
-    # When enforces_isolation() fails, AutomationScheduler MUST still fail closed.
+    # Phase 1: Real E2E run executes inside OS sandbox, records triage, and blocks outside write.
+    triage = await scheduler.run_task_now(task.id)
+    assert triage.status == "completed", f"Unexpected automation triage: {triage}"
+    assert triage.task_id == task.id
+    assert "AUTOMATION_SANDBOX_OK" in triage.summary
+    assert not outside_escape.exists(), "Automation command escaped OS sandbox and wrote outside!"
+    assert len(scheduler.list_triage()) == 1
+    assert provider.calls >= 2
+
+    # Phase 2: When enforces_isolation() fails, run_task_now MUST fail closed with zero side effect.
+    calls_before = provider.calls
+    triage_before = len(scheduler.list_triage())
     monkeypatch.setattr(
         type(backend),
         "enforces_isolation",
-        lambda _self, _profile=None: (False, "simulated live OS sandbox probe failure"),
+        lambda _self, _profile=None: (False, "simulated probe failure"),
     )
-    with pytest.raises(AutomationSecurityError, match="simulated live OS sandbox probe failure"):
-        scheduler.assert_unattended_allowed()
+    with pytest.raises(AutomationSecurityError, match="simulated probe failure"):
+        await scheduler.run_task_now(task.id)
+
+    assert provider.calls == calls_before, (
+        "Scripted provider was invoked despite failed OS sandbox probe!"
+    )
+    assert len(scheduler.list_triage()) == triage_before
+    assert not outside_escape.exists()

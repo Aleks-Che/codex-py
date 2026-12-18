@@ -9,11 +9,12 @@ import logging
 import os
 import sys
 import tempfile
-from collections.abc import Collection, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Collection, Iterator, Sequence
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, Literal
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -240,49 +241,72 @@ def _ensure_utc(dt: datetime) -> datetime:
     return dt.astimezone(UTC)
 
 
+def _primary_lock_path(rollout_path: Path) -> Path:
+    """Return the canonical stable sidecar lock path (``<thread_id>.jsonl.lock``)."""
+    return rollout_path.with_name(f"{rollout_path.name}.lock")
+
+
 def _session_lock_paths(rollout_path: Path) -> tuple[Path, Path]:
     """Return candidate sidecar lock paths associated with ``rollout_path``."""
     return (
         rollout_path.with_suffix(".lock"),
-        rollout_path.with_name(f"{rollout_path.name}.lock"),
+        _primary_lock_path(rollout_path),
     )
 
 
-def _is_file_locked_sync(path: Path) -> bool:
-    """Non-blockingly probe whether ``path`` currently holds an advisory file lock."""
-    if not path.exists():
-        return False
+def _try_lock_nonblocking_sync(file_obj: IO[bytes]) -> bool:
+    """Attempt a non-blocking exclusive advisory lock on ``file_obj``.
+
+    Fails closed (returns ``False``) on lock contention or any unexpected ``OSError``.
+    """
     try:
-        with path.open("rb") as handle:
-            fd = handle.fileno()
-            if sys.platform == "win32":
-                import msvcrt
+        fd = file_obj.fileno()
+        if sys.platform == "win32":
+            import msvcrt
 
-                handle.seek(0)
-                try:
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                except OSError:
-                    return True
-                with contextlib.suppress(OSError):
-                    handle.seek(0)
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                return False
-            else:
-                import fcntl
+            file_obj.seek(0)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        else:
+            import fcntl
 
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except OSError:
-                    return True
-                with contextlib.suppress(OSError):
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                return False
-    except FileNotFoundError:
-        return False
-    except PermissionError:
-        return True
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
     except OSError:
         return False
+
+
+def _unlock_advisory_sync(file_obj: IO[bytes]) -> None:
+    """Release an advisory lock held on ``file_obj`` (best-effort)."""
+    with contextlib.suppress(OSError):
+        fd = file_obj.fileno()
+        if sys.platform == "win32":
+            import msvcrt
+
+            file_obj.seek(0)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def _is_file_locked_sync(path: Path) -> bool:
+    """Non-blockingly probe whether ``path`` currently holds an advisory file lock.
+
+    Fails closed (returns ``True``) on any unexpected ``OSError``; only
+    ``FileNotFoundError`` indicates the file does not exist and is not locked.
+    """
+    try:
+        with path.open("rb") as handle:
+            if not _try_lock_nonblocking_sync(handle):
+                return True
+            _unlock_advisory_sync(handle)
+            return False
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
 
 
 def _is_session_locked_sync(rollout_path: Path) -> bool:
@@ -290,6 +314,11 @@ def _is_session_locked_sync(rollout_path: Path) -> bool:
     if _is_file_locked_sync(rollout_path):
         return True
     return any(_is_file_locked_sync(lock_path) for lock_path in _session_lock_paths(rollout_path))
+
+
+@contextlib.asynccontextmanager
+async def _allow_prune_guard() -> AsyncIterator[bool]:
+    yield True
 
 
 @contextlib.contextmanager
@@ -351,71 +380,93 @@ class JsonlRolloutStore:
             raise ValueError(f"Invalid thread_id for rollout path: {thread_id!r}")
         return self._sessions_dir / f"{thread_id}.jsonl"
 
+    def _lock_path(self, thread_id: str) -> Path:
+        """Return the canonical sidecar lock path ``<thread_id>.jsonl.lock`` for ``thread_id``."""
+        return _primary_lock_path(self.rollout_path(thread_id))
+
     def _append_line_sync(self, path: Path, payload: bytes, fsync: bool) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         _chmod_restrictive(path.parent, 0o700)
-        with path.open("a+b") as handle, _advisory_file_lock(handle):
-            handle.seek(0, os.SEEK_END)
-            file_size = handle.tell()
-            if file_size > 0:
-                handle.seek(file_size - 1)
-                if handle.read(1) != b"\n":
-                    handle.seek(0)
-                    raw = handle.read()
-                    last_nl = raw.rfind(b"\n")
-                    tail = raw[last_nl + 1 :].strip()
-                    if tail:
-                        try:
-                            _EVENT_ADAPTER.validate_json(tail)
-                        except (ValidationError, ValueError) as exc:
-                            logger.warning(
-                                "Truncating incomplete final JSONL record before append at %s: %s",
-                                path,
-                                exc,
-                            )
-                            truncate_pos = last_nl + 1 if last_nl != -1 else 0
-                            handle.seek(truncate_pos)
-                            handle.truncate(truncate_pos)
+        lock_path = _primary_lock_path(path)
+        with lock_path.open("a+b") as lock_handle, _advisory_file_lock(lock_handle):
+            _chmod_restrictive(lock_path, 0o600)
+            with path.open("a+b") as handle, _advisory_file_lock(handle):
+                handle.seek(0, os.SEEK_END)
+                file_size = handle.tell()
+                if file_size > 0:
+                    handle.seek(file_size - 1)
+                    if handle.read(1) != b"\n":
+                        handle.seek(0)
+                        raw = handle.read()
+                        last_nl = raw.rfind(b"\n")
+                        tail = raw[last_nl + 1 :].strip()
+                        if tail:
+                            try:
+                                _EVENT_ADAPTER.validate_json(tail)
+                            except (ValidationError, ValueError) as exc:
+                                logger.warning(
+                                    "Truncating incomplete final JSONL record before append "
+                                    "at %s: %s",
+                                    path,
+                                    exc,
+                                )
+                                truncate_pos = last_nl + 1 if last_nl != -1 else 0
+                                handle.seek(truncate_pos)
+                                handle.truncate(truncate_pos)
+                            else:
+                                handle.seek(0, os.SEEK_END)
+                                handle.write(b"\n")
                         else:
                             handle.seek(0, os.SEEK_END)
                             handle.write(b"\n")
-                    else:
-                        handle.seek(0, os.SEEK_END)
-                        handle.write(b"\n")
-            handle.seek(0, os.SEEK_END)
-            handle.write(payload)
-            handle.flush()
-            if fsync:
-                os.fsync(handle.fileno())
-        _chmod_restrictive(path, 0o600)
+                handle.seek(0, os.SEEK_END)
+                handle.write(payload)
+                handle.flush()
+                if fsync:
+                    os.fsync(handle.fileno())
+            _chmod_restrictive(path, 0o600)
 
     def _replace_events_sync(self, path: Path, payload: bytes) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         _chmod_restrictive(path.parent, 0o700)
-        tmp_fd, tmp_name = tempfile.mkstemp(
-            dir=path.parent,
-            prefix=f".{path.stem}.",
-            suffix=".tmp",
-        )
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(tmp_fd, "wb") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            _chmod_restrictive(tmp_path, 0o600)
-            os.replace(tmp_path, path)
-            _chmod_restrictive(path, 0o600)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                tmp_path.unlink(missing_ok=True)
-            raise
+        lock_path = _primary_lock_path(path)
+        with lock_path.open("a+b") as lock_handle, _advisory_file_lock(lock_handle):
+            _chmod_restrictive(lock_path, 0o600)
+            tmp_fd, tmp_name = tempfile.mkstemp(
+                dir=path.parent,
+                prefix=f".{path.stem}.",
+                suffix=".tmp",
+            )
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(tmp_fd, "wb") as handle:
+                    handle.write(payload)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                _chmod_restrictive(tmp_path, 0o600)
+                os.replace(tmp_path, path)
+                _chmod_restrictive(path, 0o600)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
+                raise
 
     def _unlink_sync(self, path: Path) -> bool:
         if not path.exists():
             return False
-        path.unlink()
-        return True
+        lock_path = _primary_lock_path(path)
+        existed = False
+        with lock_path.open("a+b") as lock_handle, _advisory_file_lock(lock_handle):
+            try:
+                path.unlink()
+                existed = True
+            except FileNotFoundError:
+                existed = False
+            with contextlib.suppress(OSError):
+                path.with_suffix(".lock").unlink()
+        with contextlib.suppress(OSError):
+            lock_path.unlink()
+        return existed
 
     def _read_events_sync(self, path: Path, after_seq: int) -> list[ProtocolEvent]:
         if not path.exists():
@@ -620,26 +671,88 @@ class JsonlRolloutStore:
             entries.append((path, stat.st_mtime, size_bytes))
         return entries
 
-    def _unlink_session_files_sync(self, path: Path) -> tuple[bool, int]:
+    def _prune_single_session_locked_sync(
+        self,
+        jsonl_path: Path,
+        lock_path: Path,
+    ) -> tuple[Literal["pruned", "locked", "missing"], int]:
+        """Acquire the exclusive sidecar lock and unlink ``jsonl_path`` while still holding it.
+
+        Returns ``("pruned", freed_bytes)``, ``("locked", 0)`` (fail-closed on any
+        contention or unexpected ``OSError``), or ``("missing", 0)`` if already gone.
+        """
         try:
-            stat = path.stat()
+            if not jsonl_path.exists():
+                return "missing", 0
         except OSError:
-            return False, 0
+            return "locked", 0
 
         try:
-            path.unlink()
+            lock_handle = lock_path.open("a+b")
         except OSError:
-            return False, 0
+            return "locked", 0
 
-        freed = stat.st_size
-        for lock_path in _session_lock_paths(path):
+        lock_acquired = False
+        try:
+            if not _try_lock_nonblocking_sync(lock_handle):
+                return "locked", 0
+            lock_acquired = True
+
+            # On POSIX, verify the locked descriptor still refers to the same inode on disk.
+            if sys.platform != "win32":
+                try:
+                    fd_stat = os.fstat(lock_handle.fileno())
+                    path_stat = os.stat(lock_path)
+                except OSError:
+                    return "locked", 0
+                if (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino):
+                    return "locked", 0
+
+            # While holding the canonical sidecar lock, also honor any legacy `.lock`
+            # sidecar or direct advisory lock on the `.jsonl` file itself (fail-closed).
+            legacy_lock_path = jsonl_path.with_suffix(".lock")
+            if legacy_lock_path != lock_path and _is_file_locked_sync(legacy_lock_path):
+                return "locked", 0
+            if _is_file_locked_sync(jsonl_path):
+                return "locked", 0
+
             try:
-                lock_stat = lock_path.stat()
-                lock_path.unlink()
-                freed += lock_stat.st_size
+                jsonl_stat = os.stat(jsonl_path)
+            except FileNotFoundError:
+                return "missing", 0
             except OSError:
-                pass
-        return True, freed
+                return "locked", 0
+
+            try:
+                os.unlink(jsonl_path)
+            except FileNotFoundError:
+                return "missing", 0
+            except OSError:
+                return "locked", 0
+
+            freed = jsonl_stat.st_size
+            if legacy_lock_path != lock_path:
+                try:
+                    legacy_stat = os.stat(legacy_lock_path)
+                    os.unlink(legacy_lock_path)
+                    freed += legacy_stat.st_size
+                except OSError:
+                    pass
+        finally:
+            if lock_acquired:
+                _unlock_advisory_sync(lock_handle)
+            with contextlib.suppress(OSError):
+                lock_handle.close()
+
+        # Best-effort remove the sidecar lock file after releasing and closing the handle.
+        try:
+            lock_stat = os.stat(lock_path)
+            os.unlink(lock_path)
+            freed += lock_stat.st_size
+        except OSError:
+            pass
+
+        return "pruned", freed
 
     async def prune_sessions(
         self,
@@ -650,6 +763,7 @@ class JsonlRolloutStore:
         active_thread_ids: Collection[str] = (),
         dry_run: bool = False,
         now: datetime | None = None,
+        acquire_thread_guard: Callable[[str], AbstractAsyncContextManager[bool]] | None = None,
     ) -> PruneReport:
         """Prune old or excess session JSONL rollouts under an opt-in retention policy.
 
@@ -744,8 +858,18 @@ class JsonlRolloutStore:
                 skipped_active_ids.append(candidate.thread_id)
                 continue
 
+            guard_cm: AbstractAsyncContextManager[bool] = (
+                acquire_thread_guard(candidate.thread_id)
+                if acquire_thread_guard is not None
+                else _allow_prune_guard()
+            )
+
             if dry_run:
-                is_locked = await asyncio.to_thread(_is_session_locked_sync, candidate.path)
+                async with guard_cm as can_prune:
+                    if not can_prune:
+                        skipped_active_ids.append(candidate.thread_id)
+                        continue
+                    is_locked = await asyncio.to_thread(_is_session_locked_sync, candidate.path)
                 if is_locked:
                     skipped_active_ids.append(candidate.thread_id)
                     continue
@@ -753,23 +877,32 @@ class JsonlRolloutStore:
                 freed_bytes += candidate.size_bytes
                 continue
 
-            async with self._get_lock(candidate.thread_id):
-                is_locked = await asyncio.to_thread(_is_session_locked_sync, candidate.path)
-                if is_locked:
+            async with guard_cm as can_prune:
+                if not can_prune:
                     skipped_active_ids.append(candidate.thread_id)
                     continue
 
-                deleted, deleted_bytes = await asyncio.to_thread(
-                    self._unlink_session_files_sync, candidate.path
-                )
-                if not deleted:
-                    if await asyncio.to_thread(candidate.path.exists):
-                        skipped_active_ids.append(candidate.thread_id)
+                existing_lock = self._locks.get(candidate.thread_id)
+                if existing_lock is not None and existing_lock.locked():
+                    skipped_active_ids.append(candidate.thread_id)
                     continue
 
-                self._evict_thread_cache(candidate.thread_id)
-                pruned_thread_ids.append(candidate.thread_id)
-                freed_bytes += deleted_bytes
+                async with self._get_lock(candidate.thread_id):
+                    lock_path = self._lock_path(candidate.thread_id)
+                    outcome, deleted_bytes = await asyncio.to_thread(
+                        self._prune_single_session_locked_sync,
+                        candidate.path,
+                        lock_path,
+                    )
+                    if outcome == "locked":
+                        skipped_active_ids.append(candidate.thread_id)
+                        continue
+                    if outcome == "missing":
+                        continue
+
+                    self._evict_thread_cache(candidate.thread_id)
+                    pruned_thread_ids.append(candidate.thread_id)
+                    freed_bytes += deleted_bytes
 
         return PruneReport(
             pruned_thread_ids=pruned_thread_ids,

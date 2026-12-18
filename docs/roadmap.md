@@ -99,7 +99,7 @@
 
 ---
 
-## Этап 4. Изоляция (OS Sandbox) и параллельная разработка *(выполнено: `integration-tested`)*
+## Этап 4. Изоляция (OS Sandbox) и параллельная разработка *(Windows — `integration-tested`; Linux/macOS live CI — `implemented`, ожидает зелёного прогона GitHub Actions)*
 **Цель**: превратить локальный режим в реальную security boundary и добавить мощные git-инструменты.
 1. **Hardened OS Sandbox & Execpolicy** *(до подключения Hooks/Plugins!)*:
    - [x] Именованные профили (`permissions.py`: `[permissions.<name>]`, полная цепочка `extends` с проверкой циклов, `:read-only`, `:workspace`, `:danger-full-access`), явные `readable_roots` / `sandbox_extra_*` (защищённые в `PROTECTED_PROJECT_CONFIG_KEYS`), `PathGuard` с жёстким запретом записи при `READ_ONLY` и команды управления путями (`codex-py permissions grant-path/revoke-path/list-paths`, TUI `/permissions grant/revoke/paths`, RPC `permissions/*Path`, Desktop Settings) (`integration-tested`).
@@ -119,7 +119,8 @@
 - **Измеримый DoD**:
   - [x] Негативные security-тесты подтверждают fail-closed блокировку `OS_SANDBOXED` при провале probe, `READ_ONLY` запрет записи, блокировку `FORBIDDEN`/`PROMPT` и `REDIRECT`/missing-gate без side effects, 403 на private IP/CGNAT и запрещённые домены в `LocalNetworkProxy`, fail-closed `AutoReviewGate`.
   - [x] Dirty-check и integrity тесты подтверждают отказ `CheckpointManager.restore_checkpoint` перезаписать ручную правку или symlink и полный rollback при ошибке.
-  - [x] Живые негативные OS-тесты (`tests/integration/test_os_sandbox_negative.py` + job `os-sandbox-negative` в `.github/workflows/ci.yml`) подтверждают запрет чтения `$HOME` вне workspace, запрет записи в `:read-only` и вне `writable_roots`, цикл `grant-path`/`revoke-path`, защиту `.git/config` и `.env`, запрет прямого network egress и фильтрацию через `LocalNetworkProxy`.
+  - [x] Живые негативные и позитивные OS-тесты на Windows (`tests/integration/test_os_sandbox_negative.py`: 12/12 passed на Windows 10 AppContainer — чтение `$HOME`, запись в `:read-only` и вне `writable_roots`, цикл `grant-path`/`revoke-path`, защита существующих и отсутствующих `.git`/`.codex`/`.agents` и `.env`, восстановление DACL при timeout, блокировка прямого egress, `curl.exe` через `HTTP_PROXY` Named Pipe shim с `200`/`403` и E2E `AutomationScheduler`).
+  - [ ] Зелёный удалённый CI-прогон `.github/workflows/ci.yml` (`Verify` и `os-sandbox-negative` на `ubuntu-latest`, `macos-latest`, `windows-latest`) после публикации исправлений.
 
 ---
 

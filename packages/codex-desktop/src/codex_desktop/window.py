@@ -232,6 +232,7 @@ class CodexMainWindow(QMainWindow):
         self._thread_order: list[str] = []
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._git_refresh_task: asyncio.Task[Any] | None = None
+        self._manual_prune_task: asyncio.Task[Any] | None = None
         self._shutting_down: bool = False
         self._shutdown_task: asyncio.Task[None] | None = None
         self._shutdown_completed: bool = False
@@ -1606,6 +1607,7 @@ class CodexMainWindow(QMainWindow):
             initial_tab=initial_tab,
             parent=self,
         )
+        dialog.prune_requested.connect(partial(self._on_settings_prune_requested, dialog))
         if initial_provider:
             dialog.select_provider(initial_provider)
         if dialog.exec() != QDialog.DialogCode.Accepted:
@@ -1643,6 +1645,185 @@ class CodexMainWindow(QMainWindow):
         self._apply_config_to_ui(updated, discovered_models=discovered_models)
         if resolve_chat_storage_root(updated) != prev_storage_root:
             await self._sync_threads_after_storage_change()
+
+    @property
+    def manual_prune_task(self) -> asyncio.Task[Any] | None:
+        """Return the currently running manual session prune task, if any."""
+        return self._manual_prune_task
+
+    def _resolve_dialog_parent(self, candidate: QWidget | None) -> QWidget:
+        if candidate is not None:
+            try:
+                if candidate.isVisible():
+                    return candidate
+            except RuntimeError:
+                pass
+        return self
+
+    def _set_prune_button_enabled(self, dialog: SettingsDialog | None, enabled: bool) -> None:
+        if dialog is None:
+            return
+        try:
+            if enabled:
+                dialog.prune_now_button.setEnabled(
+                    dialog.retention_enabled_checkbox.isChecked()
+                )
+            else:
+                dialog.prune_now_button.setEnabled(False)
+        except RuntimeError:
+            pass
+
+    def _on_settings_prune_requested(
+        self,
+        dialog: SettingsDialog,
+        payload: object,
+    ) -> asyncio.Task[Any] | None:
+        """Schedule the two-step preview -> confirm -> prune flow from SettingsDialog."""
+        if self._shutting_down:
+            return None
+        if self._manual_prune_task is not None and not self._manual_prune_task.done():
+            return self._manual_prune_task
+
+        coro = self._run_manual_prune_flow(parent=dialog, payload=payload)
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            asyncio.run(coro)
+            return None
+
+        task = self._schedule_task(coro)
+        self._manual_prune_task = task
+        return task
+
+    async def _run_manual_prune_flow(
+        self,
+        *,
+        parent: SettingsDialog | None,
+        payload: object,
+    ) -> None:
+        """Preview matching sessions (dry_run=True), ask confirmation, and prune on Yes."""
+        raw = payload if isinstance(payload, dict) else {}
+        raw_days = raw.get("retention_days")
+        retention_days = (
+            raw_days
+            if isinstance(raw_days, int) and not isinstance(raw_days, bool) and raw_days > 0
+            else None
+        )
+        raw_max = raw.get("max_sessions")
+        max_sessions = (
+            raw_max
+            if isinstance(raw_max, int) and not isinstance(raw_max, bool) and raw_max > 0
+            else None
+        )
+        raw_archived = raw.get("archived_only")
+        archived_only = bool(raw_archived) if raw_archived is not None else None
+
+        title = tr("settings.retention.confirm_title")
+        self._set_prune_button_enabled(parent, False)
+        try:
+            if retention_days is None and max_sessions is None:
+                QMessageBox.information(
+                    self._resolve_dialog_parent(parent),
+                    title,
+                    tr("settings.retention.result_none"),
+                )
+                return
+
+            try:
+                dry_result = await self._controller.prune_threads(
+                    retention_days=retention_days,
+                    max_sessions=max_sessions,
+                    archived_only=archived_only,
+                    dry_run=True,
+                )
+            except Exception as exc:
+                QMessageBox.warning(
+                    self._resolve_dialog_parent(parent),
+                    title,
+                    tr("common.error_detail", error=exc),
+                )
+                return
+
+            if not dry_result.pruned_thread_ids:
+                QMessageBox.information(
+                    self._resolve_dialog_parent(parent),
+                    title,
+                    tr("settings.retention.result_none"),
+                )
+                return
+
+            answer = QMessageBox.question(
+                self._resolve_dialog_parent(parent),
+                title,
+                tr(
+                    "settings.retention.confirm_body",
+                    count=len(dry_result.pruned_thread_ids),
+                    bytes=f"{dry_result.freed_bytes:,}",
+                ),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+
+            try:
+                final_result = await self._controller.prune_threads(
+                    retention_days=retention_days,
+                    max_sessions=max_sessions,
+                    archived_only=archived_only,
+                    dry_run=False,
+                )
+            except Exception as exc:
+                QMessageBox.warning(
+                    self._resolve_dialog_parent(parent),
+                    title,
+                    tr("common.error_detail", error=exc),
+                )
+                return
+
+            pruned_set = set(final_result.pruned_thread_ids)
+            if self._controller.is_started:
+                threads = await self._controller.refresh_threads()
+                self._thread_order = [t.id for t in threads]
+            elif pruned_set:
+                self._thread_order = [
+                    tid for tid in self._thread_order if tid not in pruned_set
+                ]
+
+            self._refresh_sidebar_threads()
+
+            if self._active_thread_id is not None and (
+                self._active_thread_id in pruned_set
+                or self._controller.get_thread_model(self._active_thread_id) is None
+            ):
+                self._active_thread_id = None
+                self._controller.set_active_thread_id(None)
+                visible_ids = self._visible_thread_ids()
+                if visible_ids:
+                    self.select_thread(visible_ids[0])
+                else:
+                    self._chat_panel.clear_conversation()
+                    self._chat_panel.set_activity("idle")
+                    self._diff_viewer.set_changes({})
+                    self._mission_inspector.set_workflow_state(None)
+                    self._sync_subagents_panel(None)
+
+            if final_result.pruned_thread_ids:
+                summary_text = tr(
+                    "settings.retention.result_summary",
+                    count=len(final_result.pruned_thread_ids),
+                    bytes=f"{final_result.freed_bytes:,}",
+                )
+            else:
+                summary_text = tr("settings.retention.result_none")
+            self._status_message.setText(summary_text)
+            QMessageBox.information(
+                self._resolve_dialog_parent(parent),
+                title,
+                summary_text,
+            )
+        finally:
+            self._set_prune_button_enabled(parent, True)
 
     async def start_backend(self) -> None:
         """Start the local backend controller, restore projects, and hydrate saved chats."""

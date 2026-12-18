@@ -20,6 +20,7 @@ from codex_protocol import (
     PermissionPathRevokeResult,
     ProviderCapabilities,
     RpcRequest,
+    SandboxMode,
     ThreadPruneResult,
 )
 from codex_sdk import AsyncCodex, Codex, InProcessTransport, RpcCallError
@@ -417,3 +418,213 @@ async def test_server_initialize_applies_configured_retention_once_and_survives_
     async with AsyncCodex(InProcessTransport(failing_server)) as client:
         assert client.server_info is not None
         assert client.server_info.capabilities.supports_workflow is True
+
+
+# ---------------------------------------------------------------------------
+# Review Fix R6 regressions: H7 (RPC), H8, H9, L1 (RPC)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_h8_permissions_grant_revoke_preserves_per_thread_sandbox_mode_and_lazy_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H8: permissions/*Path updates roots narrowly without clobbering thread modes/config."""
+    codex_home = tmp_path / "codex_home_h8"
+    monkeypatch.setenv("CODEX_PY_HOME", str(codex_home))
+
+    ws_ro = tmp_path / "ws_ro"
+    ws_rw = tmp_path / "ws_rw"
+    extra_dir = tmp_path / "extra_shared"
+    ws_ro.mkdir()
+    ws_rw.mkdir()
+    extra_dir.mkdir()
+
+    store = JsonlRolloutStore(sessions_dir=tmp_path / "sessions_h8")
+    index = SqliteThreadIndex(db_path=tmp_path / "state_h8.sqlite")
+    engine = CodexEngine(
+        provider=_StaticProvider(),
+        store=store,
+        index=index,
+        config=None,
+        enable_subagents=False,
+    )
+    server = CodexAppServer(engine=engine)
+
+    assert engine._explicit_config is None
+    assert server._config is None
+
+    async with AsyncCodex(InProcessTransport(server)) as client:
+        t_ro = await client.thread_start(cwd=str(ws_ro), title="RO Thread")
+        t_rw = await client.thread_start(cwd=str(ws_rw), title="RW Thread")
+
+        engine._thread_configs[t_ro.id] = CodexConfig(
+            sandbox_mode=SandboxMode.READ_ONLY,
+            model="ro-model",
+        )
+        engine._thread_configs[t_rw.id] = CodexConfig(
+            sandbox_mode=SandboxMode.WORKSPACE_WRITE,
+            model="rw-model",
+        )
+
+        granted = await client.permissions_grant_path(str(extra_dir), access="ro")
+        resolved_extra = str(extra_dir.resolve())
+        assert granted.readable_roots == [resolved_extra]
+        assert granted.writable_roots == []
+
+        # Per-thread security modes and fields stay intact, and _explicit_config stays None
+        assert engine._explicit_config is None
+        assert server._config is None
+        assert engine._thread_configs[t_ro.id].sandbox_mode == SandboxMode.READ_ONLY
+        assert engine._thread_configs[t_ro.id].model == "ro-model"
+        assert engine._thread_configs[t_ro.id].sandbox_extra_readable_roots == [resolved_extra]
+        assert engine._thread_configs[t_rw.id].sandbox_mode == SandboxMode.WORKSPACE_WRITE
+        assert engine._thread_configs[t_rw.id].model == "rw-model"
+        assert engine._thread_configs[t_rw.id].sandbox_extra_readable_roots == [resolved_extra]
+
+        revoked = await client.permissions_revoke_path(str(extra_dir), access="ro")
+        assert revoked.removed is True
+        assert revoked.readable_roots == []
+        assert engine._explicit_config is None
+        assert server._config is None
+        assert engine._thread_configs[t_ro.id].sandbox_mode == SandboxMode.READ_ONLY
+        assert engine._thread_configs[t_ro.id].sandbox_extra_readable_roots == []
+        assert engine._thread_configs[t_rw.id].sandbox_mode == SandboxMode.WORKSPACE_WRITE
+        assert engine._thread_configs[t_rw.id].sandbox_extra_readable_roots == []
+
+
+@pytest.mark.asyncio
+async def test_h9_bare_server_initialize_runs_user_config_retention(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H9: Bare CodexAppServer() applies session_retention_days from CODEX_PY_HOME/config.toml."""
+    codex_home = tmp_path / "codex_home_h9"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_PY_HOME", str(codex_home))
+    (codex_home / "config.toml").write_text("session_retention_days = 1\n", encoding="utf-8")
+
+    workspace = tmp_path / "ws_h9"
+    workspace.mkdir()
+
+    # Seed an expired thread and a fresh thread in CODEX_PY_HOME storage
+    store = JsonlRolloutStore(sessions_dir=codex_home / "sessions")
+    index = SqliteThreadIndex(db_path=codex_home / "state.sqlite")
+    seed_engine = CodexEngine(
+        provider=_StaticProvider(),
+        store=store,
+        index=index,
+        config=CodexConfig(model_provider="scripted", model="scripted-model"),
+        enable_subagents=False,
+    )
+    expired_thread = await seed_engine.start_thread(
+        cwd=str(workspace),
+        title="Expired Bare Thread",
+    )
+    fresh_thread = await seed_engine.start_thread(
+        cwd=str(workspace),
+        title="Fresh Bare Thread",
+    )
+
+    _backdate_rollout_file(
+        store.rollout_path(expired_thread.id),
+        datetime.now(UTC) - timedelta(days=5),
+    )
+
+    # Bare CodexAppServer() with no injected engine and no injected config
+    server = CodexAppServer()
+    assert server._engine is None
+    assert server._config is None
+
+    async with AsyncCodex(InProcessTransport(server)) as client:
+        remaining = await client.thread_list(include_archived=True)
+        assert [t.id for t in remaining] == [fresh_thread.id]
+
+    assert not store.rollout_path(expired_thread.id).exists()
+    assert await index.get_thread(expired_thread.id) is None
+    assert store.rollout_path(fresh_thread.id).exists()
+    assert await index.get_thread(fresh_thread.id) is not None
+
+    # Verify zero-overhead no-op when user config has no retention configured
+    noop_home = tmp_path / "codex_home_h9_noop"
+    noop_home.mkdir()
+    monkeypatch.setenv("CODEX_PY_HOME", str(noop_home))
+    noop_server = CodexAppServer()
+    async with AsyncCodex(InProcessTransport(noop_server)) as client:
+        assert client.server_info is not None
+    assert noop_server._engine is None
+    assert noop_server._config is None
+
+
+@pytest.mark.asyncio
+async def test_h7_rpc_grant_rw_then_ro_downgrades_exclusively_to_readable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H7 (RPC): Re-granting a path from rw -> ro removes it from writable_roots."""
+    monkeypatch.setenv("CODEX_PY_HOME", str(tmp_path / "codex_home_h7"))
+    target_dir = tmp_path / "shared_h7"
+    target_dir.mkdir()
+    resolved = str(target_dir.resolve())
+
+    server, engine, _store, _index = _make_server(tmp_path)
+
+    async with AsyncCodex(InProcessTransport(server)) as client:
+        rw_res = await client.permissions_grant_path(str(target_dir), access="rw")
+        assert rw_res.writable_roots == [resolved]
+        assert rw_res.readable_roots == []
+
+        ro_res = await client.permissions_grant_path(str(target_dir), access="ro")
+        assert ro_res.readable_roots == [resolved]
+        assert ro_res.writable_roots == []
+
+        listed = await client.permissions_list_paths()
+        assert listed.readable_roots == [resolved]
+        assert listed.writable_roots == []
+        assert engine.config.sandbox_extra_readable_roots == [resolved]
+        assert engine.config.sandbox_extra_writable_roots == []
+
+        # Same downgrade guarantee on a custom profile
+        prof_rw = await client.permissions_grant_path(
+            str(target_dir), access="rw", profile="downgrade_prof"
+        )
+        assert prof_rw.writable_roots == [resolved]
+        assert prof_rw.readable_roots == []
+
+        prof_ro = await client.permissions_grant_path(
+            str(target_dir), access="ro", profile="downgrade_prof"
+        )
+        assert prof_ro.readable_roots == [resolved]
+        assert prof_ro.writable_roots == []
+
+
+@pytest.mark.asyncio
+async def test_l1_rpc_revoke_unknown_or_builtin_profile_returns_invalid_params(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """L1 (RPC): permissions/revokePath rejects unknown and built-in profiles with -32602."""
+    monkeypatch.setenv("CODEX_PY_HOME", str(tmp_path / "codex_home_l1"))
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+
+    server, _engine, _store, _index = _make_server(tmp_path)
+
+    async with AsyncCodex(InProcessTransport(server)) as client:
+        with pytest.raises(RpcCallError) as unknown_exc:
+            await client.permissions_revoke_path(str(dir_a), profile="typo_nonexistent")
+        assert unknown_exc.value.code == JSONRPC_INVALID_PARAMS
+
+        with pytest.raises(RpcCallError) as builtin_exc:
+            await client.permissions_revoke_path(str(dir_a), profile=":workspace")
+        assert builtin_exc.value.code == JSONRPC_INVALID_PARAMS
+
+        # Existing custom profile with an ungranted path returns removed=False cleanly
+        await client.permissions_grant_path(str(dir_a), access="ro", profile="known_prof")
+        not_present = await client.permissions_revoke_path(str(dir_b), profile="known_prof")
+        assert not_present.removed is False
+        assert not_present.readable_roots == [str(dir_a.resolve())]
+        assert not_present.writable_roots == []

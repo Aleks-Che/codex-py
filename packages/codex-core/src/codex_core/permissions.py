@@ -113,6 +113,29 @@ def _find_inheritance_chain(
     return chain
 
 
+def is_sandbox_mode_compatible_with_default_permissions(config: CodexConfig) -> bool:
+    """Return True when ``config.sandbox_mode`` matches ``config.default_permissions``."""
+    if config.default_permissions is None or not config.default_permissions.strip():
+        return True
+
+    target_name = config.default_permissions.strip()
+    try:
+        catalog = _build_catalog(config)
+        chain = _find_inheritance_chain(target_name, catalog)
+    except ValueError:
+        return False
+
+    expected_builtin = _LEGACY_SANDBOX_TO_PROFILE[config.sandbox_mode]
+    root_name = chain[0][0]
+    if target_name != expected_builtin and root_name != expected_builtin:
+        return False
+
+    return not (
+        config.sandbox_mode == SandboxMode.READ_ONLY
+        and any(entry.writable_roots for _name, entry in chain)
+    )
+
+
 def validate_permission_config(config: CodexConfig) -> None:
     """Validate that ``default_permissions`` and legacy ``sandbox_mode`` do not conflict.
 

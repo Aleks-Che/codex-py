@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import os
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 # Force offscreen QPA plugin BEFORE importing PySide6 so tests run reliably headless.
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
 from codex_core import (
     CodexEngine,
@@ -20,8 +22,9 @@ from codex_core import (
     save_user_config,
 )
 from codex_desktop.controller import DesktopBackendController
-from codex_desktop.i18n import set_language
+from codex_desktop.i18n import set_language, tr
 from codex_desktop.widgets.settings_dialog import SettingsDialog
+from codex_desktop.window import CodexMainWindow
 from codex_protocol import CodexConfig
 
 
@@ -286,3 +289,199 @@ async def test_controller_prune_threads_and_config_update(
 
         remaining = await controller.refresh_threads()
         assert len(remaining) == 1
+
+
+def _backdate_rollout_file(path: Path, timestamp: datetime) -> None:
+    """Rewrite timestamps and mtime on a rollout JSONL file so retention treats it as expired."""
+    iso = timestamp.astimezone(UTC).isoformat()
+    rewritten: list[str] = []
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        if not raw_line.strip():
+            continue
+        payload = json.loads(raw_line)
+        payload["timestamp"] = iso
+        if isinstance(payload.get("thread"), dict):
+            payload["thread"]["created_at"] = iso
+            payload["thread"]["updated_at"] = iso
+        rewritten.append(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+    path.write_text("\n".join(rewritten) + "\n", encoding="utf-8")
+    epoch = timestamp.astimezone(UTC).timestamp()
+    os.utime(path, (epoch, epoch))
+
+
+async def test_main_window_settings_prune_flow_requires_confirmation_and_refreshes_sidebar(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Opening settings wires prune_requested: preview runs dry_run, No deletes 0, Yes prunes."""
+    app = _ensure_qapp()
+    set_language("en")
+
+    codex_home = tmp_path / "codex_home"
+    workspace = tmp_path / "workspace"
+    sessions_dir = tmp_path / "sessions"
+    db_path = tmp_path / "state.sqlite"
+    workspace.mkdir()
+    monkeypatch.setenv("CODEX_PY_HOME", str(codex_home))
+
+    store = JsonlRolloutStore(sessions_dir=sessions_dir)
+    index = SqliteThreadIndex(db_path=db_path)
+    engine = CodexEngine(
+        provider=FakeModelProvider(),
+        store=store,
+        index=index,
+        config=CodexConfig(),
+    )
+    controller = DesktopBackendController(engine=engine, persist_state=False)
+    window = CodexMainWindow(controller=controller, cwd=str(workspace))
+
+    try:
+        await window.start_backend()
+
+        expired_1 = await controller.create_thread(
+            cwd=str(workspace), provider="fake", title="Expired Session 1"
+        )
+        expired_2 = await controller.create_thread(
+            cwd=str(workspace), provider="fake", title="Expired Session 2"
+        )
+        recent = await controller.create_thread(
+            cwd=str(workspace), provider="fake", title="Recent Session"
+        )
+
+        old_ts = datetime.now(UTC) - timedelta(days=40)
+        _backdate_rollout_file(sessions_dir / f"{expired_1.thread.id}.jsonl", old_ts)
+        _backdate_rollout_file(sessions_dir / f"{expired_2.thread.id}.jsonl", old_ts)
+
+        # Ensure all 3 threads appear in the sidebar and select an expired thread as active.
+        threads = await controller.refresh_threads()
+        window._thread_order = [t.id for t in threads]
+        window._refresh_sidebar_threads()
+        window.select_thread(expired_1.thread.id)
+        app.processEvents()
+
+        assert window.active_thread_id == expired_1.thread.id
+        assert {tid for tid, _title, _state in window._sidebar._last_threads} == {
+            expired_1.thread.id,
+            expired_2.thread.id,
+            recent.thread.id,
+        }
+
+        question_calls: list[tuple[str, str]] = []
+        info_calls: list[tuple[str, str]] = []
+        warning_calls: list[tuple[str, str]] = []
+        question_reply = QMessageBox.StandardButton.No
+
+        def _fake_question(
+            _parent: object,
+            title: str,
+            text: str,
+            *_args: object,
+            **_kwargs: object,
+        ) -> QMessageBox.StandardButton:
+            question_calls.append((title, text))
+            return question_reply
+
+        def _fake_information(
+            _parent: object,
+            title: str,
+            text: str,
+            *_args: object,
+            **_kwargs: object,
+        ) -> QMessageBox.StandardButton:
+            info_calls.append((title, text))
+            return QMessageBox.StandardButton.Ok
+
+        def _fake_warning(
+            _parent: object,
+            title: str,
+            text: str,
+            *_args: object,
+            **_kwargs: object,
+        ) -> QMessageBox.StandardButton:
+            warning_calls.append((title, text))
+            return QMessageBox.StandardButton.Ok
+
+        monkeypatch.setattr(QMessageBox, "question", staticmethod(_fake_question))
+        monkeypatch.setattr(QMessageBox, "information", staticmethod(_fake_information))
+        monkeypatch.setattr(QMessageBox, "warning", staticmethod(_fake_warning))
+
+        opened_dialogs: list[SettingsDialog] = []
+
+        def _fake_exec_trigger_prune(self: SettingsDialog) -> int:
+            opened_dialogs.append(self)
+            self.retention_enabled_checkbox.setChecked(True)
+            self.retention_days_spin.setValue(7)
+            self.max_retained_sessions_spin.setValue(0)
+            self.retention_archived_only_checkbox.setChecked(False)
+            self.prune_now_button.click()
+            return int(QDialog.DialogCode.Rejected)
+
+        monkeypatch.setattr(SettingsDialog, "exec", _fake_exec_trigger_prune)
+
+        # 1. Declining confirmation (No) runs dry_run preview and deletes ZERO sessions.
+        window.open_settings_dialog()
+        assert len(opened_dialogs) == 1
+        assert window.manual_prune_task is not None
+        await window.manual_prune_task
+        app.processEvents()
+
+        assert warning_calls == []
+        assert len(question_calls) == 1
+        assert "2" in question_calls[0][1]
+        assert info_calls == []
+        assert (sessions_dir / f"{expired_1.thread.id}.jsonl").is_file()
+        assert (sessions_dir / f"{expired_2.thread.id}.jsonl").is_file()
+        assert (sessions_dir / f"{recent.thread.id}.jsonl").is_file()
+        sqlite_after_no = await index.list_threads(include_archived=True)
+        assert {t.id for t in sqlite_after_no} == {
+            expired_1.thread.id,
+            expired_2.thread.id,
+            recent.thread.id,
+        }
+        assert {tid for tid, _title, _state in window._sidebar._last_threads} == {
+            expired_1.thread.id,
+            expired_2.thread.id,
+            recent.thread.id,
+        }
+        assert window.active_thread_id == expired_1.thread.id
+
+        # 2. Confirming (Yes) prunes expired sessions from rollout + SQLite and refreshes sidebar.
+        question_reply = QMessageBox.StandardButton.Yes
+        window.open_settings_dialog()
+        assert len(opened_dialogs) == 2
+        assert window.manual_prune_task is not None
+        await window.manual_prune_task
+        app.processEvents()
+
+        assert warning_calls == []
+        assert len(question_calls) == 2
+        assert len(info_calls) == 1
+        assert "2" in info_calls[0][1]
+        assert not (sessions_dir / f"{expired_1.thread.id}.jsonl").exists()
+        assert not (sessions_dir / f"{expired_2.thread.id}.jsonl").exists()
+        assert (sessions_dir / f"{recent.thread.id}.jsonl").is_file()
+
+        sqlite_after_yes = await index.list_threads(include_archived=True)
+        assert [t.id for t in sqlite_after_yes] == [recent.thread.id]
+        assert [tid for tid, _title, _state in window._sidebar._last_threads] == [
+            recent.thread.id
+        ]
+        # Active thread switched safely off the pruned expired_1 thread to remaining recent thread.
+        assert window.active_thread_id == recent.thread.id
+
+        # 3. Subsequent manual prune with no expired sessions shows info notice and skips question.
+        window.open_settings_dialog()
+        assert window.manual_prune_task is not None
+        await window.manual_prune_task
+        app.processEvents()
+
+        assert warning_calls == []
+        assert len(question_calls) == 2
+        assert len(info_calls) == 2
+        assert info_calls[1][1] == tr("settings.retention.result_none")
+        assert (sessions_dir / f"{recent.thread.id}.jsonl").is_file()
+    finally:
+        await window.shutdown_backend()
+        window.close()
+        set_language("en")
+        app.processEvents()

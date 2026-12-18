@@ -18,6 +18,7 @@ from typing import Any, Literal
 from codex_core.paths import get_codex_home
 from codex_core.permissions import (
     BUILTIN_PERMISSION_PROFILES,
+    is_sandbox_mode_compatible_with_default_permissions,
     validate_grantable_path,
 )
 from codex_protocol.config import PROTECTED_PROJECT_CONFIG_KEYS, CodexConfig
@@ -395,6 +396,14 @@ def save_user_config(config: CodexConfig, *, home: Path | None = None) -> Path:
     resolved_home.mkdir(parents=True, exist_ok=True)
     config_path = resolved_home / CONFIG_FILENAME
 
+    has_default_permissions = bool(
+        config.default_permissions is not None and config.default_permissions.strip()
+    )
+    write_sandbox_mode = not has_default_permissions or (
+        "sandbox_mode" in config.model_fields_set
+        and is_sandbox_mode_compatible_with_default_permissions(config)
+    )
+
     lines: list[str] = [
         "# User configuration managed by codex-py.",
         "# API keys are stored in the OS keyring or environment variables, never in this file.",
@@ -410,17 +419,22 @@ def save_user_config(config: CodexConfig, *, home: Path | None = None) -> Path:
         f"ui_language = {_toml_value(config.ui_language)}",
         f"approval_policy = {_toml_value(config.approval_policy.value)}",
         f"approvals_reviewer = {_toml_value(config.approvals_reviewer.value)}",
-        f"sandbox_mode = {_toml_value(config.sandbox_mode.value)}",
-        f"sandbox_extra_readable_roots = {_toml_value(config.sandbox_extra_readable_roots)}",
-        f"sandbox_extra_writable_roots = {_toml_value(config.sandbox_extra_writable_roots)}",
-        f"max_command_output_bytes = {_toml_value(config.max_command_output_bytes)}",
-        f"project_doc_max_bytes = {_toml_value(config.project_doc_max_bytes)}",
-        f"disabled_skills = {_toml_value(sorted(set(config.disabled_skills)))}",
-        f"deleted_providers = {_toml_value(sorted(set(config.deleted_providers)))}",
-        f"system_prompt_language = {_toml_value(config.system_prompt_language)}",
-        f"chat_storage_in_app_dir = {_toml_value(config.chat_storage_in_app_dir)}",
-        f"retention_archived_only = {_toml_value(config.retention_archived_only)}",
     ]
+    if write_sandbox_mode:
+        lines.append(f"sandbox_mode = {_toml_value(config.sandbox_mode.value)}")
+    lines.extend(
+        [
+            f"sandbox_extra_readable_roots = {_toml_value(config.sandbox_extra_readable_roots)}",
+            f"sandbox_extra_writable_roots = {_toml_value(config.sandbox_extra_writable_roots)}",
+            f"max_command_output_bytes = {_toml_value(config.max_command_output_bytes)}",
+            f"project_doc_max_bytes = {_toml_value(config.project_doc_max_bytes)}",
+            f"disabled_skills = {_toml_value(sorted(set(config.disabled_skills)))}",
+            f"deleted_providers = {_toml_value(sorted(set(config.deleted_providers)))}",
+            f"system_prompt_language = {_toml_value(config.system_prompt_language)}",
+            f"chat_storage_in_app_dir = {_toml_value(config.chat_storage_in_app_dir)}",
+            f"retention_archived_only = {_toml_value(config.retention_archived_only)}",
+        ]
+    )
     if config.default_permissions is not None and config.default_permissions.strip():
         lines.append(f"default_permissions = {_toml_value(config.default_permissions.strip())}")
     if config.session_retention_days is not None:
@@ -594,16 +608,40 @@ def _path_match_key(raw: str | Path) -> str:
     return os.path.normcase(os.path.normpath(str(resolved)))
 
 
+def _validate_config_dict(raw_data: dict[str, Any]) -> CodexConfig:
+    """Validate layered config data while preserving explicit ``model_fields_set`` provenance."""
+    data = copy.deepcopy(raw_data)
+
+    raw_permissions = data.get("permissions")
+    if isinstance(raw_permissions, dict):
+        for prof_key, prof_val in raw_permissions.items():
+            if isinstance(prof_key, str) and isinstance(prof_val, dict):
+                prof_val.setdefault("name", prof_key)
+
+    has_providers = "model_providers" in data
+    has_deleted = "deleted_providers" in data
+    if has_providers or has_deleted:
+        default_providers = CodexConfig().model_dump(mode="json")["model_providers"]
+        raw_providers = data.get("model_providers")
+        if isinstance(raw_providers, dict):
+            merged_providers: Any = deep_merge(default_providers, raw_providers)
+        elif not has_providers:
+            merged_providers = default_providers
+        else:
+            merged_providers = raw_providers
+        raw_deleted = data.get("deleted_providers")
+        if isinstance(raw_deleted, list) and isinstance(merged_providers, dict):
+            for pid in raw_deleted:
+                if isinstance(pid, str):
+                    merged_providers.pop(pid, None)
+        data["model_providers"] = merged_providers
+
+    return CodexConfig.model_validate(data)
+
+
 def _validate_user_config_dict(raw_data: dict[str, Any]) -> CodexConfig:
-    """Merge a user config TOML dictionary onto defaults and validate as ``CodexConfig``."""
-    merged = deep_merge(CodexConfig().model_dump(mode="json"), raw_data)
-    raw_deleted = merged.get("deleted_providers")
-    raw_providers = merged.get("model_providers")
-    if isinstance(raw_deleted, list) and isinstance(raw_providers, dict):
-        for pid in raw_deleted:
-            if isinstance(pid, str):
-                raw_providers.pop(pid, None)
-    return CodexConfig.model_validate(merged)
+    """Validate a user config TOML dictionary as ``CodexConfig`` preserving field provenance."""
+    return _validate_config_dict(raw_data)
 
 
 def _extract_str_list(container: dict[str, Any], key: str) -> list[str]:
@@ -644,6 +682,16 @@ def grant_permission_path(
         config_key = (
             "sandbox_extra_readable_roots" if access == "ro" else "sandbox_extra_writable_roots"
         )
+        opposite_key = (
+            "sandbox_extra_writable_roots" if access == "ro" else "sandbox_extra_readable_roots"
+        )
+        if opposite_key in raw_data:
+            opposite_existing = _extract_str_list(raw_data, opposite_key)
+            opposite_kept = [
+                item for item in opposite_existing if _path_match_key(item) != canonical_key
+            ]
+            if len(opposite_kept) != len(opposite_existing):
+                raw_data[opposite_key] = opposite_kept
         existing = _extract_str_list(raw_data, config_key)
         if not any(_path_match_key(item) == canonical_key for item in existing):
             existing.append(canonical_str)
@@ -685,6 +733,14 @@ def grant_permission_path(
             )
 
         field_key = "readable_roots" if access == "ro" else "writable_roots"
+        opposite_field_key = "writable_roots" if access == "ro" else "readable_roots"
+        if opposite_field_key in profile_entry:
+            opposite_existing = _extract_str_list(profile_entry, opposite_field_key)
+            opposite_kept = [
+                item for item in opposite_existing if _path_match_key(item) != canonical_key
+            ]
+            if len(opposite_kept) != len(opposite_existing):
+                profile_entry[opposite_field_key] = opposite_kept
         existing_roots = _extract_str_list(profile_entry, field_key)
         if not any(_path_match_key(item) == canonical_key for item in existing_roots):
             existing_roots.append(canonical_str)
@@ -750,24 +806,33 @@ def revoke_permission_path(
             )
 
         raw_permissions = raw_data.get("permissions")
-        if isinstance(raw_permissions, dict):
-            profile_entry = raw_permissions.get(profile_name)
-            if isinstance(profile_entry, dict):
-                fields_to_prune: tuple[str, ...] = (
-                    ("readable_roots",)
-                    if access == "ro"
-                    else ("writable_roots",)
-                    if access == "rw"
-                    else ("readable_roots", "writable_roots")
-                )
-                for field_key in fields_to_prune:
-                    if field_key not in profile_entry:
-                        continue
-                    existing = _extract_str_list(profile_entry, field_key)
-                    kept = [item for item in existing if _path_match_key(item) != target_key]
-                    if len(kept) != len(existing):
-                        profile_entry[field_key] = kept
-                        removed = True
+        if raw_permissions is not None and not isinstance(raw_permissions, dict):
+            raise ValueError("Expected '[permissions]' table in user config.toml.")
+        profile_entry = (
+            raw_permissions.get(profile_name) if isinstance(raw_permissions, dict) else None
+        )
+        if profile_entry is None:
+            raise ValueError(f"Unknown permission profile '{profile_name}'.")
+        if not isinstance(profile_entry, dict):
+            raise ValueError(
+                f"Expected '[permissions.{profile_name}]' table in user config.toml."
+            )
+
+        fields_to_prune: tuple[str, ...] = (
+            ("readable_roots",)
+            if access == "ro"
+            else ("writable_roots",)
+            if access == "rw"
+            else ("readable_roots", "writable_roots")
+        )
+        for field_key in fields_to_prune:
+            if field_key not in profile_entry:
+                continue
+            existing = _extract_str_list(profile_entry, field_key)
+            kept = [item for item in existing if _path_match_key(item) != target_key]
+            if len(kept) != len(existing):
+                profile_entry[field_key] = kept
+                removed = True
 
     updated_config = _validate_user_config_dict(raw_data)
     if removed:
@@ -834,8 +899,9 @@ def load_config(
     resolved_home = (home or get_codex_home()).resolve()
     warnings: list[str] = []
 
-    # Layer 1: Defaults
-    merged: dict[str, Any] = CodexConfig().model_dump(mode="json")
+    # Layer 1: Defaults are applied by CodexConfig.model_validate() so that
+    # model_fields_set accurately reflects only keys explicitly set in layers 2-5.
+    merged: dict[str, Any] = {}
 
     # Layer 2: User config.toml + trust.toml
     user_config_path = resolved_home / CONFIG_FILENAME
@@ -860,7 +926,7 @@ def load_config(
 
     # Determine project root and trust status from layers 1-3 before loading project configs.
     expanded_cli = _expand_dotted_overrides(cli_overrides) if cli_overrides else {}
-    pre_config = CodexConfig.model_validate(merged)
+    pre_config = _validate_config_dict(merged)
     cli_markers = expanded_cli.get("project_root_markers")
     markers: Sequence[str] = (
         cli_markers
@@ -889,15 +955,7 @@ def load_config(
     if expanded_cli:
         merged = deep_merge(merged, expanded_cli)
 
-    # Apply explicit provider deletions so removed built-in providers stay removed across reloads.
-    raw_deleted = merged.get("deleted_providers")
-    raw_providers = merged.get("model_providers")
-    if isinstance(raw_deleted, list) and isinstance(raw_providers, dict):
-        for pid in raw_deleted:
-            if isinstance(pid, str):
-                raw_providers.pop(pid, None)
-
-    config = CodexConfig.model_validate(merged)
+    config = _validate_config_dict(merged)
     return ConfigLoadResult(
         config=config,
         warnings=warnings,

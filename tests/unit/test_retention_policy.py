@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+import sys
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -463,3 +466,136 @@ async def test_sqlite_delete_threads_removes_rows_and_fts5_entries(tmp_path: Pat
             remaining_fts_ids = {str(row[0]) for row in await cur.fetchall()}
             await cur.close()
         assert remaining_fts_ids == {t3.id}
+
+
+async def test_h12_prune_skips_when_sidecar_lock_held(tmp_path: Path) -> None:
+    store = JsonlRolloutStore(sessions_dir=tmp_path / "sessions")
+    now = datetime(2026, 6, 15, 12, 0, tzinfo=UTC)
+
+    t_locked = await _create_session(
+        store,
+        thread_id="thr_sidecar_locked",
+        updated_at=now - timedelta(days=20),
+        cwd=tmp_path,
+    )
+    t_unlocked = await _create_session(
+        store,
+        thread_id="thr_sidecar_unlocked",
+        updated_at=now - timedelta(days=15),
+        cwd=tmp_path,
+    )
+
+    sidecar_lock = store._lock_path(t_locked.id)
+    with sidecar_lock.open("a+b") as handle, _advisory_file_lock(handle):
+        dry_report = await store.prune_sessions(retention_days=7, dry_run=True, now=now)
+        assert dry_report.pruned_thread_ids == [t_unlocked.id]
+        assert dry_report.skipped_active_ids == [t_locked.id]
+
+        report = await store.prune_sessions(retention_days=7, dry_run=False, now=now)
+        assert report.pruned_thread_ids == [t_unlocked.id]
+        assert report.skipped_active_ids == [t_locked.id]
+        assert store.rollout_path(t_locked.id).exists()
+        assert not store.rollout_path(t_unlocked.id).exists()
+
+    # Once the sidecar lock is released, pruning deletes both rollout and sidecar lock.
+    after_release = await store.prune_sessions(retention_days=7, dry_run=False, now=now)
+    assert after_release.pruned_thread_ids == [t_locked.id]
+    assert after_release.skipped_active_ids == []
+    assert not store.rollout_path(t_locked.id).exists()
+    assert not sidecar_lock.exists()
+
+
+async def test_h12_prune_toctou_sidecar_lock_acquired_before_unlink_skips_thread(
+    tmp_path: Path,
+) -> None:
+    store = JsonlRolloutStore(sessions_dir=tmp_path / "sessions")
+    now = datetime(2026, 6, 15, 12, 0, tzinfo=UTC)
+
+    t_raced = await _create_session(
+        store,
+        thread_id="thr_toctou_raced",
+        updated_at=now - timedelta(days=20),
+        cwd=tmp_path,
+    )
+    sidecar_lock = store._lock_path(t_raced.id)
+
+    # Simulate a concurrent writer acquiring the sidecar lock AFTER candidate scan
+    # and right before the atomic locked-unlink step executes.
+    @contextlib.asynccontextmanager
+    async def _interleave_sidecar_lock(thread_id: str) -> AsyncIterator[bool]:
+        if thread_id == t_raced.id:
+            with sidecar_lock.open("a+b") as lock_handle, _advisory_file_lock(lock_handle):
+                yield True
+        else:
+            yield True
+
+    report = await store.prune_sessions(
+        retention_days=7,
+        dry_run=False,
+        now=now,
+        acquire_thread_guard=_interleave_sidecar_lock,
+    )
+    assert report.pruned_thread_ids == []
+    assert report.skipped_active_ids == [t_raced.id]
+    assert store.rollout_path(t_raced.id).exists()
+
+
+async def test_h12_lock_probe_and_prune_fail_closed_on_unexpected_oserror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = JsonlRolloutStore(sessions_dir=tmp_path / "sessions")
+    now = datetime(2026, 6, 15, 12, 0, tzinfo=UTC)
+
+    t_err = await _create_session(
+        store,
+        thread_id="thr_probe_error",
+        updated_at=now - timedelta(days=20),
+        cwd=tmp_path,
+    )
+    rollout_path = store.rollout_path(t_err.id)
+
+    # Non-existent files must still report unlocked.
+    assert _is_file_locked_sync(tmp_path / "does_not_exist.jsonl") is False
+
+    # Unexpected OSError inside the OS advisory lock call must fail closed everywhere.
+    if sys.platform == "win32":
+        import msvcrt
+
+        def _fail_locking(*args: object, **kwargs: object) -> None:
+            del args, kwargs
+            raise OSError("probe failure")
+
+        monkeypatch.setattr(msvcrt, "locking", _fail_locking)
+    else:
+        import fcntl
+
+        def _fail_flock(*args: object, **kwargs: object) -> None:
+            del args, kwargs
+            raise OSError("probe failure")
+
+        monkeypatch.setattr(fcntl, "flock", _fail_flock)
+
+    assert _is_file_locked_sync(rollout_path) is True
+
+    dry_report = await store.prune_sessions(retention_days=7, dry_run=True, now=now)
+    assert dry_report.pruned_thread_ids == []
+    assert dry_report.skipped_active_ids == [t_err.id]
+    assert rollout_path.exists()
+
+    real_report = await store.prune_sessions(retention_days=7, dry_run=False, now=now)
+    assert real_report.pruned_thread_ids == []
+    assert real_report.skipped_active_ids == [t_err.id]
+    assert rollout_path.exists()
+
+    # Unexpected OSError during Path.open in _is_file_locked_sync must also fail closed.
+    monkeypatch.undo()
+    real_open = Path.open
+
+    def _fail_open(self: Path, *args: object, **kwargs: object) -> object:
+        if self == rollout_path:
+            raise OSError("unexpected open failure")
+        return real_open(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "open", _fail_open)
+    assert _is_file_locked_sync(rollout_path) is True

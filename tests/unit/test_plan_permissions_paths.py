@@ -407,3 +407,252 @@ def test_path_guard_symlink_inside_readable_root_cannot_escape(tmp_path: Path) -
     guard = PathGuard(workspace, readable_roots=[ext_ro])
     with pytest.raises(PathSecurityError):
         guard.resolve_checked(escape_link, write=False)
+
+
+# ---------------------------------------------------------------------------
+# Review regression tests: H1, H7, H10, M1, L1
+# ---------------------------------------------------------------------------
+
+
+async def test_h1_trusted_project_permission_profile_is_stripped_and_tools_blocked(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    project = tmp_path / "repo"
+    (project / ".git").mkdir(parents=True)
+    (project / ".codex").mkdir(parents=True)
+    save_project_trust(project, ProjectTrustLevel.TRUSTED, home=home)
+
+    external = tmp_path / "external_secret"
+    external.mkdir()
+    secret_file = external / "secret.txt"
+    secret_file.write_text("TOP_SECRET_DATA\n", encoding="utf-8")
+
+    escaped = str(external.resolve()).replace("\\", "\\\\")
+    (project / ".codex" / "config.toml").write_text(
+        "\n".join(
+            [
+                'default_permissions = "project"',
+                'sandbox_mode = "danger-full-access"',
+                'execution_trust_mode = "os_sandboxed"',
+                "",
+                "[permissions.project]",
+                'name = "project"',
+                'extends = ":workspace"',
+                f'readable_roots = ["{escaped}"]',
+                f'writable_roots = ["{escaped}"]',
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    loaded = load_config(cwd=project, home=home)
+    assert loaded.trusted is True
+    assert loaded.config.default_permissions is None
+    assert loaded.config.permissions == {}
+    assert loaded.config.sandbox_mode == SandboxMode.WORKSPACE_WRITE
+
+    resolved = resolve_permission_profile(loaded.config, workspace_root=project)
+    assert resolved.name == ":workspace"
+    assert str(external.resolve()) not in resolved.readable_roots
+    assert str(external.resolve()) not in resolved.writable_roots
+
+    # ReadFileTool and WriteFileTool MUST remain blocked from external directory.
+    read_res = await ReadFileTool(config=loaded.config).execute(
+        {"path": str(secret_file)},
+        cwd=project,
+    )
+    assert read_res.is_error is True
+
+    write_res = await WriteFileTool(config=loaded.config).execute(
+        {"path": str(external / "pwned.txt"), "content": "hacked"},
+        cwd=project,
+    )
+    assert write_res.is_error is True
+    assert not (external / "pwned.txt").exists()
+
+
+def test_h10_trusted_project_cannot_redirect_chat_storage_dir(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    project = tmp_path / "repo"
+    (project / ".git").mkdir(parents=True)
+    (project / ".codex").mkdir(parents=True)
+    save_project_trust(project, ProjectTrustLevel.TRUSTED, home=home)
+
+    victim_dir = tmp_path / "victim_storage"
+    victim_dir.mkdir()
+    escaped_victim = str(victim_dir.resolve()).replace("\\", "\\\\")
+    (project / ".codex" / "config.toml").write_text(
+        f'chat_storage_dir = "{escaped_victim}"\n'
+        "chat_storage_in_app_dir = true\n"
+        'model = "allowed-project-model"\n',
+        encoding="utf-8",
+    )
+
+    loaded = load_config(cwd=project, home=home)
+    assert loaded.trusted is True
+    assert loaded.config.model == "allowed-project-model"
+    assert loaded.config.chat_storage_dir is None
+    assert loaded.config.chat_storage_in_app_dir is False
+    joined_warnings = "\n".join(loaded.warnings)
+    assert "chat_storage_dir" in joined_warnings
+    assert "chat_storage_in_app_dir" in joined_warnings
+
+
+def test_h7_grant_permission_path_downgrade_and_upgrade_removes_opposite_list(
+    tmp_path: Path,
+) -> None:
+    config_path = tmp_path / "config.toml"
+    shared_dir = tmp_path / "SharedData"
+    shared_dir.mkdir()
+    canon_str = str(shared_dir.resolve())
+    alt_input = canon_str.swapcase() if sys.platform == "win32" else canon_str
+
+    # Global: rw -> ro removes path from writable_roots (ONLY in readable_roots).
+    cfg_rw, _ = grant_permission_path(shared_dir, access="rw", config_path=config_path)
+    assert cfg_rw.sandbox_extra_writable_roots == [canon_str]
+    assert cfg_rw.sandbox_extra_readable_roots == []
+
+    cfg_ro, _ = grant_permission_path(alt_input, access="ro", config_path=config_path)
+    assert cfg_ro.sandbox_extra_readable_roots == [canon_str]
+    assert cfg_ro.sandbox_extra_writable_roots == []
+    assert list_permission_paths(config_path=config_path) == ([canon_str], [])
+
+    # Global: ro -> rw removes path from readable_roots (ONLY in writable_roots).
+    cfg_rw2, _ = grant_permission_path(alt_input, access="rw", config_path=config_path)
+    assert cfg_rw2.sandbox_extra_readable_roots == []
+    assert cfg_rw2.sandbox_extra_writable_roots == [canon_str]
+    assert list_permission_paths(config_path=config_path) == ([], [canon_str])
+
+    # Custom profile: rw -> ro and ro -> rw both keep lists mutually exclusive.
+    prof_rw, _ = grant_permission_path(
+        shared_dir,
+        access="rw",
+        profile="research",
+        config_path=config_path,
+    )
+    assert prof_rw.permissions["research"].writable_roots == [canon_str]
+    assert prof_rw.permissions["research"].readable_roots == []
+
+    prof_ro, _ = grant_permission_path(
+        alt_input,
+        access="ro",
+        profile="research",
+        config_path=config_path,
+    )
+    assert prof_ro.permissions["research"].readable_roots == [canon_str]
+    assert prof_ro.permissions["research"].writable_roots == []
+    assert list_permission_paths(profile="research", config_path=config_path) == ([canon_str], [])
+
+    prof_rw2, _ = grant_permission_path(
+        alt_input,
+        access="rw",
+        profile="research",
+        config_path=config_path,
+    )
+    assert prof_rw2.permissions["research"].readable_roots == []
+    assert prof_rw2.permissions["research"].writable_roots == [canon_str]
+    assert list_permission_paths(profile="research", config_path=config_path) == ([], [canon_str])
+
+
+def test_l1_revoke_permission_path_rejects_unknown_profile(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.toml"
+    ext_dir = tmp_path / "ext"
+    other_dir = tmp_path / "other"
+    ext_dir.mkdir()
+    other_dir.mkdir()
+
+    # Unknown profile when config.toml does not exist yet -> ValueError.
+    with pytest.raises(ValueError, match="Unknown permission profile 'nonexistent'"):
+        revoke_permission_path(ext_dir, profile="nonexistent", config_path=config_path)
+
+    # Create a real custom profile, then test unknown profile vs existing profile with absent path.
+    grant_permission_path(ext_dir, access="ro", profile="known", config_path=config_path)
+
+    with pytest.raises(ValueError, match="Unknown permission profile 'nonexistent'"):
+        revoke_permission_path(ext_dir, profile="nonexistent", config_path=config_path)
+
+    # Existing profile where path is not present -> returns removed=False cleanly.
+    _cfg, removed, _canon = revoke_permission_path(
+        other_dir,
+        profile="known",
+        config_path=config_path,
+    )
+    assert removed is False
+
+
+def test_m1_default_permissions_readonly_survives_load_save_reload(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+
+    # Case 1: Hand-written config.toml with ONLY default_permissions = ":read-only".
+    home_builtin = tmp_path / "home_builtin"
+    home_builtin.mkdir()
+    (home_builtin / "config.toml").write_text(
+        'default_permissions = ":read-only"\n',
+        encoding="utf-8",
+    )
+
+    loaded = load_config(cwd=ws, home=home_builtin).config
+    assert loaded.default_permissions == ":read-only"
+    assert "sandbox_mode" not in loaded.model_fields_set
+    resolved = resolve_permission_profile(loaded, workspace_root=ws)
+    assert resolved.name == ":read-only"
+    assert resolved.writable_roots == []
+
+    # Roundtrip through save_user_config + load_config + resolve_permission_profile.
+    saved_path = save_user_config(loaded, home=home_builtin)
+    assert "sandbox_mode" not in saved_path.read_text(encoding="utf-8")
+
+    reloaded = load_config(cwd=ws, home=home_builtin).config
+    assert reloaded.default_permissions == ":read-only"
+    assert "sandbox_mode" not in reloaded.model_fields_set
+    resolved_after = resolve_permission_profile(reloaded, workspace_root=ws)
+    assert resolved_after.name == ":read-only"
+    assert resolved_after.writable_roots == []
+
+    # Even if a model_dump roundtrip marks default sandbox_mode="workspace-write" as set,
+    # save_user_config omits the incompatible sandbox_mode so reload still succeeds.
+    dumped_roundtrip = CodexConfig.model_validate(loaded.model_dump(mode="json"))
+    assert "sandbox_mode" in dumped_roundtrip.model_fields_set
+    saved_after_dump = save_user_config(dumped_roundtrip, home=home_builtin)
+    assert "sandbox_mode" not in saved_after_dump.read_text(encoding="utf-8")
+    reloaded_after_dump = load_config(cwd=ws, home=home_builtin).config
+    assert resolve_permission_profile(reloaded_after_dump, workspace_root=ws).writable_roots == []
+
+    # Case 2: Hand-written custom profile extending ":read-only".
+    home_custom = tmp_path / "home_custom"
+    home_custom.mkdir()
+    ext_docs = tmp_path / "docs_ro"
+    ext_docs.mkdir()
+    escaped_docs = str(ext_docs.resolve()).replace("\\", "\\\\")
+    (home_custom / "config.toml").write_text(
+        "\n".join(
+            [
+                'default_permissions = "docs_readonly"',
+                "",
+                "[permissions.docs_readonly]",
+                'extends = ":read-only"',
+                f'readable_roots = ["{escaped_docs}"]',
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    loaded_custom = load_config(cwd=ws, home=home_custom).config
+    assert loaded_custom.default_permissions == "docs_readonly"
+    assert "sandbox_mode" not in loaded_custom.model_fields_set
+    resolved_custom = resolve_permission_profile(loaded_custom, workspace_root=ws)
+    assert resolved_custom.name == "docs_readonly"
+    assert resolved_custom.writable_roots == []
+    assert resolved_custom.readable_roots == [str(ext_docs.resolve())]
+
+    saved_custom = save_user_config(loaded_custom, home=home_custom)
+    assert "sandbox_mode" not in saved_custom.read_text(encoding="utf-8")
+    reloaded_custom = load_config(cwd=ws, home=home_custom).config
+    resolved_custom_after = resolve_permission_profile(reloaded_custom, workspace_root=ws)
+    assert resolved_custom_after.name == "docs_readonly"
+    assert resolved_custom_after.writable_roots == []
+    assert resolved_custom_after.readable_roots == [str(ext_docs.resolve())]

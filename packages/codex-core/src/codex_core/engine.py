@@ -100,6 +100,7 @@ from codex_protocol import (
     McpToolCallItem,
     MentionInput,
     ModelQueueEntry,
+    PermissionProfile,
     PlanItem,
     ProtocolEvent,
     ReasoningEffort,
@@ -780,6 +781,7 @@ class CodexEngine:
         self._pending_steers: dict[tuple[str, str], list[list[InputItem]]] = {}
         self._idempotency: dict[tuple[str, str], Turn] = {}
         self._thread_turn_start_locks: dict[str, asyncio.Lock] = {}
+        self._pending_turn_threads: dict[str, int] = {}
         self._thread_messages: dict[str, list[dict[str, Any]]] = {}
         self._thread_last_usage: dict[str, tuple[int, int]] = {}
         self._thread_body_parts: dict[str, list[str]] = {}
@@ -924,6 +926,42 @@ class CodexEngine:
                 self._thread_open_task_id.clear()
                 self._thread_last_task_id.clear()
                 self._thread_open_task_prompt.clear()
+
+    def update_permission_roots(
+        self,
+        *,
+        sandbox_extra_readable_roots: list[str],
+        sandbox_extra_writable_roots: list[str],
+        permissions: dict[str, PermissionProfile] | None = None,
+    ) -> None:
+        """Update only permission roots/profiles without overriding per-thread security modes.
+
+        Preserves ``self._explicit_config`` (leaving it ``None`` when unset so per-CWD
+        config loading continues working) and retains each cached thread's own
+        ``sandbox_mode``, ``default_permissions``, ``execution_trust_mode``, ``model``,
+        ``provider``, and other non-root settings.
+        """
+        readable = list(sandbox_extra_readable_roots)
+        writable = list(sandbox_extra_writable_roots)
+
+        def _apply_roots(cfg: CodexConfig) -> CodexConfig:
+            update: dict[str, Any] = {
+                "sandbox_extra_readable_roots": list(readable),
+                "sandbox_extra_writable_roots": list(writable),
+            }
+            if permissions is not None:
+                update["permissions"] = {
+                    name: prof.model_copy(deep=True) for name, prof in permissions.items()
+                }
+            return cfg.model_copy(update=update, deep=True)
+
+        self._config = _apply_roots(self._config)
+        if self._explicit_config is not None:
+            self._explicit_config = _apply_roots(self._explicit_config)
+        for thread_id, thread_cfg in list(self._thread_configs.items()):
+            self._thread_configs[thread_id] = _apply_roots(thread_cfg)
+        self._tools.update_config(self._config)
+        self._visual_qa.update_config(self._config)
 
     def _current_effective_config(self) -> CodexConfig:
         """Resolve the active thread config if inside a turn, otherwise the engine config."""
@@ -1770,14 +1808,42 @@ class CodexEngine:
         self._thread_providers.pop(thread_id, None)
         self._thread_approval_policies.pop(thread_id, None)
         self._thread_emit_locks.pop(thread_id, None)
-        self._thread_turn_start_locks.pop(thread_id, None)
+        start_lock = self._thread_turn_start_locks.get(thread_id)
+        if start_lock is not None and not start_lock.locked():
+            self._thread_turn_start_locks.pop(thread_id, None)
         self._subagent_depths.pop(thread_id, None)
         for idem_key in [k for k in self._idempotency if k[0] == thread_id]:
             self._idempotency.pop(idem_key, None)
 
+    def _is_thread_protected_from_prune(self, thread_id: str) -> bool:
+        """Return True if ``thread_id`` has a turn starting, running, or pending interruption."""
+        if self._pending_turn_threads.get(thread_id, 0) > 0:
+            return True
+        for (tid, _turn_id), task in self._active_turns.items():
+            if tid == thread_id and not task.done():
+                return True
+        return any(tid == thread_id for tid, _turn_id in self._interrupt_pending_turns)
+
+    @contextlib.asynccontextmanager
+    async def _acquire_prune_thread_guard(self, thread_id: str) -> AsyncIterator[bool]:
+        """Acquire the per-thread turn-start lock and re-verify ``thread_id`` is safe to prune."""
+        if self._is_thread_protected_from_prune(thread_id):
+            yield False
+            return
+        existing_lock = self._thread_turn_start_locks.get(thread_id)
+        if existing_lock is not None and existing_lock.locked():
+            yield False
+            return
+        start_lock = self._thread_turn_start_locks.setdefault(thread_id, asyncio.Lock())
+        async with start_lock:
+            if self._is_thread_protected_from_prune(thread_id):
+                yield False
+                return
+            yield True
+
     async def delete_thread(self, thread_id: str) -> bool:
         """Delete a thread from rollout store, SQLite index, and in-memory caches."""
-        if self._has_active_turn_for_thread(thread_id):
+        if self._is_thread_protected_from_prune(thread_id):
             raise RuntimeError(f"Cannot delete thread '{thread_id}' while a turn is active")
 
         deleted_store = await self._store.delete_thread(thread_id)
@@ -1806,9 +1872,11 @@ class CodexEngine:
         effective_archived_only = (
             self._config.retention_archived_only if archived_only is None else archived_only
         )
-        active_ids = {
-            tid for (tid, _), task in self._active_turns.items() if not task.done()
-        } | {tid for tid, _ in self._interrupt_pending_turns}
+        active_ids = (
+            {tid for (tid, _), task in self._active_turns.items() if not task.done()}
+            | {tid for tid, _ in self._interrupt_pending_turns}
+            | {tid for tid, count in self._pending_turn_threads.items() if count > 0}
+        )
 
         report = await self._store.prune_sessions(
             retention_days=effective_days,
@@ -1816,6 +1884,7 @@ class CodexEngine:
             archived_only=effective_archived_only,
             active_thread_ids=active_ids,
             dry_run=dry_run,
+            acquire_thread_guard=self._acquire_prune_thread_guard,
         )
         if not dry_run and report.pruned_thread_ids:
             if self._index is not None:
@@ -2181,134 +2250,145 @@ class CodexEngine:
         on_event: EventCallback | None = None,
     ) -> tuple[Turn, asyncio.Task[Turn]]:
         """Start a turn in a background ``asyncio.Task`` and immediately return ``(turn, task)``."""
-        start_lock = self._thread_turn_start_locks.setdefault(thread_id, asyncio.Lock())
-        async with start_lock:
-            if idempotency_key is not None:
-                existing = self._idempotency.get((thread_id, idempotency_key))
-                if existing is None:
-                    reconstruct_fn = getattr(self._store, "reconstruct_idempotency_map", None)
-                    if callable(reconstruct_fn):
-                        recovered_map = await reconstruct_fn(thread_id)
-                        for rec_key, rec in recovered_map.items():
-                            cached_key = (thread_id, rec_key)
-                            if cached_key not in self._idempotency:
-                                self._idempotency[cached_key] = rec.to_turn()
-                        existing = self._idempotency.get((thread_id, idempotency_key))
-                if existing is not None:
-                    existing_key = (thread_id, existing.id)
-                    active_task = self._active_turns.get(existing_key)
-                    if active_task is not None and not active_task.done():
-                        if on_event is not None:
-                            subscribers = self._turn_event_subscribers.setdefault(existing_key, [])
-                            if on_event not in subscribers:
-                                subscribers.append(on_event)
-                        return existing, active_task
-                    return existing, asyncio.create_task(
-                        _return_existing_turn(existing),
-                        name=f"codex-turn-idempotent-{existing.id}",
-                    )
+        self._pending_turn_threads[thread_id] = self._pending_turn_threads.get(thread_id, 0) + 1
+        try:
+            start_lock = self._thread_turn_start_locks.setdefault(thread_id, asyncio.Lock())
+            async with start_lock:
+                if idempotency_key is not None:
+                    existing = self._idempotency.get((thread_id, idempotency_key))
+                    if existing is None:
+                        reconstruct_fn = getattr(self._store, "reconstruct_idempotency_map", None)
+                        if callable(reconstruct_fn):
+                            recovered_map = await reconstruct_fn(thread_id)
+                            for rec_key, rec in recovered_map.items():
+                                cached_key = (thread_id, rec_key)
+                                if cached_key not in self._idempotency:
+                                    self._idempotency[cached_key] = rec.to_turn()
+                            existing = self._idempotency.get((thread_id, idempotency_key))
+                    if existing is not None:
+                        existing_key = (thread_id, existing.id)
+                        active_task = self._active_turns.get(existing_key)
+                        if active_task is not None and not active_task.done():
+                            if on_event is not None:
+                                subscribers = self._turn_event_subscribers.setdefault(
+                                    existing_key, []
+                                )
+                                if on_event not in subscribers:
+                                    subscribers.append(on_event)
+                            return existing, active_task
+                        return existing, asyncio.create_task(
+                            _return_existing_turn(existing),
+                            name=f"codex-turn-idempotent-{existing.id}",
+                        )
 
-            thread = await self._store.get_thread(thread_id)
-            if thread is None:
-                raise KeyError(f"Thread not found: {thread_id}")
+                thread = await self._store.get_thread(thread_id)
+                if thread is None:
+                    raise KeyError(f"Thread not found: {thread_id}")
 
-            if self._has_active_turn_for_thread(thread_id):
-                if self.is_interrupt_pending(thread_id):
-                    raise RuntimeError(
-                        f"Thread '{thread_id}' already has an active turn (interruption pending)"
-                    )
-                raise RuntimeError(f"Thread '{thread_id}' already has an active turn")
+                if self._has_active_turn_for_thread(thread_id):
+                    if self.is_interrupt_pending(thread_id):
+                        raise RuntimeError(
+                            f"Thread '{thread_id}' already has an active turn "
+                            "(interruption pending)"
+                        )
+                    raise RuntimeError(f"Thread '{thread_id}' already has an active turn")
 
-            thread_updated = False
-            if provider is not None and provider != thread.provider:
-                thread.provider = provider
-                self._thread_providers.pop(thread_id, None)
-                thread_updated = True
-            if model is not None and model != thread.model:
-                thread.model = model
-                thread_updated = True
-            if reasoning_effort is not None and reasoning_effort != thread.reasoning_effort:
-                thread.reasoning_effort = reasoning_effort
-                thread_updated = True
-            if thread_updated:
-                await self._save_thread_and_sync_seq(thread)
-                if not thread.ephemeral:
-                    await self._sync_index(thread)
+                thread_updated = False
+                if provider is not None and provider != thread.provider:
+                    thread.provider = provider
+                    self._thread_providers.pop(thread_id, None)
+                    thread_updated = True
+                if model is not None and model != thread.model:
+                    thread.model = model
+                    thread_updated = True
+                if reasoning_effort is not None and reasoning_effort != thread.reasoning_effort:
+                    thread.reasoning_effort = reasoning_effort
+                    thread_updated = True
+                if thread_updated:
+                    await self._save_thread_and_sync_seq(thread)
+                    if not thread.ephemeral:
+                        await self._sync_index(thread)
 
-            if approval_policy is not None:
-                self._thread_approval_policies[thread_id] = approval_policy
+                if approval_policy is not None:
+                    self._thread_approval_policies[thread_id] = approval_policy
 
-            await self._ensure_open_task_state(thread_id)
-            rendered_input = _render_inputs(inputs)
-            is_empty_resume = _is_empty_resume_inputs(inputs, rendered_input)
-            norm_input = _normalize_prompt_key(rendered_input)
-            open_task_id = self._thread_open_task_id.get(thread_id)
-            last_task_id = self._thread_last_task_id.get(thread_id)
-            open_prompt = self._thread_open_task_prompt.get(thread_id)
+                await self._ensure_open_task_state(thread_id)
+                rendered_input = _render_inputs(inputs)
+                is_empty_resume = _is_empty_resume_inputs(inputs, rendered_input)
+                norm_input = _normalize_prompt_key(rendered_input)
+                open_task_id = self._thread_open_task_id.get(thread_id)
+                last_task_id = self._thread_last_task_id.get(thread_id)
+                open_prompt = self._thread_open_task_prompt.get(thread_id)
 
-            turn = Turn(
-                thread_id=thread_id,
-                workflow_id=workflow_id,
-                phase=phase,
-                idempotency_key=idempotency_key,
-                mode=mode,
-                status=TurnStatus.RUNNING,
-            )
-            if is_empty_resume and (open_task_id or last_task_id):
-                turn.task_id = open_task_id or last_task_id
-                turn.is_continuation = True
-            elif open_task_id is not None and (
-                _is_continuation_text(rendered_input)
-                or (open_prompt is not None and norm_input == open_prompt)
-            ):
-                turn.task_id = open_task_id
-                turn.is_continuation = True
-            else:
-                turn.task_id = turn.id
-                turn.is_continuation = False
-                if norm_input:
-                    self._thread_open_task_prompt[thread_id] = norm_input
+                turn = Turn(
+                    thread_id=thread_id,
+                    workflow_id=workflow_id,
+                    phase=phase,
+                    idempotency_key=idempotency_key,
+                    mode=mode,
+                    status=TurnStatus.RUNNING,
+                )
+                if is_empty_resume and (open_task_id or last_task_id):
+                    turn.task_id = open_task_id or last_task_id
+                    turn.is_continuation = True
+                elif open_task_id is not None and (
+                    _is_continuation_text(rendered_input)
+                    or (open_prompt is not None and norm_input == open_prompt)
+                ):
+                    turn.task_id = open_task_id
+                    turn.is_continuation = True
                 else:
-                    self._thread_open_task_prompt.pop(thread_id, None)
+                    turn.task_id = turn.id
+                    turn.is_continuation = False
+                    if norm_input:
+                        self._thread_open_task_prompt[thread_id] = norm_input
+                    else:
+                        self._thread_open_task_prompt.pop(thread_id, None)
 
-            self._thread_open_task_id[thread_id] = turn.task_id or turn.id
-            self._thread_last_task_id[thread_id] = turn.task_id or turn.id
+                self._thread_open_task_id[thread_id] = turn.task_id or turn.id
+                self._thread_last_task_id[thread_id] = turn.task_id or turn.id
 
-            if idempotency_key is not None:
-                self._idempotency[(thread_id, idempotency_key)] = turn
+                if idempotency_key is not None:
+                    self._idempotency[(thread_id, idempotency_key)] = turn
 
-            await self._store.save_turn(turn)
-            key = (thread_id, turn.id)
-            turn_subscribers: list[EventCallback] = [on_event] if on_event is not None else []
-            self._turn_event_subscribers[key] = turn_subscribers
+                await self._store.save_turn(turn)
+                key = (thread_id, turn.id)
+                turn_subscribers: list[EventCallback] = [on_event] if on_event is not None else []
+                self._turn_event_subscribers[key] = turn_subscribers
 
-            async def _dispatch_turn_event(ev: ProtocolEvent) -> None:
-                callbacks = list(self._turn_event_subscribers.get(key, ()))
-                if callbacks:
-                    for cb in callbacks:
-                        await cb(ev)
-                elif not thread.ephemeral and self._global_event_listener is not None:
-                    await self._global_event_listener(ev)
+                async def _dispatch_turn_event(ev: ProtocolEvent) -> None:
+                    callbacks = list(self._turn_event_subscribers.get(key, ()))
+                    if callbacks:
+                        for cb in callbacks:
+                            await cb(ev)
+                    elif not thread.ephemeral and self._global_event_listener is not None:
+                        await self._global_event_listener(ev)
 
-            fanout_callback: EventCallback = _dispatch_turn_event
-            self._active_turn_meta[key] = (thread, turn, fanout_callback)
-            task = asyncio.create_task(
-                self._execute_turn(
-                    thread=thread,
-                    turn=turn,
-                    inputs=list(inputs),
-                    reasoning_effort=reasoning_effort,
-                    approval_policy=approval_policy,
-                    output_schema=output_schema,
-                    goal_verify_command=goal_verify_command,
-                    max_goal_rounds=max_goal_rounds,
-                    workflow_config=workflow_config,
-                    on_event=fanout_callback,
-                ),
-                name=f"codex-turn-{turn.id}",
-            )
-            self._active_turns[key] = task
-            return turn, task
+                fanout_callback: EventCallback = _dispatch_turn_event
+                self._active_turn_meta[key] = (thread, turn, fanout_callback)
+                task = asyncio.create_task(
+                    self._execute_turn(
+                        thread=thread,
+                        turn=turn,
+                        inputs=list(inputs),
+                        reasoning_effort=reasoning_effort,
+                        approval_policy=approval_policy,
+                        output_schema=output_schema,
+                        goal_verify_command=goal_verify_command,
+                        max_goal_rounds=max_goal_rounds,
+                        workflow_config=workflow_config,
+                        on_event=fanout_callback,
+                    ),
+                    name=f"codex-turn-{turn.id}",
+                )
+                self._active_turns[key] = task
+                return turn, task
+        finally:
+            remaining = self._pending_turn_threads.get(thread_id, 0) - 1
+            if remaining > 0:
+                self._pending_turn_threads[thread_id] = remaining
+            else:
+                self._pending_turn_threads.pop(thread_id, None)
 
     async def run_turn(
         self,

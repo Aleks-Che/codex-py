@@ -97,7 +97,13 @@ enum CliCommand {
     Help,
     Probe,
     DeriveSid(String),
+    RecoverAclJournal,
     InternalNetProbe(String),
+    InternalPipeProxyShim {
+        pipe_path: String,
+        program: String,
+        args: Vec<String>,
+    },
     Run(Box<RunConfig>),
 }
 
@@ -184,20 +190,22 @@ fn usage_text() -> &'static str {
      USAGE:\n\
        codex-win-sandbox --probe\n\
        codex-win-sandbox --derive-sid <profile-name>\n\
+       codex-win-sandbox --recover-acl-journal\n\
        codex-win-sandbox --cwd <dir> --mode <read-only|workspace-write> [OPTIONS] -- <program> [args...]\n\
      \n\
      OPTIONS:\n\
        --probe                     Run live Win32 + AppContainer negative self-probe and print JSON report\n\
        --derive-sid <name>         Derive and print the AppContainer SID string (S-1-15-2-...) for <name>\n\
+       --recover-acl-journal       Recover stale DACLs and profiles from crashed sandbox runs and print JSON summary\n\
        --cwd <dir>                 Working directory for the child process\n\
        --mode <mode>               Sandbox mode: read-only | workspace-write\n\
        --readable-root <dir>       Explicit directory granted read+execute (repeatable)\n\
        --writable-root <dir>       Explicit directory granted read+write+execute+delete (repeatable)\n\
-       --read-only-path <path>     Protected subpath denied write+delete inside writable roots (repeatable)\n\
+       --read-only-path <path>     Protected subpath denied write+delete inside granted roots (repeatable)\n\
        --deny-path <path>          Denied subpath blocked from read+write+delete (repeatable)\n\
        --network <off|proxy-pipe>  Network mode (default: off; both grant zero AppContainer net capabilities)\n\
        --proxy-pipe <pipe_path>    Host-side Named Pipe path when using --network proxy-pipe\n\
-       --profile-name <name>       Explicit AppContainer profile moniker (optional; ephemeral per-run by default)\n\
+       --profile-name <name>       Explicit AppContainer profile moniker (optional; newly created profiles are cleaned up on exit)\n\
        --timeout-ms <ms>           Optional wall-clock timeout in milliseconds\n\
        --max-processes <N>         Optional Job Object active process limit\n\
        --max-memory-mb <MB>        Optional Job Object memory limit in MiB\n\
@@ -213,14 +221,16 @@ where
     let items: Vec<String> = args.into_iter().map(Into::into).collect();
     if items.is_empty() {
         return Err(
-            "missing arguments; pass --probe, --derive-sid <name>, --help, or --cwd ... -- <program>"
+            "missing arguments; pass --probe, --derive-sid <name>, --recover-acl-journal, --help, or --cwd ... -- <program>"
                 .into(),
         );
     }
 
     let mut probe = false;
     let mut derive_sid: Option<String> = None;
+    let mut recover_acl_journal = false;
     let mut internal_net_probe: Option<String> = None;
+    let mut internal_pipe_proxy_shim: Option<String> = None;
 
     let mut cwd: Option<PathBuf> = None;
     let mut mode: Option<SandboxMode> = None;
@@ -255,11 +265,25 @@ where
                 derive_sid = Some(val.clone());
                 idx += 2;
             }
+            "--recover-acl-journal" => {
+                recover_acl_journal = true;
+                idx += 1;
+            }
             "--internal-net-probe" => {
                 let val = items
                     .get(idx + 1)
                     .ok_or_else(|| "missing value for --internal-net-probe".to_string())?;
                 internal_net_probe = Some(val.clone());
+                idx += 2;
+            }
+            "--internal-pipe-proxy-shim" => {
+                let val = items
+                    .get(idx + 1)
+                    .ok_or_else(|| "missing value for --internal-pipe-proxy-shim".to_string())?;
+                if val.trim().is_empty() {
+                    return Err("--internal-pipe-proxy-shim must not be empty".into());
+                }
+                internal_pipe_proxy_shim = Some(val.clone());
                 idx += 2;
             }
             "--allow-fallback" => {
@@ -382,7 +406,7 @@ where
         }
     }
 
-    let has_run_flags = cwd.is_some()
+    let has_run_only_flags = cwd.is_some()
         || mode.is_some()
         || timeout_ms.is_some()
         || allow_fallback
@@ -394,16 +418,20 @@ where
         || proxy_pipe.is_some()
         || profile_name.is_some()
         || max_processes.is_some()
-        || max_memory_mb.is_some()
-        || command_start.is_some();
+        || max_memory_mb.is_some();
+
+    let has_run_flags = has_run_only_flags || command_start.is_some();
 
     let standalone_count = usize::from(probe)
         + usize::from(derive_sid.is_some())
-        + usize::from(internal_net_probe.is_some());
+        + usize::from(recover_acl_journal)
+        + usize::from(internal_net_probe.is_some())
+        + usize::from(internal_pipe_proxy_shim.is_some());
 
     if standalone_count > 1 {
         return Err(
-            "--probe, --derive-sid, and --internal-net-probe are mutually exclusive".into(),
+            "--probe, --derive-sid, --recover-acl-journal, --internal-net-probe, and --internal-pipe-proxy-shim are mutually exclusive"
+                .into(),
         );
     }
 
@@ -421,11 +449,36 @@ where
         return Ok(CliCommand::DeriveSid(name));
     }
 
+    if recover_acl_journal {
+        if has_run_flags {
+            return Err("--recover-acl-journal cannot be combined with execution flags".into());
+        }
+        return Ok(CliCommand::RecoverAclJournal);
+    }
+
     if let Some(addr) = internal_net_probe {
         if has_run_flags {
             return Err("--internal-net-probe cannot be combined with execution flags".into());
         }
         return Ok(CliCommand::InternalNetProbe(addr));
+    }
+
+    if let Some(pipe_path) = internal_pipe_proxy_shim {
+        if has_run_only_flags {
+            return Err(
+                "--internal-pipe-proxy-shim cannot be combined with sandbox setup flags".into(),
+            );
+        }
+        let start = command_start
+            .ok_or_else(|| "missing '-- <program> [args...]' after --internal-pipe-proxy-shim".to_string())?;
+        if start >= items.len() {
+            return Err("missing <program> after '--' for --internal-pipe-proxy-shim".into());
+        }
+        return Ok(CliCommand::InternalPipeProxyShim {
+            pipe_path,
+            program: items[start].clone(),
+            args: items[start + 1..].to_vec(),
+        });
     }
 
     let effective_network = network.unwrap_or(NetworkMode::Off);
@@ -462,6 +515,313 @@ where
         program,
         args: cmd_args,
     })))
+}
+
+mod mini_json {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) enum Value {
+        Null,
+        Bool(bool),
+        U64(u64),
+        Str(String),
+        Array(Vec<Value>),
+        Object(Vec<(String, Value)>),
+    }
+
+    impl Value {
+        pub(crate) fn as_obj(&self) -> Option<&[(String, Value)]> {
+            match self {
+                Self::Object(pairs) => Some(pairs),
+                _ => None,
+            }
+        }
+
+        pub(crate) fn get(&self, key: &str) -> Option<&Value> {
+            self.as_obj()?
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v)
+        }
+
+        pub(crate) fn as_str(&self) -> Option<&str> {
+            match self {
+                Self::Str(s) => Some(s),
+                _ => None,
+            }
+        }
+
+        pub(crate) fn as_bool(&self) -> Option<bool> {
+            match self {
+                Self::Bool(b) => Some(*b),
+                _ => None,
+            }
+        }
+
+        pub(crate) fn as_u64(&self) -> Option<u64> {
+            match self {
+                Self::U64(n) => Some(*n),
+                _ => None,
+            }
+        }
+
+        pub(crate) fn as_array(&self) -> Option<&[Value]> {
+            match self {
+                Self::Array(items) => Some(items),
+                _ => None,
+            }
+        }
+    }
+
+    struct Parser<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+
+    impl<'a> Parser<'a> {
+        fn new(input: &'a str) -> Self {
+            Self {
+                bytes: input.as_bytes(),
+                pos: 0,
+            }
+        }
+
+        fn skip_ws(&mut self) {
+            while self.pos < self.bytes.len()
+                && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+            {
+                self.pos += 1;
+            }
+        }
+
+        fn peek(&self) -> Option<u8> {
+            self.bytes.get(self.pos).copied()
+        }
+
+        fn next_byte(&mut self) -> Option<u8> {
+            let b = self.peek()?;
+            self.pos += 1;
+            Some(b)
+        }
+
+        fn expect_bytes(&mut self, lit: &[u8]) -> Result<(), String> {
+            if self.bytes[self.pos..].starts_with(lit) {
+                self.pos += lit.len();
+                Ok(())
+            } else {
+                Err(format!("unexpected JSON token at byte {}", self.pos))
+            }
+        }
+
+        fn parse_value(&mut self) -> Result<Value, String> {
+            self.skip_ws();
+            match self.peek() {
+                Some(b'{') => self.parse_object(),
+                Some(b'[') => self.parse_array(),
+                Some(b'"') => self.parse_string().map(Value::Str),
+                Some(b't') => {
+                    self.expect_bytes(b"true")?;
+                    Ok(Value::Bool(true))
+                }
+                Some(b'f') => {
+                    self.expect_bytes(b"false")?;
+                    Ok(Value::Bool(false))
+                }
+                Some(b'n') => {
+                    self.expect_bytes(b"null")?;
+                    Ok(Value::Null)
+                }
+                Some(b'0'..=b'9') => self.parse_u64().map(Value::U64),
+                Some(other) => Err(format!(
+                    "unexpected JSON byte '{}' at offset {}",
+                    other as char, self.pos
+                )),
+                None => Err("unexpected end of JSON input".into()),
+            }
+        }
+
+        fn parse_u64(&mut self) -> Result<u64, String> {
+            let start = self.pos;
+            while let Some(b'0'..=b'9') = self.peek() {
+                self.pos += 1;
+            }
+            let slice = std::str::from_utf8(&self.bytes[start..self.pos])
+                .map_err(|_| "invalid UTF-8 in number".to_string())?;
+            slice
+                .parse::<u64>()
+                .map_err(|e| format!("invalid integer '{slice}': {e}"))
+        }
+
+        fn parse_hex4(&mut self) -> Result<u16, String> {
+            if self.pos + 4 > self.bytes.len() {
+                return Err("truncated \\uXXXX escape in JSON string".into());
+            }
+            let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+                .map_err(|_| "invalid UTF-8 in \\uXXXX escape".to_string())?;
+            self.pos += 4;
+            u16::from_str_radix(hex, 16)
+                .map_err(|_| format!("invalid hex escape \\u{hex}"))
+        }
+
+        fn parse_string(&mut self) -> Result<String, String> {
+            if self.next_byte() != Some(b'"') {
+                return Err(format!("expected '\"' at offset {}", self.pos));
+            }
+            let mut out = String::new();
+            while self.pos < self.bytes.len() {
+                let b = self.bytes[self.pos];
+                if b == b'"' {
+                    self.pos += 1;
+                    return Ok(out);
+                }
+                if b == b'\\' {
+                    self.pos += 1;
+                    let esc = self
+                        .next_byte()
+                        .ok_or_else(|| "unterminated escape in JSON string".to_string())?;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let code = self.parse_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                // UTF-16 surrogate pair
+                                self.expect_bytes(b"\\u")?;
+                                let low = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err("invalid UTF-16 low surrogate in JSON".into());
+                                }
+                                let combined = 0x10000
+                                    + (((u32::from(code) - 0xD800) << 10)
+                                        | (u32::from(low) - 0xDC00));
+                                let ch = char::from_u32(combined)
+                                    .ok_or_else(|| "invalid Unicode scalar value".to_string())?;
+                                out.push(ch);
+                            } else {
+                                let ch = char::from_u32(u32::from(code))
+                                    .ok_or_else(|| "invalid Unicode scalar value".to_string())?;
+                                out.push(ch);
+                            }
+                        }
+                        other => {
+                            return Err(format!("invalid JSON escape '\\{}'", other as char));
+                        }
+                    }
+                    continue;
+                }
+                // Decode one UTF-8 character directly from the remaining slice.
+                let rest = std::str::from_utf8(&self.bytes[self.pos..])
+                    .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
+                let ch = rest
+                    .chars()
+                    .next()
+                    .ok_or_else(|| "unterminated JSON string".to_string())?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+            Err("unterminated JSON string".into())
+        }
+
+        fn parse_array(&mut self) -> Result<Value, String> {
+            if self.next_byte() != Some(b'[') {
+                return Err("expected '['".into());
+            }
+            let mut items = Vec::new();
+            self.skip_ws();
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return Ok(Value::Array(items));
+            }
+            loop {
+                items.push(self.parse_value()?);
+                self.skip_ws();
+                match self.next_byte() {
+                    Some(b',') => continue,
+                    Some(b']') => return Ok(Value::Array(items)),
+                    _ => return Err(format!("expected ',' or ']' at offset {}", self.pos)),
+                }
+            }
+        }
+
+        fn parse_object(&mut self) -> Result<Value, String> {
+            if self.next_byte() != Some(b'{') {
+                return Err("expected '{'".into());
+            }
+            let mut pairs = Vec::new();
+            self.skip_ws();
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                return Ok(Value::Object(pairs));
+            }
+            loop {
+                self.skip_ws();
+                let key = self.parse_string()?;
+                self.skip_ws();
+                if self.next_byte() != Some(b':') {
+                    return Err(format!("expected ':' at offset {}", self.pos));
+                }
+                let val = self.parse_value()?;
+                pairs.push((key, val));
+                self.skip_ws();
+                match self.next_byte() {
+                    Some(b',') => continue,
+                    Some(b'}') => return Ok(Value::Object(pairs)),
+                    _ => return Err(format!("expected ',' or '}}' at offset {}", self.pos)),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn parse(input: &str) -> Result<Value, String> {
+        let mut p = Parser::new(input);
+        let val = p.parse_value()?;
+        p.skip_ws();
+        if p.pos != p.bytes.len() {
+            return Err(format!("trailing garbage in JSON at offset {}", p.pos));
+        }
+        Ok(val)
+    }
+}
+
+fn encode_u32_words_hex(words: &[u32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(words.len() * 8);
+    for &w in words {
+        for byte in w.to_le_bytes() {
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+fn decode_u32_words_hex(hex: &str) -> Result<Vec<u32>, String> {
+    if !hex.len().is_multiple_of(8) {
+        return Err("ACL hex length must be a multiple of 8 characters (4-byte DWORDs)".into());
+    }
+    let bytes = hex.as_bytes();
+    let mut words = Vec::with_capacity(bytes.len() / 8);
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let mut word_bytes = [0u8; 4];
+        for slot in &mut word_bytes {
+            let hi = (bytes[idx] as char)
+                .to_digit(16)
+                .ok_or_else(|| "invalid hex digit in ACL snapshot".to_string())?;
+            let lo = (bytes[idx + 1] as char)
+                .to_digit(16)
+                .ok_or_else(|| "invalid hex digit in ACL snapshot".to_string())?;
+            *slot = ((hi << 4) | lo) as u8;
+            idx += 2;
+        }
+        words.push(u32::from_le_bytes(word_bytes));
+    }
+    Ok(words)
 }
 
 /// Quote a single Windows command-line argument according to Microsoft C runtime
@@ -555,7 +915,8 @@ fn build_windows_command_line(program: &str, args: &[String]) -> String {
 #[allow(clippy::upper_case_acronyms, non_camel_case_types)]
 mod win32 {
     use super::{
-        build_windows_command_line, format_json_error, ProbeReport, RunConfig, SandboxMode,
+        build_windows_command_line, decode_u32_words_hex, encode_u32_words_hex, format_json_error,
+        json_escape, mini_json, NetworkMode, ProbeReport, RunConfig, SandboxMode,
         INTERNAL_NET_PROBE_BLOCKED_EXIT,
     };
     use core::ffi::c_void;
@@ -563,16 +924,17 @@ mod win32 {
     use std::env;
     use std::ffi::{OsStr, OsString};
     use std::fs;
+    use std::io::{Read, Write};
     use std::marker::PhantomData;
     use std::mem::{size_of, zeroed};
-    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
     use std::os::windows::ffi::OsStrExt;
-    use std::path::{Path, PathBuf};
+    use std::path::{Component, Path, PathBuf};
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::thread;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     type HANDLE = *mut c_void;
     type HMODULE = *mut c_void;
@@ -635,6 +997,36 @@ mod win32 {
     const FILE_SHARE_READ: DWORD = 0x0000_0001;
     const FILE_SHARE_WRITE: DWORD = 0x0000_0002;
     const OPEN_EXISTING: DWORD = 3;
+    const FILE_FLAG_OVERLAPPED: DWORD = 0x4000_0000;
+    const MOVEFILE_REPLACE_EXISTING: DWORD = 0x0000_0001;
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
+    const STILL_ACTIVE: DWORD = 259;
+    const ERROR_ACCESS_DENIED: DWORD = 5;
+    const ERROR_BROKEN_PIPE: DWORD = 109;
+    const ERROR_PIPE_BUSY: DWORD = 231;
+    const ERROR_NO_DATA: DWORD = 232;
+    const ERROR_PIPE_NOT_CONNECTED: DWORD = 233;
+    const ERROR_OPERATION_ABORTED: DWORD = 995;
+    const ERROR_IO_PENDING: DWORD = 997;
+
+    const CTRL_C_EVENT: DWORD = 0;
+    const CTRL_BREAK_EVENT: DWORD = 1;
+    const CTRL_CLOSE_EVENT: DWORD = 2;
+    const EXIT_CODE_CTRL_C: i32 = 130;
+
+    #[cfg(test)]
+    const PIPE_ACCESS_DUPLEX: DWORD = 0x0000_0003;
+    #[cfg(test)]
+    const PIPE_TYPE_BYTE: DWORD = 0x0000_0000;
+    #[cfg(test)]
+    const PIPE_READMODE_BYTE: DWORD = 0x0000_0000;
+    #[cfg(test)]
+    const PIPE_WAIT: DWORD = 0x0000_0000;
+    #[cfg(test)]
+    const ERROR_PIPE_CONNECTED: DWORD = 535;
+    #[cfg(test)]
+    const SDDL_REVISION_1: DWORD = 1;
 
     const INFINITE: DWORD = 0xFFFF_FFFF;
     const WAIT_OBJECT_0: DWORD = 0x0000_0000;
@@ -824,6 +1216,17 @@ mod win32 {
         sid_start: DWORD,
     }
 
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: DWORD,
+        offset_high: DWORD,
+        h_event: HANDLE,
+    }
+
+    type HandlerRoutine = unsafe extern "system" fn(ctrl_type: DWORD) -> BOOL;
+
     type CreateAppContainerProfileFn = unsafe extern "system" fn(
         psz_app_container_name: LPCWSTR,
         psz_display_name: LPCWSTR,
@@ -846,7 +1249,64 @@ mod win32 {
         fn GetLastError() -> DWORD;
         fn CloseHandle(h_object: HANDLE) -> BOOL;
         fn GetCurrentProcess() -> HANDLE;
+        fn OpenProcess(
+            dw_desired_access: DWORD,
+            b_inherit_handle: BOOL,
+            dw_process_id: DWORD,
+        ) -> HANDLE;
         fn LocalFree(h_mem: HLOCAL) -> HLOCAL;
+        fn SetConsoleCtrlHandler(handler_routine: Option<HandlerRoutine>, add: BOOL) -> BOOL;
+        fn MoveFileExW(
+            lp_existing_file_name: LPCWSTR,
+            lp_new_file_name: LPCWSTR,
+            dw_flags: DWORD,
+        ) -> BOOL;
+
+        fn CreateEventW(
+            lp_event_attributes: *mut SecurityAttributes,
+            b_manual_reset: BOOL,
+            b_initial_state: BOOL,
+            lp_name: LPCWSTR,
+        ) -> HANDLE;
+        fn ResetEvent(h_event: HANDLE) -> BOOL;
+        fn ReadFile(
+            h_file: HANDLE,
+            lp_buffer: LPVOID,
+            n_number_of_bytes_to_read: DWORD,
+            lp_number_of_bytes_read: *mut DWORD,
+            lp_overlapped: *mut Overlapped,
+        ) -> BOOL;
+        fn WriteFile(
+            h_file: HANDLE,
+            lp_buffer: LPCVOID,
+            n_number_of_bytes_to_write: DWORD,
+            lp_number_of_bytes_written: *mut DWORD,
+            lp_overlapped: *mut Overlapped,
+        ) -> BOOL;
+        fn GetOverlappedResult(
+            h_file: HANDLE,
+            lp_overlapped: *mut Overlapped,
+            lp_number_of_bytes_transferred: *mut DWORD,
+            b_wait: BOOL,
+        ) -> BOOL;
+        fn CancelIoEx(h_file: HANDLE, lp_overlapped: *mut Overlapped) -> BOOL;
+        fn WaitNamedPipeW(lp_named_pipe_name: LPCWSTR, n_time_out: DWORD) -> BOOL;
+
+        #[cfg(test)]
+        fn CreateNamedPipeW(
+            lp_name: LPCWSTR,
+            dw_open_mode: DWORD,
+            dw_pipe_mode: DWORD,
+            n_max_instances: DWORD,
+            n_out_buffer_size: DWORD,
+            n_in_buffer_size: DWORD,
+            n_default_time_out: DWORD,
+            lp_security_attributes: *mut SecurityAttributes,
+        ) -> HANDLE;
+        #[cfg(test)]
+        fn ConnectNamedPipe(h_named_pipe: HANDLE, lp_overlapped: *mut Overlapped) -> BOOL;
+        #[cfg(test)]
+        fn FlushFileBuffers(h_file: HANDLE) -> BOOL;
 
         fn CreateJobObjectW(lp_job_attributes: LPVOID, lp_name: LPCWSTR) -> HANDLE;
         fn SetInformationJobObject(
@@ -940,6 +1400,14 @@ mod win32 {
         ) -> BOOL;
         fn FreeSid(p_sid: PSID) -> LPVOID;
         fn ConvertSidToStringSidW(sid: PSID, string_sid: *mut LPWSTR) -> BOOL;
+        fn ConvertStringSidToSidW(string_sid: LPCWSTR, sid: *mut PSID) -> BOOL;
+        #[cfg(test)]
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: LPCWSTR,
+            string_sd_revision: DWORD,
+            security_descriptor: *mut PSECURITY_DESCRIPTOR,
+            security_descriptor_size: *mut DWORD,
+        ) -> BOOL;
         fn GetNamedSecurityInfoW(
             p_object_name: LPCWSTR,
             object_type: i32,
@@ -1009,6 +1477,22 @@ mod win32 {
             unsafe {
                 let _ = CloseHandle(self.0);
             }
+        }
+    }
+
+    // SAFETY: Win32 kernel HANDLEs (such as overlapped Named Pipe handles) are thread-safe
+    // to share across threads when used with separate OVERLAPPED structures and events.
+    struct SharedHandle(SafeHandle);
+    unsafe impl Send for SharedHandle {}
+    unsafe impl Sync for SharedHandle {}
+
+    impl SharedHandle {
+        fn new(handle: SafeHandle) -> Self {
+            Self(handle)
+        }
+
+        fn raw(&self) -> HANDLE {
+            self.0.raw()
         }
     }
 
@@ -1192,19 +1676,28 @@ mod win32 {
         }
     }
 
-    struct AppContainerProfile {
+    static ACL_OP_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
+
+    fn acl_op_lock() -> std::sync::MutexGuard<'static, ()> {
+        ACL_OP_MUTEX
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) struct AppContainerProfile {
         api: UserEnvApi,
         name: String,
         sid: SafeSid,
-        ephemeral: bool,
+        created_by_us: bool,
     }
 
     impl AppContainerProfile {
-        fn create_or_open(explicit_name: Option<&str>) -> Result<Self, String> {
+        pub(crate) fn create_or_open(explicit_name: Option<&str>) -> Result<Self, String> {
             let api = UserEnvApi::load()?;
-            let (name, ephemeral) = match explicit_name {
-                Some(n) => (n.to_string(), false),
-                None => (next_ephemeral_profile_name(), true),
+            let name = match explicit_name {
+                Some(n) => n.to_string(),
+                None => next_ephemeral_profile_name(),
             };
 
             let name_w = to_wide_null(&name);
@@ -1223,11 +1716,12 @@ mod win32 {
                 )
             };
 
-            let sid = if hr == 0 {
-                SafeSid::from_raw(raw_sid)
-                    .ok_or_else(|| "CreateAppContainerProfile returned null SID".to_string())?
+            let (sid, created_by_us) = if hr == 0 {
+                let s = SafeSid::from_raw(raw_sid)
+                    .ok_or_else(|| "CreateAppContainerProfile returned null SID".to_string())?;
+                (s, true)
             } else if hr == HRESULT_ERROR_ALREADY_EXISTS {
-                api.derive_sid(&name)?
+                (api.derive_sid(&name)?, false)
             } else {
                 return Err(format!(
                     "CreateAppContainerProfile('{name}') failed with HRESULT 0x{:08x}",
@@ -1239,8 +1733,16 @@ mod win32 {
                 api,
                 name,
                 sid,
-                ephemeral,
+                created_by_us,
             })
+        }
+
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        pub(crate) fn created_by_us(&self) -> bool {
+            self.created_by_us
         }
 
         fn sid(&self) -> PSID {
@@ -1250,13 +1752,419 @@ mod win32 {
 
     impl Drop for AppContainerProfile {
         fn drop(&mut self) {
-            if self.ephemeral {
+            if self.created_by_us {
                 let name_w = to_wide_null(&self.name);
                 unsafe {
                     let _ = (self.api.delete_profile)(name_w.as_ptr());
                 }
             }
         }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct JournalProtectedPath {
+        pub(crate) path: PathBuf,
+        pub(crate) was_protected: bool,
+        pub(crate) restore_acl_hex: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct AclJournalEntry {
+        pub(crate) pid: u32,
+        pub(crate) sid: String,
+        pub(crate) profile_name: String,
+        pub(crate) created_by_us: bool,
+        pub(crate) granted_roots: Vec<PathBuf>,
+        pub(crate) protected_paths: Vec<JournalProtectedPath>,
+    }
+
+    impl AclJournalEntry {
+        pub(crate) fn to_json(&self) -> String {
+            let roots_json = self
+                .granted_roots
+                .iter()
+                .map(|p| format!("\"{}\"", json_escape(&p.to_string_lossy())))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let protected_json = self
+                .protected_paths
+                .iter()
+                .map(|pp| match &pp.restore_acl_hex {
+                    Some(hex) => format!(
+                        "{{\"path\": \"{}\", \"was_protected\": {}, \"restore_acl_hex\": \"{}\"}}",
+                        json_escape(&pp.path.to_string_lossy()),
+                        pp.was_protected,
+                        json_escape(hex),
+                    ),
+                    None => format!(
+                        "{{\"path\": \"{}\", \"was_protected\": {}}}",
+                        json_escape(&pp.path.to_string_lossy()),
+                        pp.was_protected,
+                    ),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "{{\"pid\": {}, \"sid\": \"{}\", \"profile_name\": \"{}\", \"created_by_us\": {}, \"granted_roots\": [{}], \"protected_paths\": [{}]}}",
+                self.pid,
+                json_escape(&self.sid),
+                json_escape(&self.profile_name),
+                self.created_by_us,
+                roots_json,
+                protected_json,
+            )
+        }
+
+        pub(crate) fn from_json(input: &str) -> Result<Self, String> {
+            let root = mini_json::parse(input)?;
+            let pid_u64 = root
+                .get("pid")
+                .and_then(mini_json::Value::as_u64)
+                .ok_or_else(|| "ACL journal missing numeric 'pid'".to_string())?;
+            let pid = u32::try_from(pid_u64)
+                .map_err(|_| format!("ACL journal 'pid' {pid_u64} out of u32 range"))?;
+            let sid = root
+                .get("sid")
+                .and_then(mini_json::Value::as_str)
+                .ok_or_else(|| "ACL journal missing string 'sid'".to_string())?
+                .to_string();
+            let profile_name = root
+                .get("profile_name")
+                .and_then(mini_json::Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let created_by_us = root
+                .get("created_by_us")
+                .and_then(mini_json::Value::as_bool)
+                .unwrap_or(false);
+
+            let mut granted_roots = Vec::new();
+            if let Some(arr) = root.get("granted_roots").and_then(mini_json::Value::as_array) {
+                for item in arr {
+                    let s = item
+                        .as_str()
+                        .ok_or_else(|| "ACL journal 'granted_roots' item must be string".to_string())?;
+                    granted_roots.push(PathBuf::from(s));
+                }
+            }
+
+            let mut protected_paths = Vec::new();
+            if let Some(arr) = root
+                .get("protected_paths")
+                .and_then(mini_json::Value::as_array)
+            {
+                for item in arr {
+                    let path_s = item
+                        .get("path")
+                        .and_then(mini_json::Value::as_str)
+                        .ok_or_else(|| "ACL journal protected_paths item missing 'path'".to_string())?;
+                    let was_protected = item
+                        .get("was_protected")
+                        .and_then(mini_json::Value::as_bool)
+                        .ok_or_else(|| {
+                            "ACL journal protected_paths item missing 'was_protected'".to_string()
+                        })?;
+                    let restore_acl_hex = item
+                        .get("restore_acl_hex")
+                        .and_then(mini_json::Value::as_str)
+                        .map(ToString::to_string);
+                    protected_paths.push(JournalProtectedPath {
+                        path: PathBuf::from(path_s),
+                        was_protected,
+                        restore_acl_hex,
+                    });
+                }
+            }
+
+            Ok(Self {
+                pid,
+                sid,
+                profile_name,
+                created_by_us,
+                granted_roots,
+                protected_paths,
+            })
+        }
+    }
+
+    #[derive(Debug, Default, Clone, PartialEq, Eq)]
+    pub(crate) struct RecoveryReport {
+        pub(crate) recovered: usize,
+        pub(crate) skipped_alive: usize,
+        pub(crate) errors: Vec<String>,
+    }
+
+    impl RecoveryReport {
+        pub(crate) fn to_json(&self) -> String {
+            let errs_json = self
+                .errors
+                .iter()
+                .map(|e| format!("\"{}\"", json_escape(e)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "{{\"recovered\": {}, \"skipped_alive\": {}, \"errors\": [{}]}}",
+                self.recovered, self.skipped_alive, errs_json
+            )
+        }
+    }
+
+    pub(crate) fn default_acl_journal_dir() -> PathBuf {
+        if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
+            if !local_app_data.is_empty() {
+                return PathBuf::from(local_app_data)
+                    .join("codex-py")
+                    .join("acl-journal");
+            }
+        }
+        env::temp_dir().join("codex-py-acl-journal")
+    }
+
+    fn write_journal_atomic(path: &Path, content: &str) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create ACL journal directory '{}': {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        let tmp_path = path.with_extension("json.tmp");
+        fs::write(&tmp_path, content.as_bytes()).map_err(|e| {
+            format!(
+                "failed to write ACL journal temp file '{}': {e}",
+                tmp_path.display()
+            )
+        })?;
+        let src_w = to_wide_null(&tmp_path);
+        let dst_w = to_wide_null(path);
+        let moved = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
+        if moved == FALSE {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(last_error_msg("MoveFileExW(acl_journal)"));
+        }
+        Ok(())
+    }
+
+    fn is_process_alive(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        if pid == std::process::id() {
+            return true;
+        }
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
+        if handle.is_null() {
+            let err = unsafe { GetLastError() };
+            return err == ERROR_ACCESS_DENIED;
+        }
+        let _guard = SafeHandle::from_raw(handle);
+        let mut exit_code: DWORD = 0;
+        let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+        if ok == FALSE {
+            return true;
+        }
+        exit_code == STILL_ACTIVE
+    }
+
+    fn string_to_sid(sid_str: &str) -> Result<LocalMem, String> {
+        let wide = to_wide_null(sid_str);
+        let mut raw_sid: PSID = null_mut();
+        let ok = unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut raw_sid) };
+        if ok == FALSE || raw_sid.is_null() {
+            return Err(last_error_msg(&format!("ConvertStringSidToSidW('{sid_str}')")));
+        }
+        Ok(LocalMem::new(raw_sid))
+    }
+
+    fn recover_protected_path_without_snapshot(
+        path: &Path,
+        sid: PSID,
+        was_protected: bool,
+    ) -> Result<(), String> {
+        let _lock = acl_op_lock();
+        let mut path_w = to_wide_null(path);
+        let mut old_dacl: PACL = null_mut();
+        let mut sec_desc: PSECURITY_DESCRIPTOR = null_mut();
+
+        let get_rc = unsafe {
+            GetNamedSecurityInfoW(
+                path_w.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut old_dacl,
+                null_mut(),
+                &mut sec_desc,
+            )
+        };
+        if get_rc != ERROR_SUCCESS {
+            return Err(format!(
+                "GetNamedSecurityInfoW('{}') failed with Win32 error {get_rc}",
+                path.display()
+            ));
+        }
+        let _sd_guard = LocalMem::new(sec_desc);
+
+        let mut new_words = if was_protected {
+            build_filtered_acl(old_dacl, |header, ace_sid| {
+                if sid_matches(ace_sid, sid) {
+                    None
+                } else {
+                    Some(header.ace_flags)
+                }
+            })?
+        } else {
+            // Re-enable clean inheritance from the already-cleaned parent directory.
+            build_filtered_acl(null_mut(), |_, _| None)?
+        };
+
+        let sec_info = if was_protected {
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION
+        };
+
+        let set_rc = unsafe {
+            SetNamedSecurityInfoW(
+                path_w.as_mut_ptr(),
+                SE_FILE_OBJECT,
+                sec_info,
+                null_mut(),
+                null_mut(),
+                new_words.as_mut_ptr().cast::<c_void>(),
+                null_mut(),
+            )
+        };
+        if set_rc != ERROR_SUCCESS {
+            return Err(format!(
+                "SetNamedSecurityInfoW('{}', recover_protected) failed with Win32 error {set_rc}",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn recover_acl_journals_in_dir(dir: &Path) -> RecoveryReport {
+        let mut report = RecoveryReport::default();
+        let entries = match fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(_) => return report,
+        };
+
+        for item in entries.flatten() {
+            let path = item.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let raw = match fs::read_to_string(&path) {
+                Ok(s) => s,
+                Err(e) => {
+                    report
+                        .errors
+                        .push(format!("failed to read '{}': {e}", path.display()));
+                    continue;
+                }
+            };
+            let entry = match AclJournalEntry::from_json(&raw) {
+                Ok(e) => e,
+                Err(e) => {
+                    report
+                        .errors
+                        .push(format!("invalid journal '{}': {e}", path.display()));
+                    continue;
+                }
+            };
+
+            if is_process_alive(entry.pid) {
+                report.skipped_alive += 1;
+                continue;
+            }
+
+            let sid_mem = match string_to_sid(&entry.sid) {
+                Ok(m) => m,
+                Err(e) => {
+                    report.errors.push(format!(
+                        "journal '{}' has invalid SID '{}': {e}",
+                        path.display(),
+                        entry.sid
+                    ));
+                    continue;
+                }
+            };
+            let psid: PSID = sid_mem.0;
+
+            let mut entry_ok = true;
+
+            for root in entry.granted_roots.iter().rev() {
+                if root.exists() {
+                    if let Err(e) = remove_sid_from_dacl(root, psid) {
+                        report.errors.push(format!(
+                            "failed to revoke SID '{}' from '{}': {e}",
+                            entry.sid,
+                            root.display()
+                        ));
+                        entry_ok = false;
+                    }
+                }
+            }
+
+            for prot in &entry.protected_paths {
+                if !prot.path.exists() {
+                    continue;
+                }
+                let res = if let Some(ref hex) = prot.restore_acl_hex {
+                    match decode_u32_words_hex(hex) {
+                        Ok(acl_words) => restore_saved_dacl(&SavedDacl {
+                            path: prot.path.clone(),
+                            was_protected: prot.was_protected,
+                            acl_words,
+                        }),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    recover_protected_path_without_snapshot(&prot.path, psid, prot.was_protected)
+                };
+                if let Err(e) = res {
+                    report.errors.push(format!(
+                        "failed to restore protected path '{}': {e}",
+                        prot.path.display()
+                    ));
+                    entry_ok = false;
+                }
+            }
+
+            if entry.created_by_us && !entry.profile_name.is_empty() {
+                if let Ok(api) = UserEnvApi::load() {
+                    let wide = to_wide_null(&entry.profile_name);
+                    unsafe {
+                        let _ = (api.delete_profile)(wide.as_ptr());
+                    }
+                }
+            }
+
+            if entry_ok {
+                if let Err(e) = fs::remove_file(&path) {
+                    report.errors.push(format!(
+                        "recovered DACLs but failed to remove journal '{}': {e}",
+                        path.display()
+                    ));
+                } else {
+                    report.recovered += 1;
+                }
+            }
+        }
+
+        report
+    }
+
+    pub(crate) fn recover_acl_journals() -> RecoveryReport {
+        recover_acl_journals_in_dir(&default_acl_journal_dir())
+    }
+
+    pub(crate) fn recover_stale_acl_journals_best_effort() {
+        let _ = recover_acl_journals();
     }
 
     struct TempDirGuard {
@@ -1313,6 +2221,8 @@ mod win32 {
         seen_granted: HashSet<String>,
         protected_saves: Vec<SavedDacl>,
         seen_protected: HashSet<String>,
+        journal_path: Option<PathBuf>,
+        journal_entry: AclJournalEntry,
         ac_temp: TempDirGuard,
         _profile: PhantomData<&'a AppContainerProfile>,
     }
@@ -1320,12 +2230,26 @@ mod win32 {
     impl<'a> AclGuard<'a> {
         fn new(profile: &'a AppContainerProfile) -> Result<Self, String> {
             let ac_temp = TempDirGuard::create("codex-ac-tmp")?;
+            let sid_str = sid_to_string(profile.sid())?;
+            let seq = RUN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let journal_path = default_acl_journal_dir()
+                .join(format!("run-{}-{seq}.json", std::process::id()));
+            let journal_entry = AclJournalEntry {
+                pid: std::process::id(),
+                sid: sid_str,
+                profile_name: profile.name().to_string(),
+                created_by_us: profile.created_by_us(),
+                granted_roots: Vec::new(),
+                protected_paths: Vec::new(),
+            };
             let mut guard = Self {
                 sid: profile.sid(),
                 granted_paths: Vec::new(),
                 seen_granted: HashSet::new(),
                 protected_saves: Vec::new(),
                 seen_protected: HashSet::new(),
+                journal_path: Some(journal_path),
+                journal_entry,
                 ac_temp,
                 _profile: PhantomData,
             };
@@ -1338,10 +2262,18 @@ mod win32 {
             self.ac_temp.path()
         }
 
+        fn persist_journal(&self) {
+            if let Some(ref jp) = self.journal_path {
+                let _ = write_journal_atomic(jp, &self.journal_entry.to_json());
+            }
+        }
+
         fn track_granted(&mut self, path: &Path) {
             let key = normalize_path_key(path);
             if self.seen_granted.insert(key) {
                 self.granted_paths.push(path.to_path_buf());
+                self.journal_entry.granted_roots.push(path.to_path_buf());
+                self.persist_journal();
             }
         }
 
@@ -1364,7 +2296,21 @@ mod win32 {
             // host user/system ACEs) and grant ONLY read+execute to the AppContainer SID.
             let key = normalize_path_key(path);
             let record_snapshot = self.seen_protected.insert(key);
-            let saved = protect_and_restrict_path(path, self.sid, Some(READ_EXEC_ALLOW_MASK))?;
+            let saved = protect_and_restrict_path(
+                path,
+                self.sid,
+                Some(READ_EXEC_ALLOW_MASK),
+                |was_protected, restore_words| {
+                    if record_snapshot {
+                        self.journal_entry.protected_paths.push(JournalProtectedPath {
+                            path: path.to_path_buf(),
+                            was_protected,
+                            restore_acl_hex: Some(encode_u32_words_hex(restore_words)),
+                        });
+                        self.persist_journal();
+                    }
+                },
+            )?;
             if record_snapshot {
                 self.protected_saves.push(saved);
             }
@@ -1376,7 +2322,17 @@ mod win32 {
             // AppContainer SID ALLOW ACE so LowBox access check denies read, write, and delete.
             let key = normalize_path_key(path);
             let record_snapshot = self.seen_protected.insert(key);
-            let saved = protect_and_restrict_path(path, self.sid, None)?;
+            let saved =
+                protect_and_restrict_path(path, self.sid, None, |was_protected, restore_words| {
+                    if record_snapshot {
+                        self.journal_entry.protected_paths.push(JournalProtectedPath {
+                            path: path.to_path_buf(),
+                            was_protected,
+                            restore_acl_hex: Some(encode_u32_words_hex(restore_words)),
+                        });
+                        self.persist_journal();
+                    }
+                })?;
             if record_snapshot {
                 self.protected_saves.push(saved);
             }
@@ -1386,17 +2342,24 @@ mod win32 {
 
     impl Drop for AclGuard<'_> {
         fn drop(&mut self) {
+            let mut all_ok = true;
             // 1. First strip our AppContainer SID from all granted roots so parent dirs are clean.
             for path in self.granted_paths.iter().rev() {
-                if path.exists() {
-                    let _ = remove_sid_from_dacl(path, self.sid);
+                if path.exists() && remove_sid_from_dacl(path, self.sid).is_err() {
+                    all_ok = false;
                 }
             }
             // 2. Restore protected subpaths in parent-first order so unprotected children cleanly
             //    re-inherit from the already-cleaned parents with zero leftover AppContainer ACEs.
             for saved in &self.protected_saves {
-                if saved.path.exists() {
-                    let _ = restore_saved_dacl(saved);
+                if saved.path.exists() && restore_saved_dacl(saved).is_err() {
+                    all_ok = false;
+                }
+            }
+            // 3. Remove our crash-recovery journal file once DACL restoration succeeded.
+            if all_ok {
+                if let Some(ref jp) = self.journal_path {
+                    let _ = fs::remove_file(jp);
                 }
             }
         }
@@ -1429,6 +2392,24 @@ mod win32 {
         trimmed.replace('/', "\\").to_ascii_lowercase()
     }
 
+    fn normalize_lexical_path(path: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for comp in path.components() {
+            match comp {
+                Component::Prefix(p) => out.push(p.as_os_str()),
+                Component::RootDir => out.push(comp.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                        out.pop();
+                    }
+                }
+                Component::Normal(part) => out.push(part),
+            }
+        }
+        out
+    }
+
     fn resolve_abs_path(path: &Path, base: &Path) -> PathBuf {
         let joined = if path.is_absolute() {
             path.to_path_buf()
@@ -1445,13 +2426,16 @@ mod win32 {
             }
             return canon;
         }
-        joined
+        normalize_lexical_path(&joined)
     }
 
     fn is_same_or_under(candidate: &Path, roots: &[PathBuf]) -> bool {
         let cand_key = normalize_path_key(candidate);
         for root in roots {
             let root_key = normalize_path_key(root);
+            if root_key.is_empty() {
+                continue;
+            }
             if cand_key == root_key
                 || (cand_key.len() > root_key.len()
                     && cand_key.starts_with(&root_key)
@@ -1611,11 +2595,16 @@ mod win32 {
         Ok(acl_words)
     }
 
-    fn protect_and_restrict_path(
+    fn protect_and_restrict_path<F>(
         path: &Path,
         sid: PSID,
         allow_mask: Option<DWORD>,
-    ) -> Result<SavedDacl, String> {
+        mut on_before_write: F,
+    ) -> Result<SavedDacl, String>
+    where
+        F: FnMut(bool, &[u32]),
+    {
+        let _lock = acl_op_lock();
         let mut path_w = to_wide_null(path);
         let mut old_dacl: PACL = null_mut();
         let mut sec_desc: PSECURITY_DESCRIPTOR = null_mut();
@@ -1660,6 +2649,9 @@ mod win32 {
                 None
             }
         })?;
+
+        // Persist journal entry BEFORE mutating the on-disk DACL.
+        on_before_write(was_protected, &restore_words);
 
         // Build protected DACL: preserve all non-AppContainer ACEs (converting inherited host ACEs
         // to explicit ACEs so host user/system access is completely intact), stripping our SID.
@@ -1735,6 +2727,7 @@ mod win32 {
     }
 
     fn restore_saved_dacl(saved: &SavedDacl) -> Result<(), String> {
+        let _lock = acl_op_lock();
         let mut path_w = to_wide_null(&saved.path);
         let mut acl_copy = saved.acl_words.clone();
         let sec_info = if saved.was_protected {
@@ -1763,6 +2756,7 @@ mod win32 {
     }
 
     fn remove_sid_from_dacl(path: &Path, sid: PSID) -> Result<(), String> {
+        let _lock = acl_op_lock();
         let mut path_w = to_wide_null(path);
         let mut old_dacl: PACL = null_mut();
         let mut sec_desc: PSECURITY_DESCRIPTOR = null_mut();
@@ -1835,6 +2829,7 @@ mod win32 {
         access_permissions: DWORD,
         inheritance: DWORD,
     ) -> Result<(), String> {
+        let _lock = acl_op_lock();
         let mut path_w = to_wide_null(path);
         let mut old_dacl: PACL = null_mut();
         let mut sec_desc: PSECURITY_DESCRIPTOR = null_mut();
@@ -1903,28 +2898,47 @@ mod win32 {
         Ok(())
     }
 
-    fn build_unicode_environment_block(ac_temp: &Path) -> Vec<u16> {
+    fn build_unicode_environment_block_with_extras(
+        ac_temp: Option<&Path>,
+        remove_keys_upper: &[&str],
+        extra_vars: &[(&str, &str)],
+    ) -> Vec<u16> {
         let mut entries: Vec<(OsString, OsString)> = Vec::new();
         let mut has_temp = false;
         let mut has_tmp = false;
 
         for (k, v) in env::vars_os() {
             let key_str = k.to_string_lossy();
-            if key_str.eq_ignore_ascii_case("TEMP") {
-                entries.push((OsString::from("TEMP"), ac_temp.as_os_str().to_os_string()));
-                has_temp = true;
-            } else if key_str.eq_ignore_ascii_case("TMP") {
-                entries.push((OsString::from("TMP"), ac_temp.as_os_str().to_os_string()));
-                has_tmp = true;
-            } else {
-                entries.push((k, v));
+            let key_upper = key_str.to_ascii_uppercase();
+            if remove_keys_upper.iter().any(|r| *r == key_upper) {
+                continue;
+            }
+            if let Some(temp_path) = ac_temp {
+                if key_upper == "TEMP" {
+                    entries.push((OsString::from("TEMP"), temp_path.as_os_str().to_os_string()));
+                    has_temp = true;
+                    continue;
+                }
+                if key_upper == "TMP" {
+                    entries.push((OsString::from("TMP"), temp_path.as_os_str().to_os_string()));
+                    has_tmp = true;
+                    continue;
+                }
+            }
+            entries.push((k, v));
+        }
+
+        if let Some(temp_path) = ac_temp {
+            if !has_temp {
+                entries.push((OsString::from("TEMP"), temp_path.as_os_str().to_os_string()));
+            }
+            if !has_tmp {
+                entries.push((OsString::from("TMP"), temp_path.as_os_str().to_os_string()));
             }
         }
-        if !has_temp {
-            entries.push((OsString::from("TEMP"), ac_temp.as_os_str().to_os_string()));
-        }
-        if !has_tmp {
-            entries.push((OsString::from("TMP"), ac_temp.as_os_str().to_os_string()));
+
+        for &(ek, ev) in extra_vars {
+            entries.push((OsString::from(ek), OsString::from(ev)));
         }
 
         entries.sort_by(|a, b| {
@@ -1945,6 +2959,65 @@ mod win32 {
         }
         block.push(0);
         block
+    }
+
+    fn build_unicode_environment_block(ac_temp: &Path) -> Vec<u16> {
+        build_unicode_environment_block_with_extras(Some(ac_temp), &[], &[])
+    }
+
+    static ACTIVE_JOBS: OnceLock<Mutex<Vec<usize>>> = OnceLock::new();
+
+    unsafe extern "system" fn console_ctrl_handler(ctrl_type: DWORD) -> BOOL {
+        if ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT
+        {
+            if let Some(mutex) = ACTIVE_JOBS.get() {
+                if let Ok(jobs) = mutex.lock() {
+                    for &raw_job in jobs.iter() {
+                        let _ = TerminateJobObject(raw_job as HANDLE, EXIT_CODE_CTRL_C as u32);
+                    }
+                }
+            }
+            // Return TRUE so the helper unwinds cleanly and runs AclGuard::drop() +
+            // AppContainerProfile::drop() instead of being abruptly terminated.
+            return TRUE;
+        }
+        FALSE
+    }
+
+    struct ActiveJobGuard {
+        raw_job: usize,
+    }
+
+    impl ActiveJobGuard {
+        fn register(job: &SafeHandle) -> Self {
+            let raw_job = job.raw() as usize;
+            let mutex = ACTIVE_JOBS.get_or_init(|| Mutex::new(Vec::new()));
+            let mut jobs = mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let was_empty = jobs.is_empty();
+            jobs.push(raw_job);
+            if was_empty {
+                unsafe {
+                    let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), TRUE);
+                }
+            }
+            Self { raw_job }
+        }
+    }
+
+    impl Drop for ActiveJobGuard {
+        fn drop(&mut self) {
+            if let Some(mutex) = ACTIVE_JOBS.get() {
+                let mut jobs = mutex.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pos) = jobs.iter().position(|&h| h == self.raw_job) {
+                    jobs.swap_remove(pos);
+                }
+                if jobs.is_empty() {
+                    unsafe {
+                        let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), FALSE);
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn create_configured_job_object(
@@ -2067,6 +3140,8 @@ mod win32 {
             return Err(err);
         }
 
+        let _ctrl_guard = ActiveJobGuard::register(job);
+
         let prev_suspend_count = unsafe { ResumeThread(child_thread.raw()) };
         if prev_suspend_count == u32::MAX {
             let err = last_error_msg("ResumeThread");
@@ -2095,6 +3170,9 @@ mod win32 {
             WAIT_TIMEOUT => {
                 unsafe {
                     let _ = TerminateJobObject(job.raw(), EXIT_CODE_TIMEOUT as u32);
+                    // Wait briefly for kernel process teardown so handles in workspace/temp are
+                    // closed before AclGuard::drop() restores DACLs and removes ac_temp.
+                    let _ = WaitForSingleObject(child_process.raw(), 2_000);
                 }
                 eprintln!(
                     "{}",
@@ -2112,28 +3190,25 @@ mod win32 {
                 let err = last_error_msg(&format!("WaitForSingleObject returned {other}"));
                 unsafe {
                     let _ = TerminateJobObject(job.raw(), 1);
+                    let _ = WaitForSingleObject(child_process.raw(), 2_000);
                 }
                 Err(err)
             }
         }
     }
 
-    fn run_appcontainer(config: &RunConfig) -> Result<i32, String> {
-        run_appcontainer_with_stdio(config, false)
+    struct ResolvedRoots {
+        resolved_cwd: PathBuf,
+        ro_roots: Vec<PathBuf>,
+        rw_roots: Vec<PathBuf>,
+        read_only_paths: Vec<PathBuf>,
+        deny_paths: Vec<PathBuf>,
     }
 
-    fn run_appcontainer_with_stdio(config: &RunConfig, suppress_stdio: bool) -> Result<i32, String> {
+    fn resolve_and_validate_roots(config: &RunConfig) -> Result<ResolvedRoots, String> {
         let base_dir = env::current_dir().unwrap_or_else(|_| config.cwd.clone());
         let resolved_cwd = resolve_abs_path(&config.cwd, &base_dir);
 
-        // Declaration order guarantees:
-        // 1. child handles & job drop FIRST (all sandboxed processes terminated),
-        // 2. acl_guard drops SECOND (revokes all ACEs using profile.sid(), removes ac_temp),
-        // 3. profile drops LAST (deletes ephemeral AppContainer profile and frees SID).
-        let profile = AppContainerProfile::create_or_open(config.profile_name.as_deref())?;
-        let mut acl_guard = AclGuard::new(&profile)?;
-
-        // Determine effective RW and RO root lists.
         let mut rw_roots: Vec<PathBuf> = config
             .writable_roots
             .iter()
@@ -2152,31 +3227,158 @@ mod win32 {
             ro_roots.push(resolved_cwd.clone());
         }
 
+        let mut granted_roots: Vec<PathBuf> =
+            Vec::with_capacity(1 + ro_roots.len() + rw_roots.len());
+        granted_roots.push(resolved_cwd.clone());
+        granted_roots.extend(ro_roots.iter().cloned());
+        granted_roots.extend(rw_roots.iter().cloned());
+
+        // H2: Reject any --read-only-path outside all granted roots (cwd, --readable-root,
+        // --writable-root) fail-closed so protect_and_restrict_path NEVER grants external read.
+        let mut read_only_paths = Vec::with_capacity(config.read_only_paths.len());
+        for raw_path in &config.read_only_paths {
+            let resolved = resolve_abs_path(raw_path, &resolved_cwd);
+            if !is_same_or_under(&resolved, &granted_roots) {
+                return Err(format!(
+                    "--read-only-path '{}' resolves to '{}' which is outside all granted roots (cwd, --readable-root, --writable-root); refusing to grant external read access",
+                    raw_path.display(),
+                    resolved.display()
+                ));
+            }
+            read_only_paths.push(resolved);
+        }
+
+        let deny_paths: Vec<PathBuf> = config
+            .deny_paths
+            .iter()
+            .map(|raw_path| resolve_abs_path(raw_path, &resolved_cwd))
+            .collect();
+
+        Ok(ResolvedRoots {
+            resolved_cwd,
+            ro_roots,
+            rw_roots,
+            read_only_paths,
+            deny_paths,
+        })
+    }
+
+    fn run_appcontainer(config: &RunConfig) -> Result<i32, String> {
+        run_appcontainer_with_stdio(config, false)
+    }
+
+    fn run_appcontainer_with_stdio(config: &RunConfig, suppress_stdio: bool) -> Result<i32, String> {
+        let roots = resolve_and_validate_roots(config)?;
+        if config.network == NetworkMode::ProxyPipe && config.proxy_pipe.is_none() {
+            return Err("--network proxy-pipe requires --proxy-pipe <pipe_path>".into());
+        }
+
+        // Declaration order guarantees:
+        // 1. child handles & job drop FIRST (all sandboxed processes terminated),
+        // 2. acl_guard drops SECOND (revokes all ACEs using profile.sid(), removes journal & ac_temp),
+        // 3. profile drops LAST (deletes newly created AppContainer profile and frees SID).
+        let profile = AppContainerProfile::create_or_open(config.profile_name.as_deref())?;
+        let mut acl_guard = AclGuard::new(&profile)?;
+
         // Apply ALLOW ACEs first (RO then RW), then explicit DENY ACEs (read-only-path then deny-path).
-        for path in &ro_roots {
+        for path in &roots.ro_roots {
             if path.exists() {
                 acl_guard.grant_ro(path)?;
             }
         }
-        for path in &rw_roots {
+        for path in &roots.rw_roots {
             if path.exists() {
                 acl_guard.grant_rw(path)?;
             }
         }
-        for raw_path in &config.read_only_paths {
-            let path = resolve_abs_path(raw_path, &resolved_cwd);
+        for path in &roots.read_only_paths {
             if path.exists() {
-                acl_guard.deny_write_delete(&path)?;
+                acl_guard.deny_write_delete(path)?;
             }
         }
-        for raw_path in &config.deny_paths {
-            let path = resolve_abs_path(raw_path, &resolved_cwd);
+        for path in &roots.deny_paths {
             if path.exists() {
-                acl_guard.deny_all(&path)?;
+                acl_guard.deny_all(path)?;
             }
         }
 
-        let job = create_configured_job_object(config.max_processes, config.max_memory_mb)?;
+        struct ChildLaunchSpec {
+            program: String,
+            args: Vec<String>,
+            max_processes: Option<u32>,
+            extra_env: Vec<(String, String)>,
+        }
+
+        let launch = if config.network == NetworkMode::ProxyPipe {
+            let pipe_path = config
+                .proxy_pipe
+                .as_ref()
+                .ok_or_else(|| "--network proxy-pipe requires --proxy-pipe <pipe_path>".to_string())?;
+            let raw_exe = env::current_exe()
+                .map_err(|e| format!("failed to locate current executable for proxy-pipe shim: {e}"))?;
+            let base_dir = env::current_dir().unwrap_or_else(|_| roots.resolved_cwd.clone());
+            let exe_path = resolve_abs_path(&raw_exe, &base_dir);
+            // H6: Grant READ+EXECUTE strictly on the single current_exe() file itself (NOT its
+            // parent directory!), tracked in AclGuard so the ACE is revoked on Drop.
+            acl_guard.grant_ro(&exe_path)?;
+            let exe_str = exe_path.to_string_lossy().into_owned();
+            let max_procs = config.max_processes.map(|n| n.saturating_add(1));
+
+            #[cfg(not(test))]
+            {
+                let mut shim_args = Vec::with_capacity(3 + config.args.len());
+                shim_args.push("--internal-pipe-proxy-shim".to_string());
+                shim_args.push(pipe_path.clone());
+                shim_args.push("--".to_string());
+                shim_args.push(config.program.clone());
+                shim_args.extend(config.args.iter().cloned());
+                ChildLaunchSpec {
+                    program: exe_str,
+                    args: shim_args,
+                    max_processes: max_procs,
+                    extra_env: Vec::new(),
+                }
+            }
+
+            #[cfg(test)]
+            {
+                // Under `cargo test`, current_exe() is the libtest harness binary. Re-invoke
+                // our dedicated live E2E test entry point as a trampoline inside AppContainer
+                // so it executes the exact production `run_internal_pipe_proxy_shim()`.
+                let args_json = format!(
+                    "[{}]",
+                    config
+                        .args
+                        .iter()
+                        .map(|a| format!("\"{}\"", json_escape(a)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                ChildLaunchSpec {
+                    program: exe_str,
+                    args: vec![
+                        "--exact".into(),
+                        "tests::win32_appcontainer_proxy_pipe_shim_e2e".into(),
+                        "--nocapture".into(),
+                    ],
+                    max_processes: max_procs,
+                    extra_env: vec![
+                        ("CODEX_TEST_SHIM_PIPE".into(), pipe_path.clone()),
+                        ("CODEX_TEST_SHIM_PROGRAM".into(), config.program.clone()),
+                        ("CODEX_TEST_SHIM_ARGS_JSON".into(), args_json),
+                    ],
+                }
+            }
+        } else {
+            ChildLaunchSpec {
+                program: config.program.clone(),
+                args: config.args.clone(),
+                max_processes: config.max_processes,
+                extra_env: Vec::new(),
+            }
+        };
+
+        let job = create_configured_job_object(launch.max_processes, config.max_memory_mb)?;
 
         // Always grant ZERO network capabilities in AppContainer (for both --network off and proxy-pipe).
         let mut sec_caps = SecurityCapabilities {
@@ -2204,10 +3406,27 @@ mod win32 {
         }
         startup_info_ex.lp_attribute_list = attr_list.as_ptr();
 
-        let cmdline_str = build_windows_command_line(&config.program, &config.args);
+        let cmdline_str = build_windows_command_line(&launch.program, &launch.args);
         let mut cmdline_wide = to_wide_null(&cmdline_str);
-        let cwd_wide = to_wide_null(&resolved_cwd);
-        let mut env_block = build_unicode_environment_block(acl_guard.temp_dir());
+        let cwd_wide = to_wide_null(&roots.resolved_cwd);
+        let extra_refs: Vec<(&str, &str)> = launch
+            .extra_env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let mut env_block = if extra_refs.is_empty() {
+            build_unicode_environment_block(acl_guard.temp_dir())
+        } else {
+            build_unicode_environment_block_with_extras(
+                Some(acl_guard.temp_dir()),
+                &[
+                    "CODEX_TEST_SHIM_PIPE",
+                    "CODEX_TEST_SHIM_PROGRAM",
+                    "CODEX_TEST_SHIM_ARGS_JSON",
+                ],
+                &extra_refs,
+            )
+        };
 
         let mut proc_info: ProcessInformation = unsafe { zeroed() };
         let created = unsafe {
@@ -2313,6 +3532,16 @@ mod win32 {
             ));
         }
 
+        // Best-effort crash recovery of stale ACL journals from dead helper PIDs on startup.
+        recover_stale_acl_journals_best_effort();
+
+        // Fail closed on policy violations (e.g. H2 --read-only-path outside granted roots)
+        // BEFORE AppContainer setup or any fallback path.
+        let _ = resolve_and_validate_roots(config)?;
+        if config.network == NetworkMode::ProxyPipe && config.proxy_pipe.is_none() {
+            return Err("--network proxy-pipe requires --proxy-pipe <pipe_path>".into());
+        }
+
         match run_appcontainer(config) {
             Ok(code) => Ok(code),
             Err(primary_err) => {
@@ -2324,6 +3553,444 @@ mod win32 {
                 run_fallback(config, &primary_err)
             }
         }
+    }
+
+    fn create_manual_reset_event() -> Result<SafeHandle, String> {
+        let handle = unsafe { CreateEventW(null_mut(), TRUE, FALSE, null()) };
+        SafeHandle::from_raw(handle).ok_or_else(|| last_error_msg("CreateEventW"))
+    }
+
+    fn open_overlapped_named_pipe(pipe_path: &str) -> Result<SafeHandle, String> {
+        let pipe_w = to_wide_null(pipe_path);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let handle = unsafe {
+                CreateFileW(
+                    pipe_w.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    null_mut(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    null_mut(),
+                )
+            };
+            if let Some(h) = SafeHandle::from_raw(handle) {
+                return Ok(h);
+            }
+            let err = unsafe { GetLastError() };
+            if err == ERROR_PIPE_BUSY && Instant::now() < deadline {
+                let _ = unsafe { WaitNamedPipeW(pipe_w.as_ptr(), 250) };
+                continue;
+            }
+            return Err(format!(
+                "CreateFileW('{pipe_path}') failed with Win32 error {err}"
+            ));
+        }
+    }
+
+    fn overlapped_read(pipe: HANDLE, event: HANDLE, buf: &mut [u8]) -> Result<usize, DWORD> {
+        unsafe {
+            let _ = ResetEvent(event);
+        }
+        let mut ov: Overlapped = unsafe { zeroed() };
+        ov.h_event = event;
+        let mut bytes_read: DWORD = 0;
+        let ok = unsafe {
+            ReadFile(
+                pipe,
+                buf.as_mut_ptr().cast::<c_void>(),
+                buf.len() as DWORD,
+                &mut bytes_read,
+                &mut ov,
+            )
+        };
+        if ok != FALSE {
+            return Ok(bytes_read as usize);
+        }
+        let err = unsafe { GetLastError() };
+        if err == ERROR_IO_PENDING {
+            let ok_res = unsafe { GetOverlappedResult(pipe, &mut ov, &mut bytes_read, TRUE) };
+            if ok_res != FALSE {
+                return Ok(bytes_read as usize);
+            }
+            return Err(unsafe { GetLastError() });
+        }
+        Err(err)
+    }
+
+    fn overlapped_write_all(pipe: HANDLE, event: HANDLE, mut data: &[u8]) -> Result<(), DWORD> {
+        while !data.is_empty() {
+            unsafe {
+                let _ = ResetEvent(event);
+            }
+            let mut ov: Overlapped = unsafe { zeroed() };
+            ov.h_event = event;
+            let mut bytes_written: DWORD = 0;
+            let ok = unsafe {
+                WriteFile(
+                    pipe,
+                    data.as_ptr().cast::<c_void>(),
+                    data.len() as DWORD,
+                    &mut bytes_written,
+                    &mut ov,
+                )
+            };
+            let written = if ok != FALSE {
+                bytes_written as usize
+            } else {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_IO_PENDING {
+                    let ok_res =
+                        unsafe { GetOverlappedResult(pipe, &mut ov, &mut bytes_written, TRUE) };
+                    if ok_res != FALSE {
+                        bytes_written as usize
+                    } else {
+                        return Err(unsafe { GetLastError() });
+                    }
+                } else {
+                    return Err(err);
+                }
+            };
+            if written == 0 {
+                return Err(ERROR_BROKEN_PIPE);
+            }
+            data = &data[written..];
+        }
+        Ok(())
+    }
+
+    fn is_pipe_eof_error(err: DWORD) -> bool {
+        matches!(
+            err,
+            ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED | ERROR_OPERATION_ABORTED
+        )
+    }
+
+    fn bridge_tcp_to_named_pipe(tcp_stream: TcpStream, pipe_path: &str) {
+        let _ = tcp_stream.set_nodelay(true);
+        let Ok(pipe_handle) = open_overlapped_named_pipe(pipe_path) else {
+            let _ = tcp_stream.shutdown(Shutdown::Both);
+            return;
+        };
+        let Ok(mut tcp_reader) = tcp_stream.try_clone() else {
+            return;
+        };
+        let mut tcp_writer = tcp_stream;
+        let pipe = Arc::new(SharedHandle::new(pipe_handle));
+        let pipe_for_writer = Arc::clone(&pipe);
+
+        // Thread 1: TCP -> Named Pipe (uses its own manual-reset event).
+        let tcp_to_pipe_handle = thread::spawn(move || {
+            let Ok(write_event) = create_manual_reset_event() else {
+                unsafe {
+                    let _ = CancelIoEx(pipe_for_writer.raw(), null_mut());
+                }
+                return;
+            };
+            let mut buf = [0u8; 16 * 1024];
+            loop {
+                match tcp_reader.read(&mut buf) {
+                    Ok(0) => {
+                        // Clean client half-close: stop forwarding requests, but do NOT cancel
+                        // pipe reads so the server's response still drains back to the client.
+                        break;
+                    }
+                    Ok(n) => {
+                        if overlapped_write_all(
+                            pipe_for_writer.raw(),
+                            write_event.raw(),
+                            &buf[..n],
+                        )
+                        .is_err()
+                        {
+                            unsafe {
+                                let _ = CancelIoEx(pipe_for_writer.raw(), null_mut());
+                            }
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        unsafe {
+                            let _ = CancelIoEx(pipe_for_writer.raw(), null_mut());
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+
+        // Current thread: Named Pipe -> TCP (uses its own manual-reset event).
+        if let Ok(read_event) = create_manual_reset_event() {
+            let mut buf = [0u8; 16 * 1024];
+            loop {
+                match overlapped_read(pipe.raw(), read_event.raw(), &mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tcp_writer.write_all(&buf[..n]).is_err() {
+                            unsafe {
+                                let _ = CancelIoEx(pipe.raw(), null_mut());
+                            }
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = is_pipe_eof_error(err);
+                        break;
+                    }
+                }
+            }
+            let _ = tcp_writer.flush();
+        }
+        // Signal TCP write EOF to client and unblock tcp_reader.read() once the pipe has closed.
+        let _ = tcp_writer.shutdown(Shutdown::Write);
+        let _ = tcp_writer.shutdown(Shutdown::Read);
+        let _ = tcp_to_pipe_handle.join();
+    }
+
+    pub(crate) fn run_internal_pipe_proxy_shim(
+        pipe_path: &str,
+        program: &str,
+        args: &[String],
+    ) -> Result<i32, String> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("proxy shim failed to bind intra-AppContainer 127.0.0.1:0: {e}"))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| format!("proxy shim failed to query bound loopback address: {e}"))?;
+        let proxy_url = format!("http://127.0.0.1:{}", local_addr.port());
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let pipe_path_bg = pipe_path.to_string();
+
+        let accept_thread = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _peer)) => {
+                        if stop_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let pipe_conn = pipe_path_bg.clone();
+                        thread::spawn(move || {
+                            bridge_tcp_to_named_pipe(stream, &pipe_conn);
+                        });
+                    }
+                    Err(_) => {
+                        if stop_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            }
+        });
+
+        let cmdline_str = build_windows_command_line(program, args);
+        let mut cmdline_wide = to_wide_null(&cmdline_str);
+        let mut env_block = build_unicode_environment_block_with_extras(
+            None,
+            &[
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "NO_PROXY",
+                "CODEX_TEST_SHIM_PIPE",
+                "CODEX_TEST_SHIM_PROGRAM",
+                "CODEX_TEST_SHIM_ARGS_JSON",
+            ],
+            &[
+                ("HTTP_PROXY", proxy_url.as_str()),
+                ("HTTPS_PROXY", proxy_url.as_str()),
+                ("http_proxy", proxy_url.as_str()),
+                ("https_proxy", proxy_url.as_str()),
+                ("NO_PROXY", ""),
+                ("no_proxy", ""),
+            ],
+        );
+
+        let mut startup_info: StartupInfoW = unsafe { zeroed() };
+        startup_info.cb = size_of::<StartupInfoW>() as DWORD;
+        let mut proc_info: ProcessInformation = unsafe { zeroed() };
+
+        let created = unsafe {
+            CreateProcessW(
+                null(),
+                cmdline_wide.as_mut_ptr(),
+                null_mut(),
+                null_mut(),
+                TRUE,
+                CREATE_UNICODE_ENVIRONMENT,
+                env_block.as_mut_ptr().cast::<c_void>(),
+                null(),
+                &startup_info,
+                &mut proc_info,
+            )
+        };
+        if created == FALSE {
+            let err = last_error_msg("CreateProcessW(proxy_shim_child)");
+            stop.store(true, Ordering::Release);
+            let _ = TcpStream::connect_timeout(&local_addr, Duration::from_millis(200));
+            let _ = accept_thread.join();
+            return Err(err);
+        }
+
+        let child_process = SafeHandle::from_raw(proc_info.h_process)
+            .ok_or_else(|| "proxy shim child process handle was null".to_string())?;
+        let _child_thread = SafeHandle::from_raw(proc_info.h_thread);
+
+        let wait_status = unsafe { WaitForSingleObject(child_process.raw(), INFINITE) };
+        let result = if wait_status == WAIT_OBJECT_0 {
+            let mut exit_code: DWORD = 1;
+            let ok_exit = unsafe { GetExitCodeProcess(child_process.raw(), &mut exit_code) };
+            if ok_exit == FALSE {
+                Err(last_error_msg("GetExitCodeProcess(proxy_shim_child)"))
+            } else {
+                Ok(exit_code as i32)
+            }
+        } else {
+            Err(last_error_msg(&format!(
+                "WaitForSingleObject(proxy_shim_child) returned {wait_status}"
+            )))
+        };
+
+        stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect_timeout(&local_addr, Duration::from_millis(200));
+        let _ = accept_thread.join();
+        result
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_helpers_apply_and_protect_for_recovery(
+        root: &Path,
+        protected: &Path,
+        profile_name: &str,
+    ) -> Result<(String, bool, String), String> {
+        let profile = AppContainerProfile::create_or_open(Some(profile_name))?;
+        let sid_str = sid_to_string(profile.sid())?;
+        let created_by_us = profile.created_by_us();
+        let inh = inheritance_for_path(root);
+        apply_acl_entry(root, profile.sid(), GRANT_ACCESS, WRITE_ALLOW_MASK, inh)?;
+        let saved =
+            protect_and_restrict_path(protected, profile.sid(), Some(READ_EXEC_ALLOW_MASK), |_, _| {})?;
+        let restore_hex = encode_u32_words_hex(&saved.acl_words);
+        // Intentionally leak `profile` via forget so Drop does NOT delete it — simulates hard kill!
+        std::mem::forget(profile);
+        Ok((sid_str, created_by_us, restore_hex))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_helpers_spawn_http_named_pipe_server(
+        pipe_path: &str,
+        allowed_sid: &str,
+        response_body: &str,
+    ) -> Result<(Arc<AtomicBool>, thread::JoinHandle<()>), String> {
+        let sddl = format!("D:(A;;GA;;;WD)(A;;GRGW;;;{allowed_sid})");
+        let sddl_w = to_wide_null(&sddl);
+        let mut raw_sd: PSECURITY_DESCRIPTOR = null_mut();
+        let ok_sd = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_w.as_ptr(),
+                SDDL_REVISION_1,
+                &mut raw_sd,
+                null_mut(),
+            )
+        };
+        if ok_sd == FALSE || raw_sd.is_null() {
+            return Err(last_error_msg(
+                "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+            ));
+        }
+        let sd_guard = LocalMem::new(raw_sd);
+
+        let pipe_w = to_wide_null(pipe_path);
+        let mut sa = SecurityAttributes {
+            n_length: size_of::<SecurityAttributes>() as DWORD,
+            lp_security_descriptor: raw_sd,
+            b_inherit_handle: FALSE,
+        };
+        let raw_pipe = unsafe {
+            CreateNamedPipeW(
+                pipe_w.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                4,
+                65536,
+                65536,
+                0,
+                &mut sa,
+            )
+        };
+        drop(sd_guard);
+        let pipe_handle = SafeHandle::from_raw(raw_pipe)
+            .ok_or_else(|| last_error_msg("CreateNamedPipeW"))?;
+        let shared_pipe = SharedHandle::new(pipe_handle);
+
+        let saw_request = Arc::new(AtomicBool::new(false));
+        let saw_request_bg = Arc::clone(&saw_request);
+        let body_bytes = response_body.as_bytes().to_vec();
+
+        let join = thread::spawn(move || {
+            let connected = unsafe { ConnectNamedPipe(shared_pipe.raw(), null_mut()) };
+            if connected == FALSE {
+                let err = unsafe { GetLastError() };
+                if err != ERROR_PIPE_CONNECTED {
+                    return;
+                }
+            }
+            let mut req = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let mut n_read: DWORD = 0;
+                let ok = unsafe {
+                    ReadFile(
+                        shared_pipe.raw(),
+                        chunk.as_mut_ptr().cast::<c_void>(),
+                        chunk.len() as DWORD,
+                        &mut n_read,
+                        null_mut(),
+                    )
+                };
+                if ok == FALSE || n_read == 0 {
+                    break;
+                }
+                req.extend_from_slice(&chunk[..n_read as usize]);
+                if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            if req.starts_with(b"GET ") {
+                saw_request_bg.store(true, Ordering::SeqCst);
+            }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_bytes.len()
+            );
+            let mut resp = header.into_bytes();
+            resp.extend_from_slice(&body_bytes);
+            let mut offset = 0usize;
+            while offset < resp.len() {
+                let mut n_written: DWORD = 0;
+                let ok = unsafe {
+                    WriteFile(
+                        shared_pipe.raw(),
+                        resp[offset..].as_ptr().cast::<c_void>(),
+                        (resp.len() - offset) as DWORD,
+                        &mut n_written,
+                        null_mut(),
+                    )
+                };
+                if ok == FALSE || n_written == 0 {
+                    break;
+                }
+                offset += n_written as usize;
+            }
+            unsafe {
+                let _ = FlushFileBuffers(shared_pipe.raw());
+            }
+            // Close server handle without DisconnectNamedPipe so buffered bytes stay readable!
+        });
+
+        Ok((saw_request, join))
     }
 
     pub(crate) fn run_internal_net_probe(addr_str: &str) -> i32 {
@@ -2701,9 +4368,29 @@ fn main() -> ExitCode {
                     ExitCode::from(1)
                 }
             },
+            CliCommand::RecoverAclJournal => {
+                let report = win32::recover_acl_journals();
+                println!("{}", report.to_json());
+                if report.errors.is_empty() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
+            }
             CliCommand::InternalNetProbe(addr) => {
                 exit_code_from_i32(win32::run_internal_net_probe(&addr))
             }
+            CliCommand::InternalPipeProxyShim {
+                pipe_path,
+                program,
+                args,
+            } => match win32::run_internal_pipe_proxy_shim(&pipe_path, &program, &args) {
+                Ok(code) => exit_code_from_i32(code),
+                Err(err) => {
+                    eprintln!("{}", format_json_error("proxy_shim_failed", &err));
+                    ExitCode::from(1)
+                }
+            },
             CliCommand::Run(cfg) => match win32::run_sandboxed(&cfg) {
                 Ok(code) => exit_code_from_i32(code),
                 Err(err) => {
@@ -3467,5 +5154,503 @@ mod tests {
             "expected AppContainer SID prefix S-1-15-2-, got {sid1:?}"
         );
         assert_eq!(sid1, sid2, "derived AppContainer SID must be deterministic");
+    }
+
+    #[test]
+    fn parse_recover_acl_journal_and_pipe_proxy_shim_commands() {
+        let rec = parse_args(["--recover-acl-journal"]).expect("recover-acl-journal should parse");
+        assert_eq!(rec, CliCommand::RecoverAclJournal);
+        assert!(parse_args(["--recover-acl-journal", "--probe"]).is_err());
+        assert!(parse_args(["--recover-acl-journal", "--cwd", "."]).is_err());
+
+        let shim = parse_args([
+            "--internal-pipe-proxy-shim",
+            r"\\.\pipe\codex-proxy-test",
+            "--",
+            "cmd.exe",
+            "/d",
+            "/s",
+            "/c",
+            "curl http://example.com",
+        ])
+        .expect("internal-pipe-proxy-shim should parse");
+        assert_eq!(
+            shim,
+            CliCommand::InternalPipeProxyShim {
+                pipe_path: r"\\.\pipe\codex-proxy-test".into(),
+                program: "cmd.exe".into(),
+                args: vec![
+                    "/d".into(),
+                    "/s".into(),
+                    "/c".into(),
+                    "curl http://example.com".into(),
+                ],
+            }
+        );
+        assert!(parse_args(["--internal-pipe-proxy-shim", r"\\.\pipe\x"]).is_err());
+        assert!(parse_args(["--internal-pipe-proxy-shim", r"\\.\pipe\x", "--"]).is_err());
+        assert!(parse_args([
+            "--internal-pipe-proxy-shim",
+            r"\\.\pipe\x",
+            "--cwd",
+            ".",
+            "--",
+            "cmd.exe"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn mini_json_and_hex_round_trip() {
+        let words = vec![0x0008_0002u32, 0xDEAD_BEEFu32];
+        let hex = encode_u32_words_hex(&words);
+        assert_eq!(decode_u32_words_hex(&hex).expect("decode hex"), words);
+        assert!(decode_u32_words_hex("abc").is_err());
+
+        let parsed = mini_json::parse(
+            "{\"pid\": 42, \"ok\": true, \"arr\": [\"a\\\\b\", \"quote \\\"x\\\"\"]}",
+        )
+        .expect("parse json");
+        assert_eq!(parsed.get("pid").and_then(mini_json::Value::as_u64), Some(42));
+        assert_eq!(parsed.get("ok").and_then(mini_json::Value::as_bool), Some(true));
+        let arr = parsed
+            .get("arr")
+            .and_then(mini_json::Value::as_array)
+            .expect("array");
+        assert_eq!(arr[0].as_str(), Some("a\\b"));
+        assert_eq!(arr[1].as_str(), Some("quote \"x\""));
+    }
+
+    #[cfg(windows)]
+    fn capture_icacls(path: &std::path::Path) -> String {
+        let output = std::process::Command::new("icacls")
+            .arg(path)
+            .output()
+            .expect("icacls should execute");
+        assert!(
+            output.status.success(),
+            "icacls failed for '{}': {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_h2_read_only_path_outside_granted_roots_rejected() {
+        let parent = make_test_dir("h2-ro-outside");
+        let workspace = parent.join("workspace");
+        let outside = parent.join("outside-secret");
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+        std::fs::create_dir_all(&outside).expect("create outside");
+        let secret_file = outside.join("secret.txt");
+        std::fs::write(&secret_file, "RO_PATH_SECRET_LEAK").expect("write secret");
+
+        let before_icacls = capture_icacls(&outside);
+        let marker = workspace.join("should_not_run.txt");
+
+        // 1. Absolute --read-only-path pointing outside all granted roots MUST fail-closed.
+        let mut cfg = RunConfig::minimal(
+            workspace.clone(),
+            SandboxMode::WorkspaceWrite,
+            "cmd.exe",
+            vec![
+                "/d".into(),
+                "/s".into(),
+                "/c".into(),
+                format!("type \"{}\" > \"{}\"", secret_file.display(), marker.display()),
+            ],
+        );
+        cfg.read_only_paths.push(outside.clone());
+
+        let err = win32::run_sandboxed(&cfg)
+            .expect_err("H2: --read-only-path outside granted roots must return Err fail-closed");
+        assert!(
+            err.contains("outside all granted roots"),
+            "unexpected H2 error message: {err}"
+        );
+        assert!(
+            !marker.exists(),
+            "child must never execute when --read-only-path is outside granted roots"
+        );
+        assert_eq!(
+            capture_icacls(&outside),
+            before_icacls,
+            "outside path DACL must not be modified on H2 rejection"
+        );
+
+        // 2. Relative traversal (`..\outside-secret\secret.txt`) MUST ALSO fail-closed.
+        let mut rel_cfg = RunConfig::minimal(
+            workspace.clone(),
+            SandboxMode::WorkspaceWrite,
+            "cmd.exe",
+            vec!["/d".into(), "/s".into(), "/c".into(), "exit 0".into()],
+        );
+        rel_cfg
+            .read_only_paths
+            .push(PathBuf::from(r"..\outside-secret\secret.txt"));
+        assert!(
+            win32::run_sandboxed(&rel_cfg).is_err(),
+            "H2: relative .. traversal in --read-only-path must be rejected"
+        );
+
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_l2_explicit_profile_created_by_us_deleted_and_preexisting_preserved() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let workspace = make_test_dir("l2-profile");
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+            % 1_000_000_000;
+
+        // 1. Explicit profile name newly created by run_sandboxed() MUST be deleted on exit.
+        let fresh_profile = format!("codex.py.l2.fresh.{}.{nonce}", std::process::id());
+        win32::delete_appcontainer_profile(&fresh_profile);
+
+        let mut cfg = RunConfig::minimal(
+            workspace.clone(),
+            SandboxMode::ReadOnly,
+            "cmd.exe",
+            vec!["/d".into(), "/s".into(), "/c".into(), "exit 0".into()],
+        );
+        cfg.profile_name = Some(fresh_profile.clone());
+        assert_eq!(win32::run_sandboxed(&cfg).expect("run must succeed"), 0);
+
+        // Second CreateAppContainerProfile MUST return S_OK (created_by_us == true), NOT ALREADY_EXISTS.
+        let probe_fresh = win32::AppContainerProfile::create_or_open(Some(&fresh_profile))
+            .expect("re-creating deleted profile must succeed");
+        assert!(
+            probe_fresh.created_by_us(),
+            "L2: newly created explicit profile '{fresh_profile}' was NOT deleted on exit!"
+        );
+        drop(probe_fresh);
+
+        // 2. Genuinely preexisting explicit profile MUST be preserved on exit.
+        let preexisting_profile = format!("codex.py.l2.exist.{}.{nonce}", std::process::id());
+        win32::delete_appcontainer_profile(&preexisting_profile);
+        let holder = win32::AppContainerProfile::create_or_open(Some(&preexisting_profile))
+            .expect("create preexisting profile");
+        assert!(holder.created_by_us());
+
+        let mut cfg2 = RunConfig::minimal(
+            workspace.clone(),
+            SandboxMode::ReadOnly,
+            "cmd.exe",
+            vec!["/d".into(), "/s".into(), "/c".into(), "exit 0".into()],
+        );
+        cfg2.profile_name = Some(preexisting_profile.clone());
+        assert_eq!(win32::run_sandboxed(&cfg2).expect("run must succeed"), 0);
+
+        // Profile must still exist (CreateAppContainerProfile returns ERROR_ALREADY_EXISTS -> created_by_us == false).
+        let probe_exist = win32::AppContainerProfile::create_or_open(Some(&preexisting_profile))
+            .expect("open preexisting profile");
+        assert!(
+            !probe_exist.created_by_us(),
+            "L2: genuinely preexisting profile '{preexisting_profile}' must be preserved!"
+        );
+        drop(probe_exist);
+        drop(holder); // cleans up preexisting_profile cleanly
+
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_h5_acl_recovery_journal_recovers_dead_pid_and_timeout_leaves_identical_icacls() {
+        use std::process::Command;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        // Part A: Live timeout test verifying zero stale ACEs and identical icacls output.
+        let workspace = make_test_dir("h5-timeout-acl");
+        let git_dir = workspace.join(".git");
+        let env_file = workspace.join(".env");
+        std::fs::create_dir_all(&git_dir).expect("create .git");
+        std::fs::write(&env_file, "SECRET=timeout-check").expect("write .env");
+
+        let before_ws = capture_icacls(&workspace);
+        let before_git = capture_icacls(&git_dir);
+        let before_env = capture_icacls(&env_file);
+
+        let mut timeout_cfg = RunConfig::minimal(
+            workspace.clone(),
+            SandboxMode::WorkspaceWrite,
+            "cmd.exe",
+            vec![
+                "/d".into(),
+                "/s".into(),
+                "/c".into(),
+                "for /L %i in (1,1,5000000) do @cd .".into(),
+            ],
+        );
+        timeout_cfg.timeout_ms = Some(300);
+        timeout_cfg.read_only_paths.push(git_dir.clone());
+        timeout_cfg.deny_paths.push(env_file.clone());
+
+        let exit = win32::run_sandboxed(&timeout_cfg).expect("timeout must return clean exit 124");
+        assert_eq!(exit, 124);
+
+        let after_ws = capture_icacls(&workspace);
+        let after_git = capture_icacls(&git_dir);
+        let after_env = capture_icacls(&env_file);
+        assert_eq!(after_ws, before_ws, "H5: workspace icacls changed after timeout");
+        assert_eq!(after_git, before_git, "H5: .git icacls changed after timeout");
+        assert_eq!(after_env, before_env, "H5: .env icacls changed after timeout");
+        assert!(!after_ws.contains("S-1-15-2-"));
+        assert!(!after_git.contains("S-1-15-2-"));
+        assert!(!after_env.contains("S-1-15-2-"));
+
+        // Part B: Crash recovery journal recovers stale ACEs + protected path + profile from a dead PID.
+        let journal_dir = make_test_dir("h5-journal");
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+            % 1_000_000_000;
+        let crashed_profile = format!("codex.py.h5.crash.{}.{nonce}", std::process::id());
+        win32::delete_appcontainer_profile(&crashed_profile);
+
+        // Spawn and wait on a short-lived process to get a guaranteed dead PID.
+        let mut dead_child = Command::new("cmd.exe")
+            .args(["/d", "/c", "exit 0"])
+            .spawn()
+            .expect("spawn dummy process");
+        let dead_pid = dead_child.id();
+        let _ = dead_child.wait();
+
+        let (sid_str, created_by_us, restore_hex) =
+            win32::test_helpers_apply_and_protect_for_recovery(
+                &workspace,
+                &git_dir,
+                &crashed_profile,
+            )
+            .expect("simulate hard-killed DACL state");
+        assert!(created_by_us);
+        assert!(
+            capture_icacls(&workspace).contains(&sid_str),
+            "simulated stale ACE must exist before recovery"
+        );
+
+        let dead_journal = win32::AclJournalEntry {
+            pid: dead_pid,
+            sid: sid_str.clone(),
+            profile_name: crashed_profile.clone(),
+            created_by_us: true,
+            granted_roots: vec![workspace.clone()],
+            protected_paths: vec![win32::JournalProtectedPath {
+                path: git_dir.clone(),
+                was_protected: false,
+                restore_acl_hex: Some(restore_hex),
+            }],
+        };
+        let dead_journal_file = journal_dir.join(format!("run-{dead_pid}-1.json"));
+        std::fs::write(&dead_journal_file, dead_journal.to_json()).expect("write dead journal");
+
+        // Also write a journal owned by our own live PID to ensure recovery skips live processes.
+        let live_journal = win32::AclJournalEntry {
+            pid: std::process::id(),
+            sid: sid_str.clone(),
+            profile_name: "codex.py.h5.live.skip".into(),
+            created_by_us: false,
+            granted_roots: vec![],
+            protected_paths: vec![],
+        };
+        let live_journal_file = journal_dir.join(format!("run-{}-2.json", std::process::id()));
+        std::fs::write(&live_journal_file, live_journal.to_json()).expect("write live journal");
+
+        let report = win32::recover_acl_journals_in_dir(&journal_dir);
+        assert_eq!(report.recovered, 1, "expected 1 dead journal recovered: {report:?}");
+        assert_eq!(report.skipped_alive, 1, "expected 1 live journal skipped: {report:?}");
+        assert!(report.errors.is_empty(), "expected zero recovery errors: {report:?}");
+        assert!(!dead_journal_file.exists(), "dead journal file must be deleted after recovery");
+        assert!(live_journal_file.exists(), "live journal file must remain untouched");
+
+        assert_eq!(
+            capture_icacls(&workspace),
+            before_ws,
+            "H5: recovered workspace icacls must match original"
+        );
+        assert_eq!(
+            capture_icacls(&git_dir),
+            before_git,
+            "H5: recovered .git icacls must match original"
+        );
+
+        // Verify the crashed run's AppContainer profile was deleted during recovery.
+        let recreate = win32::AppContainerProfile::create_or_open(Some(&crashed_profile))
+            .expect("recreate recovered profile");
+        assert!(
+            recreate.created_by_us(),
+            "H5: stale AppContainer profile must be deleted during journal recovery"
+        );
+        drop(recreate);
+
+        let _ = std::fs::remove_dir_all(&workspace);
+        let _ = std::fs::remove_dir_all(&journal_dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_appcontainer_proxy_pipe_shim_e2e() {
+        // Trampoline mode: when invoked inside the AppContainer by run_appcontainer_with_stdio()
+        // under `cargo test`, execute the exact production `--internal-pipe-proxy-shim` loop!
+        if let Ok(pipe_path) = env::var("CODEX_TEST_SHIM_PIPE") {
+            let program = env::var("CODEX_TEST_SHIM_PROGRAM").expect("CODEX_TEST_SHIM_PROGRAM");
+            let args_json =
+                env::var("CODEX_TEST_SHIM_ARGS_JSON").expect("CODEX_TEST_SHIM_ARGS_JSON");
+            let parsed = mini_json::parse(&args_json).expect("valid args json");
+            let args: Vec<String> = parsed
+                .as_array()
+                .expect("args json array")
+                .iter()
+                .map(|v| v.as_str().expect("arg string").to_string())
+                .collect();
+            let code = win32::run_internal_pipe_proxy_shim(&pipe_path, &program, &args)
+                .unwrap_or_else(|e| {
+                    eprintln!("shim error: {e}");
+                    1
+                });
+            std::process::exit(code);
+        }
+
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let curl_path = std::path::Path::new(r"C:\Windows\System32\curl.exe");
+        assert!(
+            curl_path.exists(),
+            "expected System32 curl.exe on Windows test host"
+        );
+
+        let workspace = make_test_dir("h6-proxy-shim");
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+            % 1_000_000_000;
+        let profile_name = format!("codex.py.h6.shim.{}.{nonce}", std::process::id());
+        win32::delete_appcontainer_profile(&profile_name);
+        let sid_str = win32::derive_appcontainer_sid_string(&profile_name)
+            .expect("derive AppContainer SID for proxy-pipe test");
+        let pipe_path = format!(r"\\.\pipe\codex-h6-test-{}-{nonce}", std::process::id());
+
+        let (saw_request, server_thread) = win32::test_helpers_spawn_http_named_pipe_server(
+            &pipe_path,
+            &sid_str,
+            "PROXY_SHIM_OK_200",
+        )
+        .expect("spawn local Named Pipe HTTP server");
+
+        let out_file = workspace.join("proxy_response.txt");
+        let mut cfg = RunConfig::minimal(
+            workspace.clone(),
+            SandboxMode::WorkspaceWrite,
+            curl_path.to_string_lossy().into_owned(),
+            vec![
+                "-sS".into(),
+                "--max-time".into(),
+                "5".into(),
+                "-o".into(),
+                out_file.to_string_lossy().into_owned(),
+                "http://allowed.test/hello".into(),
+            ],
+        );
+        cfg.network = NetworkMode::ProxyPipe;
+        cfg.proxy_pipe = Some(pipe_path.clone());
+        cfg.profile_name = Some(profile_name.clone());
+        cfg.timeout_ms = Some(10_000);
+
+        let exit = win32::run_sandboxed(&cfg).expect("proxy-pipe AppContainer run must succeed");
+        let _ = server_thread.join();
+
+        assert_eq!(exit, 0, "unmodified curl.exe via HTTP_PROXY shim must exit 0");
+        assert!(
+            saw_request.load(Ordering::SeqCst),
+            "Named Pipe proxy server must receive HTTP GET from AppContainer curl.exe"
+        );
+        let body = std::fs::read_to_string(&out_file).expect("read curl response output");
+        assert_eq!(body, "PROXY_SHIM_OK_200");
+
+        // Verify direct host TCP egress STILL remains 100% blocked inside AppContainer proxy-pipe mode!
+        let direct_listener = TcpListener::bind("127.0.0.1:0").expect("bind direct host listener");
+        let direct_addr = direct_listener.local_addr().expect("direct local_addr");
+        direct_listener
+            .set_nonblocking(true)
+            .expect("set nonblocking");
+        let direct_connected = Arc::new(AtomicBool::new(false));
+        let stop_direct = Arc::new(AtomicBool::new(false));
+        let direct_connected_bg = Arc::clone(&direct_connected);
+        let stop_direct_bg = Arc::clone(&stop_direct);
+        let direct_thread = std::thread::spawn(move || {
+            while !stop_direct_bg.load(Ordering::Relaxed) {
+                match direct_listener.accept() {
+                    Ok(_) => {
+                        direct_connected_bg.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut direct_cfg = RunConfig::minimal(
+            workspace.clone(),
+            SandboxMode::ReadOnly,
+            curl_path.to_string_lossy().into_owned(),
+            vec![
+                "--noproxy".into(),
+                "*".into(),
+                "-s".into(),
+                "--connect-timeout".into(),
+                "1".into(),
+                format!("http://{direct_addr}/"),
+            ],
+        );
+        direct_cfg.network = NetworkMode::ProxyPipe;
+        direct_cfg.proxy_pipe = Some(pipe_path.clone());
+        direct_cfg.profile_name = Some(profile_name.clone());
+        direct_cfg.timeout_ms = Some(5_000);
+
+        let direct_exit =
+            win32::run_sandboxed(&direct_cfg).expect("direct-egress negative check must run");
+        stop_direct.store(true, Ordering::SeqCst);
+        let _ = direct_thread.join();
+
+        assert_ne!(
+            direct_exit, 0,
+            "direct host TCP egress (--noproxy '*') must remain blocked inside AppContainer"
+        );
+        assert!(
+            !direct_connected.load(Ordering::SeqCst),
+            "host loopback TcpListener must receive ZERO direct connections from AppContainer"
+        );
+
+        // Verify current_exe() has zero stale AppContainer SID ACEs and profile was deleted.
+        let current_exe = env::current_exe().expect("current_exe");
+        let exe_icacls = capture_icacls(&current_exe);
+        assert!(
+            !exe_icacls.contains(&sid_str),
+            "stale AppContainer ACE remained on current_exe():\n{exe_icacls}"
+        );
+        let recreate = win32::AppContainerProfile::create_or_open(Some(&profile_name))
+            .expect("recreate deleted profile");
+        assert!(
+            recreate.created_by_us(),
+            "L2: proxy-pipe explicit profile must be deleted on exit"
+        );
+        drop(recreate);
+
+        let _ = std::fs::remove_dir_all(&workspace);
     }
 }

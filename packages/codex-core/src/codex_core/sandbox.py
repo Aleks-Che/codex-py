@@ -29,6 +29,7 @@ from codex_core.process import CommandResult, run_command_bounded
 from codex_protocol import CodexConfig, ExecutionTrustMode, PermissionProfile
 
 _WIN_SANDBOX_ENV_VAR = "CODEX_WIN_SANDBOX_BIN"
+_WIN_SANDBOX_ALLOW_DEV_ENV_VAR = "CODEX_ALLOW_DEV_SANDBOX_BIN"
 _WIN_SANDBOX_BINARY_NAME = "codex-win-sandbox.exe"
 _WIN_SANDBOX_REL_CANDIDATES: tuple[Path, ...] = (
     Path("native") / "codex-win-sandbox" / "target" / "release" / _WIN_SANDBOX_BINARY_NAME,
@@ -36,6 +37,8 @@ _WIN_SANDBOX_REL_CANDIDATES: tuple[Path, ...] = (
 )
 _LIVE_PROBE_TIMEOUT_SECONDS = 5.0
 _WIN_LIVE_PROBE_TIMEOUT_SECONDS = 10.0
+_WIN_TIMEOUT_CLEANUP_GRACE_SECONDS = 5.0
+_WIN_HELPER_TIMEOUT_EXIT_CODE = 124
 _MAX_WIN_PROFILE_NAME_LEN = 64
 _SANDBOX_UDS_MOUNT_PATH = "/tmp/codex-proxy.sock"
 
@@ -122,6 +125,163 @@ def _is_subpath(child: Path, parent: Path) -> bool:
 def _path_dedup_key(path: Path) -> str:
     """Return a platform-normalized deduplication key for ``path``."""
     return os.path.normcase(str(path))
+
+
+def _is_within_granted_roots(candidate: Path, granted_roots: Sequence[Path]) -> bool:
+    """Return True iff canonical ``candidate`` is equal to or nested inside any granted root."""
+    try:
+        resolved_candidate = candidate.resolve()
+    except OSError:
+        return False
+    for root in granted_roots:
+        try:
+            resolved_root = root.resolve()
+        except OSError:
+            continue
+        if _is_subpath(resolved_candidate, resolved_root):
+            return True
+    return False
+
+
+def _resolve_system_python_posix() -> str:
+    """Return a POSIX ``python3`` binary outside ``$HOME`` (safe when ``$HOME`` is hidden)."""
+    home_dir = _resolve_home_dir()
+    resolved_home: Path | None = None
+    if home_dir is not None:
+        with contextlib.suppress(OSError):
+            resolved_home = home_dir.resolve()
+
+    tmp_root: Path | None = None
+    with contextlib.suppress(OSError):
+        candidate_tmp = Path("/tmp")
+        if candidate_tmp.exists():
+            tmp_root = candidate_tmp.resolve()
+
+    def _is_usable(candidate: Path) -> bool:
+        if not candidate.is_file() or not os.access(candidate, os.X_OK):
+            return False
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            return False
+        if not resolved.is_file():
+            return False
+        if resolved_home is not None and (
+            _is_subpath(candidate, resolved_home) or _is_subpath(resolved, resolved_home)
+        ):
+            return False
+        return not (
+            tmp_root is not None
+            and (_is_subpath(candidate, tmp_root) or _is_subpath(resolved, tmp_root))
+        )
+
+    for fixed_candidate in (
+        Path("/usr/bin/python3"),
+        Path("/opt/homebrew/bin/python3"),
+        Path("/usr/local/bin/python3"),
+    ):
+        if _is_usable(fixed_candidate):
+            return str(fixed_candidate)
+
+    for raw_dir in os.environ.get("PATH", "").split(os.pathsep):
+        if not raw_dir:
+            continue
+        for exe_name in ("python3", "python"):
+            candidate = Path(raw_dir) / exe_name
+            if _is_usable(candidate):
+                return str(candidate)
+
+    return "/usr/bin/python3"
+
+
+def _prepare_read_only_placeholders(
+    writable_roots: Sequence[Path],
+    read_only_paths: Sequence[str],
+    created_dirs: list[Path],
+) -> None:
+    """Create temporary empty placeholder dirs for nonexistent relative ``read_only_paths``.
+
+    Only creates directories strictly contained inside existing ``writable_roots``, rejecting
+    ``..`` traversal, absolute paths, and symlink components. Records only newly created
+    directories into ``created_dirs`` so callers can remove them in reverse order on teardown.
+    """
+    resolved_bases: list[Path] = []
+    seen_bases: set[str] = set()
+    for raw_base in writable_roots:
+        try:
+            resolved_base = raw_base.resolve()
+        except OSError:
+            continue
+        if not resolved_base.is_dir():
+            continue
+        key = _path_dedup_key(resolved_base)
+        if key not in seen_bases:
+            seen_bases.add(key)
+            resolved_bases.append(resolved_base)
+
+    for protected in read_only_paths:
+        cleaned = protected.strip()
+        if not cleaned or "\x00" in cleaned:
+            continue
+        norm = cleaned.replace("\\", "/")
+        has_drive_prefix = len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha()
+        if (
+            norm.startswith("/")
+            or has_drive_prefix
+            or PurePosixPath(norm).is_absolute()
+            or PureWindowsPath(cleaned).is_absolute()
+        ):
+            continue
+        raw_parts = [part for part in norm.split("/") if part]
+        if ".." in raw_parts:
+            continue
+        parts = [part for part in raw_parts if part != "."]
+        if not parts:
+            continue
+
+        for base in resolved_bases:
+            current = base
+            for idx, part in enumerate(parts):
+                nxt = current / part
+                if nxt.is_symlink():
+                    break
+                if nxt.exists():
+                    try:
+                        resolved_nxt = nxt.resolve()
+                    except OSError:
+                        break
+                    if not _is_subpath(resolved_nxt, base):
+                        break
+                    if idx < len(parts) - 1 and not resolved_nxt.is_dir():
+                        break
+                    current = nxt
+                    continue
+
+                try:
+                    resolved_parent = current.resolve()
+                except OSError:
+                    break
+                if not _is_subpath(resolved_parent, base):
+                    break
+                try:
+                    nxt.mkdir(exist_ok=False)
+                except FileExistsError:
+                    # Another process created it concurrently; do not claim ownership.
+                    if nxt.is_symlink() or not nxt.is_dir():
+                        break
+                    current = nxt
+                    continue
+                except OSError:
+                    break
+                created_dirs.append(nxt)
+                current = nxt
+
+
+def _cleanup_placeholder_dirs(created_dirs: Sequence[Path]) -> None:
+    """Remove temporary placeholder directories in reverse creation order."""
+    for placeholder_dir in reversed(created_dirs):
+        with contextlib.suppress(OSError):
+            placeholder_dir.rmdir()
 
 
 def _network_requires_proxy(profile: PermissionProfile) -> bool:
@@ -227,6 +387,12 @@ def materialize_denied_globs(
     if not normalized_patterns:
         return ()
 
+    if max_entries < 1:
+        raise SandboxUnavailableError(
+            f"denied_globs scan exceeded max_entries={max_entries} while scanning "
+            f"{workspace_root}; failing closed."
+        )
+
     parsed_patterns: list[list[str]] = [pat.split("/") for pat in normalized_patterns]
     case_insensitive = sys.platform == "win32"
 
@@ -248,6 +414,15 @@ def materialize_denied_globs(
     seen_matched: set[str] = set()
     visited = 0
 
+    def _advance_scanned(root: Path) -> None:
+        nonlocal visited
+        visited += 1
+        if visited > max_entries:
+            raise SandboxUnavailableError(
+                f"denied_globs scan exceeded max_entries={max_entries} while scanning {root}; "
+                "failing closed."
+            )
+
     def _record_match(candidate: Path) -> None:
         try:
             resolved_candidate = candidate.resolve()
@@ -261,11 +436,8 @@ def materialize_denied_globs(
             matched.append(resolved_candidate)
 
     for root in scan_roots:
-        if visited >= max_entries:
-            break
-
         if root.is_file():
-            visited += 1
+            _advance_scanned(root)
             if any(
                 _match_glob_parts((root.name,), pat, case_insensitive=case_insensitive)
                 for pat in parsed_patterns
@@ -290,10 +462,7 @@ def materialize_denied_globs(
 
             next_dirnames: list[str] = []
             for dname in dirnames:
-                visited += 1
-                if visited > max_entries:
-                    next_dirnames = []
-                    break
+                _advance_scanned(root)
                 dpath = current_dir / dname
                 rel_parts = (*dir_prefix, dname)
                 if dpath.is_symlink():
@@ -317,13 +486,9 @@ def materialize_denied_globs(
                     next_dirnames.append(dname)
 
             dirnames[:] = next_dirnames
-            if visited > max_entries:
-                break
 
             for fname in filenames:
-                visited += 1
-                if visited > max_entries:
-                    break
+                _advance_scanned(root)
                 fpath = current_dir / fname
                 if fpath.is_symlink():
                     try:
@@ -338,9 +503,6 @@ def materialize_denied_globs(
                     for pat in parsed_patterns
                 ):
                     _record_match(fpath)
-
-            if visited > max_entries:
-                break
 
     return tuple(matched)
 
@@ -375,19 +537,17 @@ class WindowsRustSandboxBackend:
         self._explicit_binary = Path(binary_path) if binary_path is not None else None
 
     def resolve_binary(self) -> Path | None:
-        """Locate ``codex-win-sandbox.exe`` via explicit path, env, bundle, exe-dir, or repo."""
+        """Locate ``codex-win-sandbox.exe`` strictly from trusted installation locations.
+
+        Never searches untrusted ``Path.cwd()`` or ambient ``PATH``.
+        """
         if self._explicit_binary is not None:
             return self._explicit_binary if self._explicit_binary.is_file() else None
 
-        env_override = os.environ.get(_WIN_SANDBOX_ENV_VAR)
+        env_override = os.environ.get(_WIN_SANDBOX_ENV_VAR, "").strip()
         if env_override:
             env_path = Path(env_override)
-            if env_path.is_file():
-                return env_path
-
-        bundled = Path(__file__).resolve().parent / "_bin" / _WIN_SANDBOX_BINARY_NAME
-        if bundled.is_file():
-            return bundled
+            return env_path if env_path.is_file() else None
 
         # Packaged/frozen executables (e.g. Desktop release) ship the helper adjacent
         # to sys.executable or inside an adjacent `_bin/` directory.
@@ -399,21 +559,19 @@ class WindowsRustSandboxBackend:
             if exe_candidate.is_file():
                 return exe_candidate
 
-        search_roots: list[Path] = []
-        for anchor in (Path(__file__).resolve().parent, Path.cwd().resolve()):
-            for candidate_root in (anchor, *anchor.parents):
-                if candidate_root not in search_roots:
-                    search_roots.append(candidate_root)
+        bundled = Path(__file__).resolve().parent / "_bin" / _WIN_SANDBOX_BINARY_NAME
+        if bundled.is_file():
+            return bundled
 
-        for root in search_roots:
-            for rel_candidate in _WIN_SANDBOX_REL_CANDIDATES:
-                candidate = root / rel_candidate
-                if candidate.is_file():
-                    return candidate
-
-        which_hit = shutil.which(_WIN_SANDBOX_BINARY_NAME) or shutil.which("codex-win-sandbox")
-        if which_hit:
-            return Path(which_hit)
+        # Development repo checkout lookup is strictly anchored to this package file
+        # (never Path.cwd()) and gated behind explicit opt-in CODEX_ALLOW_DEV_SANDBOX_BIN=1.
+        if os.environ.get(_WIN_SANDBOX_ALLOW_DEV_ENV_VAR) == "1":
+            anchor = Path(__file__).resolve().parent
+            for root in (anchor, *anchor.parents):
+                for rel_candidate in _WIN_SANDBOX_REL_CANDIDATES:
+                    candidate = root / rel_candidate
+                    if candidate.is_file():
+                        return candidate
 
         return None
 
@@ -662,6 +820,7 @@ class WindowsRustSandboxBackend:
                 seen_bases.add(base_key)
                 overlay_bases.append(base)
 
+        granted_roots: list[Path] = [resolved_cwd, *resolved_readable, *resolved_writable]
         seen_ro_paths: set[str] = set()
         for protected in spec.profile.read_only_paths:
             cleaned = protected.strip()
@@ -675,6 +834,8 @@ class WindowsRustSandboxBackend:
             )
             for candidate in candidates:
                 resolved_candidate = candidate.resolve()
+                if not _is_within_granted_roots(resolved_candidate, granted_roots):
+                    continue
                 if not resolved_candidate.exists():
                     continue
                 cand_key = _path_dedup_key(resolved_candidate)
@@ -919,6 +1080,8 @@ class LinuxBwrapSandboxBackend:
             bound_roots.append(root_path)
 
         # Overlay protected paths as read-only on top of writable roots (or cwd if read-only).
+        # Never bind external paths outside granted roots (H2).
+        granted_roots: list[Path] = [spec.cwd, *resolved_readable, *bound_roots]
         overlay_bases = bound_roots if bound_roots else [spec.cwd]
         seen_overlays: set[str] = set()
         for protected in spec.profile.read_only_paths:
@@ -932,6 +1095,8 @@ class LinuxBwrapSandboxBackend:
                 else [base / prot_path for base in overlay_bases]
             )
             for candidate in candidates:
+                if not has_wildcard_root and not _is_within_granted_roots(candidate, granted_roots):
+                    continue
                 overlay_str = str(candidate)
                 if overlay_str not in seen_overlays:
                     seen_overlays.add(overlay_str)
@@ -962,13 +1127,13 @@ class LinuxBwrapSandboxBackend:
         if use_uds_proxy and spec.proxy_unix_socket is not None:
             argv.extend(["--bind", str(spec.proxy_unix_socket), _SANDBOX_UDS_MOUNT_PATH])
             shim_code = build_uds_proxy_shim_code(_SANDBOX_UDS_MOUNT_PATH)
+            system_python = _resolve_system_python_posix()
             argv.extend(
                 [
                     "--chdir",
                     str(spec.cwd),
                     "--",
-                    "/usr/bin/env",
-                    "python3",
+                    system_python,
                     "-c",
                     shim_code,
                     "/bin/sh",
@@ -1140,6 +1305,7 @@ class MacOSSeatbeltSandboxBackend:
             lines.append(f'(allow file-read* (subpath "{escaped}"))')
             lines.append(f'(allow file-write* (subpath "{escaped}"))')
 
+        granted_roots: list[Path] = [spec.cwd, *resolved_readable, *resolved_roots]
         overlay_bases = resolved_roots if resolved_roots else [spec.cwd]
         seen_protected: set[str] = set()
         for protected in spec.profile.read_only_paths:
@@ -1153,6 +1319,8 @@ class MacOSSeatbeltSandboxBackend:
                 else [base / prot_path for base in overlay_bases]
             )
             for candidate in candidates:
+                if not has_wildcard_root and not _is_within_granted_roots(candidate, granted_roots):
+                    continue
                 real_candidate = os.path.realpath(candidate)
                 if real_candidate not in seen_protected:
                     seen_protected.add(real_candidate)
@@ -1320,6 +1488,25 @@ async def execute_sandboxed_command(
         profile_name: str | None = None
 
         async with contextlib.AsyncExitStack() as stack:
+            if isinstance(
+                selected_backend,
+                (WindowsRustSandboxBackend, LinuxBwrapSandboxBackend),
+            ) and effective_profile.read_only_paths:
+                writable_root_dirs: list[Path] = []
+                for raw_root in effective_profile.writable_roots:
+                    cleaned = raw_root.strip()
+                    if not cleaned or cleaned == "*":
+                        continue
+                    writable_root_dirs.append(_resolve_root_path(cleaned, resolved_cwd))
+                if writable_root_dirs:
+                    created_placeholders: list[Path] = []
+                    stack.callback(_cleanup_placeholder_dirs, created_placeholders)
+                    _prepare_read_only_placeholders(
+                        writable_root_dirs,
+                        effective_profile.read_only_paths,
+                        created_placeholders,
+                    )
+
             if effective_profile.network.enabled:
                 endpoint: SandboxProxyEndpoint | None = None
                 if isinstance(selected_backend, WindowsRustSandboxBackend):
@@ -1356,7 +1543,23 @@ async def execute_sandboxed_command(
                         if effective_env is not None
                         else dict(os.environ)
                     )
-                    base_env.update(endpoint.proxy_env)
+                    if isinstance(selected_backend, WindowsRustSandboxBackend):
+                        # Strip host loopback proxy URLs; the in-sandbox Rust
+                        # --internal-pipe-proxy-shim binds intra-AppContainer 127.0.0.1
+                        # and injects HTTP_PROXY/HTTPS_PROXY/NO_PROXY for the child.
+                        for proxy_key in (
+                            "HTTP_PROXY",
+                            "HTTPS_PROXY",
+                            "http_proxy",
+                            "https_proxy",
+                            "NO_PROXY",
+                            "no_proxy",
+                        ):
+                            base_env.pop(proxy_key, None)
+                        if endpoint.pipe_name is not None:
+                            base_env["CODEX_SANDBOX_PROXY_PIPE"] = endpoint.pipe_name
+                    else:
+                        base_env.update(endpoint.proxy_env)
                     effective_env = base_env
 
             spec = SandboxCommandSpec(
@@ -1372,16 +1575,29 @@ async def execute_sandboxed_command(
                 profile_name=profile_name,
             )
             wrapped_argv = selected_backend.build_argv(spec)
-            return await run_command_bounded(
+            is_win_backend = isinstance(selected_backend, WindowsRustSandboxBackend)
+            outer_timeout = (
+                timeout_seconds + _WIN_TIMEOUT_CLEANUP_GRACE_SECONDS
+                if is_win_backend
+                else timeout_seconds
+            )
+            result = await run_command_bounded(
                 command,
                 cwd=cwd,
                 env=effective_env,
-                timeout_seconds=timeout_seconds,
+                timeout_seconds=outer_timeout,
                 max_output_bytes=effective_max_output,
                 on_stdout=on_stdout,
                 on_stderr=on_stderr,
                 argv=wrapped_argv,
             )
+            if (
+                is_win_backend
+                and result.exit_code == _WIN_HELPER_TIMEOUT_EXIT_CODE
+                and not result.timed_out
+            ):
+                result.timed_out = True
+            return result
 
     if effective_trust_mode == ExecutionTrustMode.TRUSTED_LOCAL_DEV:
         return await run_command_bounded(
