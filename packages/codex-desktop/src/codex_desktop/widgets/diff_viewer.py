@@ -518,18 +518,82 @@ class _DiffCodeEditor(QPlainTextEdit):
 
 
 class _ChangedFileDelegate(QStyledItemDelegate):
-    """Paints each changed file row: colored status badge | elided path | +added -removed."""
+    """Paints each changed file row: status badge | elided path | [-removed | +added] columns."""
 
     ROW_HEIGHT = 26
     BADGE_SIZE = 16
     MARGIN = 6
+    STATS_GAP = 10
 
     def __init__(self, parent: QWidget | None = None, *, theme: ThemeName = "dark") -> None:
         super().__init__(parent)
         self._theme: ThemeName = theme
+        self._del_col_width: int = 0
+        self._add_col_width: int = 0
+
+    @staticmethod
+    def stats_font() -> QFont:
+        font = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+        font.setPointSize(9)
+        return font
 
     def set_theme_mode(self, theme: ThemeName) -> None:
         self._theme = theme
+
+    def set_column_widths(self, del_col_width: int, add_col_width: int) -> None:
+        """Set fixed per-column pixel widths for aligned left ``-removed`` and right ``+added``."""
+        self._del_col_width = max(0, del_col_width)
+        self._add_col_width = max(0, add_col_width)
+
+    @property
+    def del_col_width(self) -> int:
+        return self._del_col_width
+
+    @property
+    def add_col_width(self) -> int:
+        return self._add_col_width
+
+    def compute_stat_column_rects(
+        self,
+        rect: QRect,
+        del_text: str,
+        add_text: str,
+    ) -> tuple[QRect, QRect, int]:
+        """Compute fixed left (deletions) and right (additions) column rects for a row.
+
+        Returns ``(del_rect, add_rect, total_stats_w)``. When there are no stats to display
+        across the list and in this row, returns two empty rects and ``0``.
+        """
+        stats_fm = QFontMetrics(self.stats_font())
+        min_col = stats_fm.horizontalAdvance("-99")
+        has_any_stats = (
+            self._del_col_width > 0
+            or self._add_col_width > 0
+            or bool(del_text)
+            or bool(add_text)
+        )
+        if not has_any_stats:
+            return QRect(), QRect(), 0
+
+        del_col_w = max(
+            self._del_col_width,
+            stats_fm.horizontalAdvance(del_text) if del_text else 0,
+            min_col,
+        )
+        add_col_w = max(
+            self._add_col_width,
+            stats_fm.horizontalAdvance(add_text) if add_text else 0,
+            min_col,
+        )
+        total_stats_w = del_col_w + self.STATS_GAP + add_col_w
+        right_edge = rect.right() - self.MARGIN
+        add_x = right_edge - add_col_w
+        del_x = add_x - self.STATS_GAP - del_col_w
+        return (
+            QRect(del_x, rect.top(), del_col_w, rect.height()),
+            QRect(add_x, rect.top(), add_col_w, rect.height()),
+            total_stats_w,
+        )
 
     def sizeHint(
         self,
@@ -584,35 +648,40 @@ class _ChangedFileDelegate(QStyledItemDelegate):
         painter.setPen(QColor("#FFFFFF"))
         painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, letter)
 
-        # Right-aligned per-file +added -removed stats
-        stats_font = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
-        stats_font.setPointSize(9)
-        stats_fm = QFontMetrics(stats_font)
-        add_text = f"+{added}" if added > 0 else ""
+        # Two strict right-aligned columns matching the diff scrollbar below:
+        #   Left column:  deletions (-removed, red)
+        #   Right column: additions (+added, green)
+        stats_font = self.stats_font()
         del_text = f"-{removed}" if removed > 0 else ""
-        stats_gap = 6 if (add_text and del_text) else 0
-        add_w = stats_fm.horizontalAdvance(add_text) if add_text else 0
-        del_w = stats_fm.horizontalAdvance(del_text) if del_text else 0
-        total_stats_w = add_w + stats_gap + del_w
+        add_text = f"+{added}" if added > 0 else ""
+        del_rect, add_rect, total_stats_w = self.compute_stat_column_rects(
+            rect,
+            del_text,
+            add_text,
+        )
 
-        right_edge = rect.right() - self.MARGIN
         if total_stats_w > 0:
+            divider_x = add_rect.left() - self.STATS_GAP // 2
+
+            divider_color = QColor(palette.border_subtle)
+            divider_color.setAlpha(110)
+            painter.setPen(divider_color)
+            painter.drawLine(divider_x, rect.top() + 5, divider_x, rect.bottom() - 5)
+
             painter.setFont(stats_font)
-            cur_x = right_edge - total_stats_w
-            if add_text:
-                painter.setPen(QColor(palette.diff_add_fg))
-                painter.drawText(
-                    QRect(cur_x, rect.top(), add_w, rect.height()),
-                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
-                    add_text,
-                )
-                cur_x += add_w + stats_gap
             if del_text:
                 painter.setPen(QColor(palette.diff_del_fg))
                 painter.drawText(
-                    QRect(cur_x, rect.top(), del_w, rect.height()),
+                    del_rect,
                     Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
                     del_text,
+                )
+            if add_text:
+                painter.setPen(QColor(palette.diff_add_fg))
+                painter.drawText(
+                    add_rect,
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+                    add_text,
                 )
 
         # File path
@@ -924,6 +993,25 @@ class NativeDiffPanelWidget(QWidget):
             else:
                 self._line_stats[path] = count_diff_line_stats(entry.diff)
 
+        # Compute uniform two-column widths across all files so left (-removed)
+        # and right (+added) numbers stay strictly aligned vertically.
+        max_added = max((a for a, _ in self._line_stats.values()), default=0)
+        max_removed = max((r for _, r in self._line_stats.values()), default=0)
+        if max_added > 0 or max_removed > 0:
+            fm = QFontMetrics(self._file_delegate.stats_font())
+            min_col = fm.horizontalAdvance("-99")
+            del_col_w = max(
+                min_col,
+                fm.horizontalAdvance(f"-{max_removed}") if max_removed > 0 else 0,
+            )
+            add_col_w = max(
+                min_col,
+                fm.horizontalAdvance(f"+{max_added}") if max_added > 0 else 0,
+            )
+            self._file_delegate.set_column_widths(del_col_w, add_col_w)
+        else:
+            self._file_delegate.set_column_widths(0, 0)
+
         self._override_file_count = None
         self._header_label.setText(tr("diff.header", count=len(self._changes)))
         self._refresh_total_stats_label()
@@ -938,7 +1026,7 @@ class NativeDiffPanelWidget(QWidget):
                 item.setData(_ROLE_KIND, entry.kind)
                 item.setData(_ROLE_ADDED, added)
                 item.setData(_ROLE_REMOVED, removed)
-                stats_tip = f" (+{added} / -{removed})" if (added or removed) else ""
+                stats_tip = f" (-{removed} / +{added})" if (added or removed) else ""
                 item.setToolTip(f"{entry.kind}: {path}{stats_tip}")
                 self._file_list.addItem(item)
         finally:
@@ -1066,10 +1154,10 @@ class NativeDiffPanelWidget(QWidget):
             return
         palette = THEME_PALETTES[self._theme]
         self._total_stats_label.setText(
-            f'<span style="color: {html_escape(palette.diff_add_fg)}; font-weight: 600;">'
-            f"+{total_added}</span> "
             f'<span style="color: {html_escape(palette.diff_del_fg)}; font-weight: 600;">'
-            f"-{total_removed}</span>"
+            f"-{total_removed}</span> "
+            f'<span style="color: {html_escape(palette.diff_add_fg)}; font-weight: 600;">'
+            f"+{total_added}</span>"
         )
         self._total_stats_label.show()
 

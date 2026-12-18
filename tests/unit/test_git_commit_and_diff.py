@@ -13,6 +13,7 @@ from typing import Any
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
+from PySide6.QtCore import QRect
 from PySide6.QtWidgets import QApplication
 
 from codex_core import (
@@ -334,9 +335,11 @@ async def test_native_diff_panel_minimap_stats_autoscroll_and_commit_signals() -
         await asyncio.sleep(0.02)
         app.processEvents()
 
-        # Total header stats reflect BOTH files: (+2/-1) + (+2/-0) = +4 -1
-        assert "+4" in widget.total_stats_label.text()
-        assert "-1" in widget.total_stats_label.text()
+        # Total header stats reflect BOTH files: (-1 / +2) + (-0 / +2) = -1 +4
+        total_html = widget.total_stats_label.text()
+        assert "-1" in total_html
+        assert "+4" in total_html
+        assert total_html.index("-1") < total_html.index("+4")
         assert widget.total_stats_label.isHidden() is False
 
         # Headers stripped, full-document rendered, minimap scrollbar populated, auto-scrolled!
@@ -363,6 +366,70 @@ async def test_native_diff_panel_minimap_stats_autoscroll_and_commit_signals() -
         assert widget.commit_button.isEnabled()
         widget.commit_button.click()
         assert commit_hits == [("feat: test commit", "- details")]
+    finally:
+        widget.close()
+        app.processEvents()
+
+
+def test_changed_files_stats_strict_two_column_alignment() -> None:
+    app = _ensure_qapp()
+    widget = NativeDiffPanelWidget(theme="dark")
+    widget.resize(420, 480)
+    widget.show()
+    try:
+        widget.set_changes(
+            {
+                "added_only.py": FileChangeEntry(path="added_only.py", kind="create", diff=""),
+                "both.py": FileChangeEntry(path="both.py", kind="modify", diff=""),
+                "removed_only.py": FileChangeEntry(path="removed_only.py", kind="delete", diff=""),
+            },
+            line_stats={
+                "added_only.py": (3, 0),
+                "both.py": (190, 82),
+                "removed_only.py": (0, 15),
+            },
+        )
+        app.processEvents()
+
+        delegate = widget._file_delegate
+        assert delegate.del_col_width > 0
+        assert delegate.add_col_width > 0
+
+        row_rect = QRect(0, 0, 380, 26)
+        del_only_add, add_only_add, total_a = delegate.compute_stat_column_rects(
+            row_rect,
+            "",
+            "+3",
+        )
+        del_both, add_both, total_b = delegate.compute_stat_column_rects(
+            row_rect,
+            "-82",
+            "+190",
+        )
+        del_only_rem, add_only_rem, total_c = delegate.compute_stat_column_rects(
+            row_rect,
+            "-15",
+            "",
+        )
+
+        # All rows share the exact same left (-removed) and right (+added) column bounds.
+        assert del_only_add == del_both == del_only_rem
+        assert add_only_add == add_both == add_only_rem
+        assert total_a == total_b == total_c > 0
+
+        # Strict left-to-right column separation: deletions on the left, additions on the right.
+        assert del_both.right() < add_both.left()
+        assert add_both.left() - del_both.right() - 1 == delegate.STATS_GAP
+
+        # Header totals also render deletions on the left and additions on the right.
+        total_html = widget.total_stats_label.text()
+        assert "-97" in total_html
+        assert "+193" in total_html
+        assert total_html.index("-97") < total_html.index("+193")
+
+        # Offscreen paint completes cleanly across all three row variants.
+        pixmap = widget.grab()
+        assert not pixmap.isNull()
     finally:
         widget.close()
         app.processEvents()
