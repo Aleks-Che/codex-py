@@ -26,11 +26,19 @@ from codex_core.sandbox import (
     _cleanup_placeholder_dirs,
     _compute_windows_lock_timeout_ms,
     _coordinated_read_only_placeholders,
+    _is_symlink_or_reparse_point,
+    _placeholder_state_files,
     _prepare_read_only_placeholders,
+    _query_dir_identity,
     _read_windows_status,
     _read_windows_status_timed_out,
     _recover_windows_acl_journal,
+    _resolve_in_root_read_only_paths,
+    _resolve_placeholder_state_root,
+    _resolve_placeholder_targets,
     _resolve_system_python_posix,
+    _split_os_relative_segments,
+    _walk_and_validate_relative_path,
     execute_sandboxed_command,
     materialize_denied_globs,
     select_sandbox_backend,
@@ -1365,30 +1373,60 @@ def test_t1_linux_coordinated_placeholders_refcount_and_dead_pid_pruning(
     assert not nested_dir.exists()
     assert existing_git.is_dir()
 
-    # Dead-PID lease pruning cleans up stale placeholders from crashed runs.
+    # Dead-PID lease pruning cleans up stale placeholders from crashed runs using
+    # per-canonical-placeholder state files + [st_dev, st_ino] identity verification (U2).
     orphan_dir = workspace / ".orphan_codex"
     orphan_dir.mkdir()
+    orphan_resolved = orphan_dir.resolve()
+    orphan_id = _query_dir_identity(orphan_resolved)
+    assert orphan_id is not None
     state_files = list(state_dir.glob("*.json"))
     assert state_files == []
 
-    # Seed state file with a guaranteed-dead PID lease for orphan_dir, then acquire a new lease.
+    # Seed per-placeholder state file with a guaranteed-dead PID lease for orphan_dir.
+    _orphan_lock, orphan_state_file = _placeholder_state_files(state_dir, orphan_resolved)
+    orphan_state_file.write_text(
+        json.dumps(
+            {
+                "path": str(orphan_resolved),
+                "managed": True,
+                "identity": orphan_id,
+                "leases": [[999_999_999, "dead-crash-token"]],
+            }
+        ),
+        encoding="utf-8",
+    )
+
     with _coordinated_read_only_placeholders(
         [workspace],
         [".codex"],
         state_dir=state_dir,
     ):
-        state_files = list(state_dir.glob("*.json"))
-        assert len(state_files) == 1
-        state_file = state_files[0]
-        state_data = json.loads(state_file.read_text(encoding="utf-8"))
-        state_data["placeholders"][str(orphan_dir.resolve())] = [
-            {"pid": 999_999_999, "token": "dead-crash-token"}
-        ]
-        state_file.write_text(json.dumps(state_data), encoding="utf-8")
+        assert codex_dir.is_dir()
 
-    # Exiting the lease pruned dead PID 999_999_999 and removed orphan_dir!
+    # Exiting the lease swept dead PID 999_999_999 and removed orphan_dir!
     assert not orphan_dir.exists()
     assert not codex_dir.exists()
+    assert list(state_dir.glob("*.json")) == []
+
+    # Replacement-directory safety: if a managed placeholder is replaced with a different
+    # directory identity before release, release MUST preserve the replacement cleanly.
+    replacement_dir = workspace / ".replaced_codex"
+    with _coordinated_read_only_placeholders(
+        [workspace],
+        [".replaced_codex"],
+        state_dir=state_dir,
+    ):
+        assert replacement_dir.is_dir()
+        _rep_lock, rep_state_file = _placeholder_state_files(state_dir, replacement_dir.resolve())
+        rep_state = json.loads(rep_state_file.read_text(encoding="utf-8"))
+        # Mutate stored identity to simulate directory replacement (different inode/dev).
+        rep_state["identity"] = [rep_state["identity"][0], rep_state["identity"][1] + 999_999]
+        rep_state_file.write_text(json.dumps(rep_state), encoding="utf-8")
+
+    assert replacement_dir.is_dir(), "Replacement directory must NEVER be deleted on release!"
+    assert list(state_dir.glob("*.json")) == []
+    replacement_dir.rmdir()
 
 
 async def test_t2_recover_windows_acl_journal_fails_loudly_on_errors(
@@ -1766,3 +1804,482 @@ async def test_t9_windows_status_stderr_fallback_when_status_file_missing_or_cor
     )
     assert res.exit_code == 124
     assert res.timed_out is True
+
+
+# ---------------------------------------------------------------------------
+# 8. Fourth Review Fixes: U2, U4, U6, U7, U8
+# ---------------------------------------------------------------------------
+
+
+def test_u2_linux_placeholders_coordinate_across_ancestor_and_descendant_bases(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "ws_u2_anc_desc"
+    nested = workspace / "nested"
+    nested.mkdir(parents=True)
+    shared_codex = nested / ".codex"
+    state_dir = tmp_path / "u2_state"
+    assert not shared_codex.exists()
+
+    # Process A uses ancestor writable root `workspace` protecting `nested/.codex`.
+    # Process B uses descendant writable root `workspace/nested` protecting `.codex`.
+    cm_a = _coordinated_read_only_placeholders(
+        [workspace],
+        ["nested/.codex"],
+        state_dir=state_dir,
+    )
+    cm_b = _coordinated_read_only_placeholders(
+        [nested],
+        [".codex"],
+        state_dir=state_dir,
+    )
+
+    linux_backend = LinuxBwrapSandboxBackend(bwrap_path="/usr/bin/bwrap")
+    profile_b = PermissionProfile(
+        name="u2-b",
+        writable_roots=[str(nested.resolve())],
+        readable_roots=[],
+        read_only_paths=[".codex"],
+        denied_globs=[],
+        network=NetworkPolicy(enabled=False),
+    )
+
+    cm_a.__enter__()
+    try:
+        assert shared_codex.is_dir()
+        cm_b.__enter__()
+        try:
+            state_files = list(state_dir.glob("*.json"))
+            assert len(state_files) == 1, (
+                f"Expected one canonical placeholder state file, got {state_files}"
+            )
+            state_payload = json.loads(state_files[0].read_text(encoding="utf-8"))
+            assert state_payload["managed"] is True
+            assert len(state_payload["leases"]) == 2
+
+            # Release A while B is STILL active!
+            cm_a.__exit__(None, None, None)
+            assert shared_codex.is_dir(), (
+                "Releasing ancestor-base lease A deleted shared placeholder still leased by B!"
+            )
+
+            # B builds --ro-bind (NEVER --ro-bind-try) for the still-alive placeholder!
+            argv_b = linux_backend.build_argv(
+                SandboxCommandSpec(
+                    command="echo hi",
+                    cwd=nested,
+                    profile=profile_b,
+                    require_existing_read_only_paths=True,
+                )
+            )
+            assert "--ro-bind-try" not in argv_b
+            codex_idx = argv_b.index(str(shared_codex.resolve()))
+            assert argv_b[codex_idx - 1] == "--ro-bind"
+        finally:
+            cm_b.__exit__(None, None, None)
+    except BaseException:
+        cm_a.__exit__(None, None, None)
+        raise
+
+    # After B also releases, shared placeholder is removed cleanly and nested dir stays.
+    assert not shared_codex.exists()
+    assert nested.is_dir()
+    assert list(state_dir.glob("*.json")) == []
+
+
+def test_u2_linux_placeholders_ignore_different_tmpdir_temp_tmp_envs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "ws_u2_tmpdir"
+    workspace.mkdir()
+    codex_dir = workspace / ".codex"
+    tmp_a = tmp_path / "tmp_a"
+    tmp_b = tmp_path / "tmp_b"
+    tmp_a.mkdir()
+    tmp_b.mkdir()
+
+    monkeypatch.delenv("CODEX_SANDBOX_PLACEHOLDER_STATE_DIR", raising=False)
+    if os.name == "nt":
+        stable_localappdata = tmp_path / "stable_localappdata"
+        stable_localappdata.mkdir()
+        monkeypatch.setenv("LOCALAPPDATA", str(stable_localappdata))
+
+    # Process A runs with TMPDIR/TEMP/TMP pointing to tmp_a.
+    for var in ("TMPDIR", "TEMP", "TMP"):
+        monkeypatch.setenv(var, str(tmp_a))
+    root_a = _resolve_placeholder_state_root()
+    assert not str(root_a).startswith(str(tmp_a))
+
+    cm_a = _coordinated_read_only_placeholders([workspace], [".codex"])
+    cm_a.__enter__()
+    try:
+        assert codex_dir.is_dir()
+
+        # Process B runs with completely different TMPDIR/TEMP/TMP pointing to tmp_b.
+        for var in ("TMPDIR", "TEMP", "TMP"):
+            monkeypatch.setenv(var, str(tmp_b))
+        root_b = _resolve_placeholder_state_root()
+        assert root_a == root_b, f"State root drifted across TMPDIR values: {root_a} vs {root_b}"
+        assert not str(root_b).startswith(str(tmp_b))
+
+        cm_b = _coordinated_read_only_placeholders([workspace], [".codex"])
+        cm_b.__enter__()
+        try:
+            # Release A while B is active -> placeholder MUST remain alive!
+            cm_a.__exit__(None, None, None)
+            assert codex_dir.is_dir(), (
+                "Releasing A deleted placeholder despite B holding lease under different TMPDIR!"
+            )
+        finally:
+            cm_b.__exit__(None, None, None)
+    except BaseException:
+        cm_a.__exit__(None, None, None)
+        raise
+
+    assert not codex_dir.exists()
+
+
+async def test_u4_wildcard_writable_root_materializes_placeholders_and_emits_ro_bind_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "ws_u4_wildcard"
+    (workspace / "existing").mkdir(parents=True)
+    abs_missing = (tmp_path / "abs_u4_missing" / ".codex").resolve()
+    expected_rel_codex = (workspace / ".codex").resolve()
+    assert not expected_rel_codex.exists()
+    assert not abs_missing.exists()
+
+    state_dir = tmp_path / "u4_state"
+    monkeypatch.setenv("CODEX_SANDBOX_PLACEHOLDER_STATE_DIR", str(state_dir))
+
+    backend = LinuxBwrapSandboxBackend(bwrap_path="/usr/bin/bwrap")
+    monkeypatch.setattr(backend, "enforces_isolation", lambda _profile=None: (True, "ok"))
+
+    seen_argvs: list[list[str]] = []
+    existed_at_spawn: list[tuple[bool, bool]] = []
+
+    async def _fake_run(
+        command: str,
+        *,
+        cwd: Path,
+        env: object = None,
+        timeout_seconds: float = 60.0,
+        max_output_bytes: int | None = None,
+        on_stdout: object = None,
+        on_stderr: object = None,
+        argv: list[str] | None = None,
+    ) -> CommandResult:
+        del command, cwd, env, timeout_seconds, max_output_bytes, on_stdout, on_stderr
+        assert argv is not None
+        seen_argvs.append(list(argv))
+        existed_at_spawn.append((expected_rel_codex.is_dir(), abs_missing.is_dir()))
+        return CommandResult(exit_code=0, stdout="ok", stderr="", timed_out=False)
+
+    monkeypatch.setattr(sandbox_mod, "run_command_bounded", _fake_run)
+
+    profile = PermissionProfile(
+        name="u4-wildcard",
+        writable_roots=["*"],
+        readable_roots=[],
+        read_only_paths=["existing/../.codex", str(abs_missing)],
+        denied_globs=[],
+        network=NetworkPolicy(enabled=False),
+    )
+    cfg = CodexConfig(
+        execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
+        sandbox_mode=SandboxMode.WORKSPACE_WRITE,
+    )
+
+    res = await execute_sandboxed_command(
+        "echo wildcard",
+        cwd=workspace,
+        config=cfg,
+        profile=profile,
+        backend=backend,
+    )
+    assert res.exit_code == 0
+    assert existed_at_spawn == [(True, True)], (
+        "Wildcard writable_roots=['*'] MUST materialize missing relative and absolute placeholders!"
+    )
+
+    argv = seen_argvs[0]
+    assert "--ro-bind-try" not in argv, f"Unexpected --ro-bind-try in wildcard argv: {argv}"
+    rel_idx = argv.index(str(expected_rel_codex))
+    assert argv[rel_idx - 1] == "--ro-bind"
+    abs_idx = argv.index(str(abs_missing))
+    assert argv[abs_idx - 1] == "--ro-bind"
+
+    # Both placeholders cleaned up after teardown.
+    assert not expected_rel_codex.exists()
+    assert not abs_missing.exists()
+
+    # Fail-closed when uncreatable (parent is a regular file) -> zero spawn!
+    blocking_file = workspace / "blocking_file"
+    blocking_file.write_text("not a dir\n", encoding="utf-8")
+    uncreatable_profile = profile.model_copy(
+        update={"read_only_paths": ["blocking_file/.codex"]}
+    )
+    with pytest.raises(SandboxUnavailableError, match="Failed to prepare read-only placeholder"):
+        await execute_sandboxed_command(
+            "echo must-not-run",
+            cwd=workspace,
+            config=cfg,
+            profile=uncreatable_profile,
+            backend=backend,
+        )
+    assert len(seen_argvs) == 1
+
+    # Direct build_argv with require_existing_read_only_paths=True fails closed on missing target.
+    with pytest.raises(SandboxUnavailableError, match="--ro-bind-try"):
+        backend.build_argv(
+            SandboxCommandSpec(
+                command="echo hi",
+                cwd=workspace,
+                profile=profile,
+                require_existing_read_only_paths=True,
+            )
+        )
+
+
+def test_u6_descendant_rw_regrade_ordering_across_linux_macos_windows(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "ws_u6"
+    external = tmp_path / "external"
+    nested = external / "nested"
+    deep = nested / "deep"
+    sealed = deep / "sealed"
+    deep_git = deep / ".git"
+    workspace.mkdir()
+    sealed.mkdir(parents=True)
+    deep_git.mkdir()
+    deep_env = deep / ".env"
+    deep_env.write_text("SECRET=1\n", encoding="utf-8")
+
+    fake_win_exe = tmp_path / "codex-win-sandbox.exe"
+    fake_win_exe.write_bytes(b"MZ")
+
+    profile = PermissionProfile(
+        name="u6-regrade",
+        writable_roots=[str(workspace.resolve()), str(external.resolve()), str(deep.resolve())],
+        readable_roots=[str(nested.resolve()), str(sealed.resolve())],
+        read_only_paths=[".git", str(nested.resolve()), str(sealed.resolve())],
+        denied_globs=["**/*.env"],
+        network=NetworkPolicy(enabled=False),
+    )
+    spec = SandboxCommandSpec(command="echo u6", cwd=workspace, profile=profile)
+
+    # 1. Linux bwrap: depth-sorted --bind external -> --ro-bind nested -> --bind deep ->
+    #    --ro-bind sealed (and deep/.git after deep, /dev/null .env after all mounts).
+    linux_argv = LinuxBwrapSandboxBackend(bwrap_path="/usr/bin/bwrap").build_argv(spec)
+
+    def _find_pair(argv: list[str], flag: str, path: Path) -> int:
+        target = str(path.resolve())
+        for i in range(len(argv) - 2):
+            if argv[i] == flag and argv[i + 1] == target and argv[i + 2] == target:
+                return i
+        raise AssertionError(f"Expected ({flag}, {target}) in {argv}")
+
+    idx_ext = _find_pair(linux_argv, "--bind", external)
+    idx_nested = _find_pair(linux_argv, "--ro-bind", nested)
+    idx_deep = _find_pair(linux_argv, "--bind", deep)
+    idx_sealed = _find_pair(linux_argv, "--ro-bind", sealed)
+    idx_deep_git = _find_pair(linux_argv, "--ro-bind", deep_git)
+    assert idx_ext < idx_nested < idx_deep < idx_sealed
+    assert idx_deep < idx_deep_git
+    env_idx = linux_argv.index(str(deep_env.resolve()))
+    assert linux_argv[env_idx - 2 : env_idx] == ["--ro-bind", "/dev/null"]
+    assert idx_sealed < env_idx
+
+    # 2. macOS Seatbelt: depth-sorted allow/deny file-write* rules (last rule wins in SBPL).
+    macos_sbpl = MacOSSeatbeltSandboxBackend(
+        sandbox_exec_path="/usr/bin/sandbox-exec"
+    ).build_profile(spec)
+
+    def _sbpl_path(path: Path) -> str:
+        return os.path.realpath(path).replace("\\", "\\\\")
+
+    r_ext = f'(allow file-write* (subpath "{_sbpl_path(external)}"))'
+    r_nested = f'(deny file-write* (subpath "{_sbpl_path(nested)}"))'
+    r_deep = f'(allow file-write* (subpath "{_sbpl_path(deep)}"))'
+    r_sealed = f'(deny file-write* (subpath "{_sbpl_path(sealed)}"))'
+    r_deep_git = f'(deny file-write* (subpath "{_sbpl_path(deep_git)}"))'
+    r_deep_env = f'(deny file-read* file-write* (literal "{_sbpl_path(deep_env)}"))'
+    for rule in (r_ext, r_nested, r_deep, r_sealed, r_deep_git, r_deep_env):
+        assert rule in macos_sbpl, f"Missing rule {rule} in:\n{macos_sbpl}"
+    assert (
+        macos_sbpl.index(r_ext)
+        < macos_sbpl.index(r_nested)
+        < macos_sbpl.index(r_deep)
+        < macos_sbpl.index(r_sealed)
+        < macos_sbpl.index(r_deep_env)
+    )
+    assert macos_sbpl.index(r_deep) < macos_sbpl.index(r_deep_git) < macos_sbpl.index(r_deep_env)
+
+    # 3. Windows AppContainer: passes all four paths to codex-win-sandbox.exe for depth sorting.
+    win_argv = WindowsRustSandboxBackend(binary_path=fake_win_exe).build_argv(spec)
+    win_rw = [win_argv[i + 1] for i, tok in enumerate(win_argv) if tok == "--writable-root"]
+    win_ro = [win_argv[i + 1] for i, tok in enumerate(win_argv) if tok == "--read-only-path"]
+    assert str(external.resolve()) in win_rw
+    assert str(deep.resolve()) in win_rw
+    assert str(nested.resolve()) in win_ro
+    assert str(sealed.resolve()) in win_ro
+
+
+def test_u7_posix_backslash_consistency_and_windows_ntfs_junction_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "ws_u7"
+    workspace.mkdir()
+
+    # Part 1: OS-consistent segment splitting: POSIX treats ONLY '/' as separator while
+    # Windows treats both '\\' and '/' as separators, and validation + path construction
+    # share the exact same segments.
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "name", "posix")
+        assert _split_os_relative_segments(r"existing\..\.codex") == [r"existing\..\.codex"]
+        assert _split_os_relative_segments("existing/../.codex") == ["existing", "..", ".codex"]
+
+        # Verify symlink walk and candidate construction inspect identical POSIX segments
+        # (never splitting backslash into a separate `escape_link` segment on POSIX).
+        inspected: list[str] = []
+
+        def _record_link_check(path: Path) -> bool:
+            inspected.append(path.name)
+            return False
+
+        mp.setattr(sandbox_mod, "_is_symlink_or_reparse_point", _record_link_check)
+        _walk_and_validate_relative_path(
+            workspace,
+            _split_os_relative_segments(r"escape_link\..\.codex"),
+            [workspace],
+            r"escape_link\..\.codex",
+        )
+        assert "escape_link" not in inspected
+
+        if sys.platform != "win32":
+            resolved = _resolve_in_root_read_only_paths(
+                [r"existing\..\.codex"],
+                [workspace],
+                [workspace],
+            )
+            assert resolved == [(workspace / r"existing\..\.codex").resolve()]
+            _bases, targets = _resolve_placeholder_targets([workspace], [r"existing\..\.codex"])
+            assert targets == [(workspace.resolve(), [r"existing\..\.codex"])]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "name", "nt")
+        assert _split_os_relative_segments(r"existing\..\.codex") == ["existing", "..", ".codex"]
+
+    # Part 2: On Windows, real NTFS junction (`mklink /J`) escaping granted roots MUST fail closed.
+    if sys.platform == "win32":
+        outside_dir = tmp_path / "u7_outside"
+        outside_dir.mkdir()
+        junction = workspace / "escape"
+        proc = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junction), str(outside_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"mklink /J failed: {proc.stdout} {proc.stderr}"
+        try:
+            assert _is_symlink_or_reparse_point(junction) is True
+
+            fake_win_exe = tmp_path / "codex-win-sandbox.exe"
+            fake_win_exe.write_bytes(b"MZ")
+
+            for ro_entry in ("escape/.codex", "escape/../.codex"):
+                with pytest.raises(SandboxUnavailableError, match="escaping granted roots"):
+                    _resolve_in_root_read_only_paths([ro_entry], [workspace], [workspace])
+                with pytest.raises(SandboxUnavailableError, match="escaping granted roots"):
+                    _resolve_placeholder_targets([workspace], [ro_entry])
+
+                profile = PermissionProfile(
+                    name="u7-junction",
+                    writable_roots=[str(workspace.resolve())],
+                    readable_roots=[],
+                    read_only_paths=[ro_entry],
+                    denied_globs=[],
+                    network=NetworkPolicy(enabled=False),
+                )
+                spec = SandboxCommandSpec(command="echo hi", cwd=workspace, profile=profile)
+                with pytest.raises(SandboxUnavailableError, match="escaping granted roots"):
+                    WindowsRustSandboxBackend(binary_path=fake_win_exe).build_argv(spec)
+                with pytest.raises(SandboxUnavailableError, match="escaping granted roots"):
+                    LinuxBwrapSandboxBackend(bwrap_path="/usr/bin/bwrap").build_argv(spec)
+                with pytest.raises(SandboxUnavailableError, match="escaping granted roots"):
+                    MacOSSeatbeltSandboxBackend(
+                        sandbox_exec_path="/usr/bin/sandbox-exec"
+                    ).build_profile(spec)
+        finally:
+            if junction.exists():
+                junction.rmdir()
+
+
+async def test_u8_drain_stream_and_execute_sandboxed_preserve_status_past_max_output_bytes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Part 1: Direct run_command_bounded with 4 KiB noisy stderr (no trailing newline) +
+    #         leading-newline CODEX_SANDBOX_STATUS line + tiny max_output_bytes=32.
+    noisy_script = (
+        "import sys; "
+        "sys.stderr.write('E' * 4096); "
+        "sys.stderr.write('\\nCODEX_SANDBOX_STATUS:{\"exit_code\":124,\"timed_out\":true,"
+        "\"lock_timed_out\":false,\"status_file_error\":\"unwritable\"}\\n'); "
+        "sys.stderr.flush(); "
+        "sys.exit(124)"
+    )
+    preserved: list[bytes] = []
+    direct_res = await run_command_bounded(
+        "",
+        cwd=tmp_path,
+        argv=[sys.executable, "-c", noisy_script],
+        max_output_bytes=32,
+        preserved_stderr_prefixes=(b"CODEX_SANDBOX_STATUS:",),
+        preserved_stderr_lines=preserved,
+    )
+    assert direct_res.exit_code == 124
+    assert direct_res.stderr_truncated is True
+    assert "CODEX_SANDBOX_STATUS:" not in direct_res.stderr
+    assert len(preserved) == 1
+    assert preserved[0].startswith(b"CODEX_SANDBOX_STATUS:")
+    assert _read_windows_status_timed_out(
+        tmp_path / "missing.json",
+        stderr_text=direct_res.stderr,
+        preserved_status_lines=preserved,
+    ) is True
+
+    # Part 2: End-to-end through execute_sandboxed_command with WindowsRustSandboxBackend,
+    #         real run_command_bounded streaming, max_output_bytes=32, and missing status file.
+    fake_exe = tmp_path / "codex-win-sandbox.exe"
+    fake_exe.write_bytes(b"MZ")
+    backend = WindowsRustSandboxBackend(binary_path=fake_exe)
+    monkeypatch.setattr(backend, "enforces_isolation", lambda _profile=None: (True, "ok"))
+    monkeypatch.setattr(
+        backend,
+        "build_argv",
+        lambda _spec: [sys.executable, "-c", noisy_script],
+    )
+
+    cfg = CodexConfig(
+        execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
+        sandbox_mode=SandboxMode.READ_ONLY,
+    )
+    res = await execute_sandboxed_command(
+        "sleep 10",
+        cwd=tmp_path,
+        config=cfg,
+        timeout_seconds=1.0,
+        max_output_bytes=32,
+        backend=backend,
+    )
+    assert res.exit_code == 124
+    assert res.stderr_truncated is True
+    assert res.timed_out is True, (
+        f"Expected timed_out=True via streaming preserved status line past truncation: {res}"
+    )

@@ -1025,3 +1025,408 @@ async def test_t4_global_extra_ro_nested_under_profile_rw_blocks_writes_and_allo
     )
     assert ws_write.is_error is False
     assert (workspace / "in_ws.txt").read_text(encoding="utf-8") == "ws ok\n"
+
+
+# ---------------------------------------------------------------------------
+# Fourth review regression tests: U3 (relative .. RO normalization) & U6 (RW regrade)
+# ---------------------------------------------------------------------------
+
+
+async def test_u3_path_guard_and_tools_normalize_relative_read_only_paths(
+    tmp_path: Path,
+) -> None:
+    """U3: PathGuard and file tools normalize relative '..'/'.' read_only_paths entries."""
+    workspace = tmp_path / "ws"
+    (workspace / "existing").mkdir(parents=True)
+    (workspace / "locked").mkdir(parents=True)
+    (workspace / "a" / "c").mkdir(parents=True)
+    (workspace / "other" / "locked").mkdir(parents=True)
+
+    locked_existing = workspace / "locked" / "secret.txt"
+    locked_existing.write_text("immutable locked\n", encoding="utf-8")
+    ac_existing = workspace / "a" / "c" / "policy.txt"
+    ac_existing.write_text("immutable ac\n", encoding="utf-8")
+
+    # 1. Direct PathGuard tests with relative ".." and "." segments.
+    ro_entries = ["existing/../locked", "./a/b/../c"]
+    if sys.platform == "win32":
+        ro_entries.append(r"missing_dir\..\win_locked")
+    guard = PathGuard(workspace, read_only_paths=ro_entries)
+
+    with pytest.raises(PathSecurityError):
+        guard.ensure_writable(workspace / "locked" / "new.txt")
+    with pytest.raises(PathSecurityError):
+        guard.ensure_writable("existing/../locked/new.txt")
+    with pytest.raises(PathSecurityError):
+        guard.ensure_writable(workspace / "locked")
+    with pytest.raises(PathSecurityError):
+        guard.ensure_writable("a/c/new.txt")
+    if sys.platform == "win32":
+        with pytest.raises(PathSecurityError):
+            guard.ensure_writable(workspace / "win_locked" / "new.txt")
+
+    # Reads remain allowed on read-only paths.
+    assert guard.resolve_checked(locked_existing, write=False) == locked_existing.resolve()
+    assert guard.resolve_checked(ac_existing, write=False) == ac_existing.resolve()
+
+    # Anchored traversal ("existing/../locked") protects root/locked without blocking other/locked.
+    assert (
+        guard.ensure_writable(workspace / "other" / "locked" / "ok.txt")
+        == (workspace / "other" / "locked" / "ok.txt").resolve()
+    )
+
+    # 2. Relative entry normalizing to "." protects the entire root from writes (reads still OK).
+    dot_guard = PathGuard(workspace, read_only_paths=["existing/.."])
+    with pytest.raises(PathSecurityError):
+        dot_guard.ensure_writable(workspace / "anything.txt")
+    with pytest.raises(PathSecurityError):
+        dot_guard.ensure_writable(workspace)
+    assert dot_guard.resolve_checked(locked_existing, write=False) == locked_existing.resolve()
+
+    # 3. Relative entry escaping above root ("../sibling") protects canonical sibling target.
+    sibling = tmp_path / "sibling"
+    sibling.mkdir()
+    sibling_existing = sibling / "doc.txt"
+    sibling_existing.write_text("sibling ro\n", encoding="utf-8")
+    escape_guard = PathGuard(
+        workspace,
+        writable_roots=[workspace, sibling],
+        read_only_paths=["../sibling"],
+    )
+    with pytest.raises(PathSecurityError):
+        escape_guard.ensure_writable(sibling / "blocked.txt")
+    assert escape_guard.resolve_checked(sibling_existing, write=False) == sibling_existing.resolve()
+
+    # 4. Tool-level enforcement: WriteFileTool & ApplyPatchTool fail; ReadFileTool succeeds.
+    cfg = CodexConfig(
+        default_permissions="u3_profile",
+        permissions={
+            "u3_profile": PermissionProfile(
+                name="u3_profile",
+                extends=":workspace",
+                read_only_paths=["existing/../locked", "./a/b/../c"],
+            )
+        },
+    )
+
+    write_locked = await WriteFileTool(config=cfg).execute(
+        {"path": "locked/new.txt", "content": "TAMPERED"},
+        cwd=workspace,
+    )
+    assert write_locked.is_error is True
+    assert not (workspace / "locked" / "new.txt").exists()
+
+    write_ac = await WriteFileTool(config=cfg).execute(
+        {"path": "a/c/new.txt", "content": "TAMPERED"},
+        cwd=workspace,
+    )
+    assert write_ac.is_error is True
+    assert not (workspace / "a" / "c" / "new.txt").exists()
+
+    patch_locked = await ApplyPatchTool(config=cfg).execute(
+        {"path": "locked/secret.txt", "old_text": "immutable", "new_text": "hacked"},
+        cwd=workspace,
+    )
+    assert patch_locked.is_error is True
+    assert locked_existing.read_text(encoding="utf-8") == "immutable locked\n"
+
+    read_locked = await ReadFileTool(config=cfg).execute(
+        {"path": "locked/secret.txt"},
+        cwd=workspace,
+    )
+    assert read_locked.is_error is False
+    assert "immutable locked" in read_locked.output
+
+    write_allowed = await WriteFileTool(config=cfg).execute(
+        {"path": "allowed.txt", "content": "ok\n"},
+        cwd=workspace,
+    )
+    assert write_allowed.is_error is False
+    assert (workspace / "allowed.txt").read_text(encoding="utf-8") == "ok\n"
+
+
+def test_u3_path_guard_relative_read_only_guards_symlink_and_junction_targets(
+    tmp_path: Path,
+) -> None:
+    """U3: Symlink/NTFS-junction intermediate or leaf in relative RO paths cannot bypass RO."""
+    workspace = tmp_path / "ws"
+    (workspace / "real_area" / "sub").mkdir(parents=True)
+    (workspace / "real_area" / "locked").mkdir(parents=True)
+    (workspace / "real_locked").mkdir(parents=True)
+
+    existing_link = workspace / "existing"
+    direct_link = workspace / "link_locked"
+
+    def _make_dir_link(target: Path, link: Path) -> None:
+        if sys.platform == "win32":
+            import _winapi
+
+            _winapi.CreateJunction(str(target), str(link))
+        else:
+            os.symlink(target, link, target_is_directory=True)
+
+    def _remove_dir_link(link: Path) -> None:
+        if sys.platform == "win32":
+            is_junc = getattr(link, "is_junction", None)
+            if link.exists() or (callable(is_junc) and is_junc()):
+                link.rmdir()
+        elif link.is_symlink():
+            link.unlink()
+
+    try:
+        _make_dir_link(workspace / "real_area" / "sub", existing_link)
+        _make_dir_link(workspace / "real_locked", direct_link)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"OS/privileges do not permit directory link creation: {exc}")
+
+    try:
+        guard = PathGuard(workspace, read_only_paths=["existing/../locked", "link_locked"])
+
+        # Both the lexically normalized path AND the junction/symlink-resolved path are protected.
+        with pytest.raises(PathSecurityError):
+            guard.ensure_writable(workspace / "locked" / "evil.txt")
+        with pytest.raises(PathSecurityError):
+            guard.ensure_writable(workspace / "real_area" / "locked" / "evil.txt")
+        with pytest.raises(PathSecurityError):
+            guard.ensure_writable(workspace / "existing" / ".." / "locked" / "evil.txt")
+        with pytest.raises(PathSecurityError):
+            guard.ensure_writable(workspace / "link_locked" / "evil.txt")
+        with pytest.raises(PathSecurityError):
+            guard.ensure_writable(workspace / "real_locked" / "evil.txt")
+
+        # Unrelated paths inside workspace remain writable.
+        assert (
+            guard.ensure_writable(workspace / "real_area" / "ok.txt")
+            == (workspace / "real_area" / "ok.txt").resolve()
+        )
+    finally:
+        _remove_dir_link(existing_link)
+        _remove_dir_link(direct_link)
+
+
+async def test_u6_descendant_rw_regrade_over_ancestor_ro_and_nested_sealed_ro(
+    tmp_path: Path,
+) -> None:
+    """U6: Most-specific-path-wins across RW -> RO -> RW -> RO inheritance and PathGuard."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+
+    external = tmp_path / "ExternalRoot"
+    nested = external / "NestedRO"
+    deep = nested / "DeepRW"
+    sealed = deep / "SealedRO"
+    sealed.mkdir(parents=True)
+
+    nested_existing = nested / "nested_doc.txt"
+    nested_existing.write_text("nested readonly\n", encoding="utf-8")
+    deep_existing = deep / "deep_doc.txt"
+    deep_existing.write_text("deep original\n", encoding="utf-8")
+    sealed_existing = sealed / "sealed_doc.txt"
+    sealed_existing.write_text("sealed readonly\n", encoding="utf-8")
+    (deep / ".git").mkdir()
+    (deep / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+    (deep / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (deep / ".codex").mkdir()
+    (deep / ".codex" / "config.toml").write_text("model = 'x'\n", encoding="utf-8")
+
+    canon_ext = str(external.resolve())
+    canon_nested = str(nested.resolve())
+    canon_deep = str(deep.resolve())
+    canon_sealed = str(sealed.resolve())
+
+    # Use swapped casing on Windows to verify cross-case normalization across layers.
+    nested_spec = canon_nested.swapcase() if sys.platform == "win32" else canon_nested
+    deep_spec = canon_deep.swapcase() if sys.platform == "win32" else canon_deep
+    sealed_spec = canon_sealed.swapcase() if sys.platform == "win32" else canon_sealed
+
+    base_profiles = {
+        "parent": PermissionProfile(
+            name="parent",
+            extends=":workspace",
+            writable_roots=[canon_ext],
+        ),
+        "child": PermissionProfile(
+            name="child",
+            extends="parent",
+            readable_roots=[nested_spec],
+        ),
+        "grandchild": PermissionProfile(
+            name="grandchild",
+            extends="child",
+            writable_roots=[deep_spec],
+        ),
+        "greatgrandchild": PermissionProfile(
+            name="greatgrandchild",
+            extends="grandchild",
+            readable_roots=[sealed_spec],
+        ),
+    }
+
+    # 1. Verify grandchild resolution: external RW, nested RO, deep RW.
+    grandchild_cfg = CodexConfig(default_permissions="grandchild", permissions=base_profiles)
+    gc_resolved = resolve_permission_profile(grandchild_cfg, workspace_root=workspace)
+    assert any(
+        os.path.normcase(w) == os.path.normcase(canon_ext) for w in gc_resolved.writable_roots
+    )
+    assert any(
+        os.path.normcase(w) == os.path.normcase(canon_deep) for w in gc_resolved.writable_roots
+    )
+    assert any(
+        os.path.normcase(r) == os.path.normcase(canon_nested) for r in gc_resolved.readable_roots
+    )
+    assert any(
+        os.path.normcase(p) == os.path.normcase(canon_nested) for p in gc_resolved.read_only_paths
+    )
+
+    # 2. Verify greatgrandchild resolution: external RW, nested RO, deep RW, sealed RO.
+    ggc_cfg = CodexConfig(default_permissions="greatgrandchild", permissions=base_profiles)
+    ggc_resolved = resolve_permission_profile(ggc_cfg, workspace_root=workspace)
+    assert any(
+        os.path.normcase(w) == os.path.normcase(canon_ext) for w in ggc_resolved.writable_roots
+    )
+    assert any(
+        os.path.normcase(w) == os.path.normcase(canon_deep) for w in ggc_resolved.writable_roots
+    )
+    assert any(
+        os.path.normcase(r) == os.path.normcase(canon_nested) for r in ggc_resolved.readable_roots
+    )
+    assert any(
+        os.path.normcase(r) == os.path.normcase(canon_sealed) for r in ggc_resolved.readable_roots
+    )
+    assert any(
+        os.path.normcase(p) == os.path.normcase(canon_nested) for p in ggc_resolved.read_only_paths
+    )
+    assert any(
+        os.path.normcase(p) == os.path.normcase(canon_sealed) for p in ggc_resolved.read_only_paths
+    )
+
+    # 3. Direct PathGuard checks with full resolved greatgrandchild profile.
+    guard = PathGuard(
+        workspace,
+        read_only_paths=ggc_resolved.read_only_paths,
+        denied_globs=ggc_resolved.denied_globs,
+        writable_roots=ggc_resolved.writable_roots,
+        readable_roots=ggc_resolved.readable_roots,
+    )
+    assert guard.ensure_writable(external / "ok.txt") == (external / "ok.txt").resolve()
+    with pytest.raises(PathSecurityError):
+        guard.ensure_writable(nested / "blocked.txt")
+    assert guard.resolve_checked(nested_existing, write=False) == nested_existing.resolve()
+
+    regraded_target = deep / "regraded.txt"
+    regraded_input = (
+        str(regraded_target).swapcase() if sys.platform == "win32" else str(regraded_target)
+    )
+    assert guard.ensure_writable(regraded_input) == regraded_target.resolve()
+
+    with pytest.raises(PathSecurityError):
+        guard.ensure_writable(sealed / "blocked2.txt")
+    assert guard.resolve_checked(sealed_existing, write=False) == sealed_existing.resolve()
+
+    # Built-in immutable guards (.git, denied_globs, .codex) remain enforced inside deep RW.
+    with pytest.raises(PathSecurityError):
+        guard.resolve_checked(deep / ".git" / "config", write=False)
+    with pytest.raises(PathSecurityError):
+        guard.ensure_writable(deep / ".git" / "config")
+    with pytest.raises(PathSecurityError):
+        guard.resolve_checked(deep / ".env", write=False)
+    with pytest.raises(PathSecurityError):
+        guard.ensure_writable(deep / ".env")
+    with pytest.raises(PathSecurityError):
+        guard.ensure_writable(deep / ".codex" / "config.toml")
+    assert (
+        guard.resolve_checked(deep / ".codex" / "config.toml", write=False)
+        == (deep / ".codex" / "config.toml").resolve()
+    )
+
+    # 4. End-to-end tool checks on greatgrandchild profile.
+    write_ext = await WriteFileTool(config=ggc_cfg).execute(
+        {"path": str(external / "ok.txt"), "content": "ext ok\n"},
+        cwd=workspace,
+    )
+    assert write_ext.is_error is False
+    assert (external / "ok.txt").read_text(encoding="utf-8") == "ext ok\n"
+
+    write_nested = await WriteFileTool(config=ggc_cfg).execute(
+        {"path": str(nested / "blocked.txt"), "content": "nope\n"},
+        cwd=workspace,
+    )
+    assert write_nested.is_error is True
+    assert not (nested / "blocked.txt").exists()
+
+    patch_nested = await ApplyPatchTool(config=ggc_cfg).execute(
+        {"path": str(nested_existing), "old_text": "nested", "new_text": "hacked"},
+        cwd=workspace,
+    )
+    assert patch_nested.is_error is True
+    assert nested_existing.read_text(encoding="utf-8") == "nested readonly\n"
+
+    read_nested = await ReadFileTool(config=ggc_cfg).execute(
+        {"path": str(nested_existing)},
+        cwd=workspace,
+    )
+    assert read_nested.is_error is False
+    assert "nested readonly" in read_nested.output
+
+    write_deep = await WriteFileTool(config=ggc_cfg).execute(
+        {"path": regraded_input, "content": "deep rw ok\n"},
+        cwd=workspace,
+    )
+    assert write_deep.is_error is False
+    assert regraded_target.read_text(encoding="utf-8") == "deep rw ok\n"
+
+    patch_deep = await ApplyPatchTool(config=ggc_cfg).execute(
+        {"path": str(deep_existing), "old_text": "original", "new_text": "updated"},
+        cwd=workspace,
+    )
+    assert patch_deep.is_error is False
+    assert deep_existing.read_text(encoding="utf-8") == "deep updated\n"
+
+    read_deep = await ReadFileTool(config=ggc_cfg).execute(
+        {"path": str(regraded_target)},
+        cwd=workspace,
+    )
+    assert read_deep.is_error is False
+    assert "deep rw ok" in read_deep.output
+
+    write_sealed = await WriteFileTool(config=ggc_cfg).execute(
+        {"path": str(sealed / "blocked2.txt"), "content": "nope\n"},
+        cwd=workspace,
+    )
+    assert write_sealed.is_error is True
+    assert not (sealed / "blocked2.txt").exists()
+
+    patch_sealed = await ApplyPatchTool(config=ggc_cfg).execute(
+        {"path": str(sealed_existing), "old_text": "sealed", "new_text": "hacked"},
+        cwd=workspace,
+    )
+    assert patch_sealed.is_error is True
+    assert sealed_existing.read_text(encoding="utf-8") == "sealed readonly\n"
+
+    read_sealed = await ReadFileTool(config=ggc_cfg).execute(
+        {"path": str(sealed_existing)},
+        cwd=workspace,
+    )
+    assert read_sealed.is_error is False
+    assert "sealed readonly" in read_sealed.output
+
+    # 5. Equal-depth tie-break (RO wins over RW) & wildcard "*" depth=0 vs concrete RO/RW.
+    equal_guard = PathGuard(
+        workspace,
+        writable_roots=[external],
+        read_only_paths=[canon_ext],
+    )
+    with pytest.raises(PathSecurityError):
+        equal_guard.ensure_writable(external / "tie_blocked.txt")
+
+    wildcard_guard = PathGuard(
+        workspace,
+        writable_roots=["*", deep],
+        read_only_paths=[canon_nested],
+    )
+    with pytest.raises(PathSecurityError):
+        wildcard_guard.ensure_writable(nested / "wildcard_blocked.txt")
+    assert (
+        wildcard_guard.ensure_writable(deep / "wildcard_regraded.txt")
+        == (deep / "wildcard_regraded.txt").resolve()
+    )

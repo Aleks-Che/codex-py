@@ -17,6 +17,8 @@ from typing import Any
 
 _READ_CHUNK_SIZE = 8192
 _TRUNCATED_SUFFIX = "\n...[output truncated]"
+_MAX_PRESERVED_LINE_BYTES = 16 * 1024
+_MAX_PRESERVED_LINES = 16
 
 
 def subprocess_no_window_kwargs() -> dict[str, Any]:
@@ -67,16 +69,63 @@ async def _drain_stream(
     capture: _StreamCapture,
     max_output_bytes: int,
     callback: Callable[[str], Awaitable[None]] | None,
+    *,
+    preserved_prefixes: tuple[bytes, ...] = (),
+    preserved_lines: list[bytes] | None = None,
 ) -> None:
-    """Read ``stream`` until EOF, retaining at most ``max_output_bytes`` in memory."""
+    """Read ``stream`` until EOF, retaining at most ``max_output_bytes`` in memory.
+
+    When ``preserved_prefixes`` and ``preserved_lines`` are provided, all incoming lines
+    (including those arriving after ``max_output_bytes`` truncation) are scanned in bounded
+    memory and matching lines (stripped of trailing ``\\r``) are appended to ``preserved_lines``.
+    """
     if stream is None:
         capture.finalized = True
         return
+
+    track_preserved = bool(preserved_prefixes) and preserved_lines is not None
+    line_buf = bytearray()
+    line_overflowed = False
+
+    def _finish_preserved_line() -> None:
+        nonlocal line_overflowed
+        if preserved_lines is not None and not line_overflowed and line_buf:
+            candidate = bytes(line_buf).rstrip(b"\r")
+            if any(candidate.startswith(prefix) for prefix in preserved_prefixes):
+                preserved_lines.append(candidate)
+                if len(preserved_lines) > _MAX_PRESERVED_LINES:
+                    del preserved_lines[:-_MAX_PRESERVED_LINES]
+        line_buf.clear()
+        line_overflowed = False
 
     while True:
         chunk = await stream.read(_READ_CHUNK_SIZE)
         if not chunk:
             break
+
+        if track_preserved:
+            start = 0
+            chunk_len = len(chunk)
+            while start < chunk_len:
+                nl = chunk.find(b"\n", start)
+                if nl == -1:
+                    if not line_overflowed:
+                        part = chunk[start:]
+                        if len(line_buf) + len(part) > _MAX_PRESERVED_LINE_BYTES:
+                            line_buf.clear()
+                            line_overflowed = True
+                        else:
+                            line_buf.extend(part)
+                    break
+                if not line_overflowed:
+                    part = chunk[start:nl]
+                    if len(line_buf) + len(part) > _MAX_PRESERVED_LINE_BYTES:
+                        line_buf.clear()
+                        line_overflowed = True
+                    else:
+                        line_buf.extend(part)
+                _finish_preserved_line()
+                start = nl + 1
 
         if capture.truncated:
             # Drain without retaining bytes in memory so the child cannot deadlock on full pipes.
@@ -100,6 +149,9 @@ async def _drain_stream(
                 capture.parts.append(decoded)
                 if callback is not None:
                     await callback(decoded)
+
+    if track_preserved:
+        _finish_preserved_line()
 
     if not capture.finalized:
         tail = capture.decoder.decode(b"", final=True)
@@ -325,6 +377,8 @@ async def run_command_bounded(
     on_stdout: Callable[[str], Awaitable[None]] | None = None,
     on_stderr: Callable[[str], Awaitable[None]] | None = None,
     argv: Sequence[str] | None = None,
+    preserved_stderr_prefixes: tuple[bytes, ...] = (),
+    preserved_stderr_lines: list[bytes] | None = None,
 ) -> CommandResult:
     """Run ``command`` (or explicit ``argv``) in ``cwd`` with bounded output and tree cleanup."""
     if timeout_seconds <= 0:
@@ -430,7 +484,14 @@ async def run_command_bounded(
         name=f"codex-proc-stdout-{proc.pid}",
     )
     stderr_task = asyncio.create_task(
-        _drain_stream(proc.stderr, stderr_capture, max_output_bytes, on_stderr),
+        _drain_stream(
+            proc.stderr,
+            stderr_capture,
+            max_output_bytes,
+            on_stderr,
+            preserved_prefixes=preserved_stderr_prefixes,
+            preserved_lines=preserved_stderr_lines,
+        ),
         name=f"codex-proc-stderr-{proc.pid}",
     )
     wait_task = asyncio.create_task(proc.wait(), name=f"codex-proc-wait-{proc.pid}")

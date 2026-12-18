@@ -6,11 +6,13 @@ import asyncio
 import contextlib
 import fnmatch
 import hashlib
+import inspect
 import json
 import logging
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -18,7 +20,7 @@ import threading
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import NoReturn, Protocol, runtime_checkable
+from typing import Any, NoReturn, Protocol, runtime_checkable
 from uuid import uuid4
 
 from codex_core.network_proxy import (
@@ -46,9 +48,11 @@ _WIN_LIVE_PROBE_TIMEOUT_SECONDS = 10.0
 _WIN_MIN_LOCK_TIMEOUT_MS = 30_000
 _WIN_TIMEOUT_CLEANUP_GRACE_SECONDS = 5.0
 _WIN_STATUS_FALLBACK_PREFIX = "CODEX_SANDBOX_STATUS:"
+_WIN_STATUS_FALLBACK_PREFIX_BYTES = b"CODEX_SANDBOX_STATUS:"
 _MAX_WIN_PROFILE_NAME_LEN = 64
 _SANDBOX_UDS_MOUNT_PATH = "/tmp/codex-proxy.sock"
-_LINUX_PLACEHOLDER_STATE_DIR_NAME = "codex-bwrap-placeholders"
+_PLACEHOLDER_STATE_DIR_ENV_VAR = "CODEX_SANDBOX_PLACEHOLDER_STATE_DIR"
+_WIN_PLACEHOLDER_STATE_DIR_NAME = "codex-py-placeholder-leases"
 
 _PLACEHOLDER_THREAD_LOCKS_GUARD = threading.Lock()
 _PLACEHOLDER_THREAD_LOCKS: dict[str, threading.Lock] = {}
@@ -85,6 +89,7 @@ class SandboxCommandSpec:
     max_memory_mb: int | None = None
     lock_timeout_ms: int | None = None
     status_file: Path | None = None
+    require_existing_read_only_paths: bool = False
 
 
 @runtime_checkable
@@ -209,49 +214,91 @@ def _resolve_system_python_posix() -> str:
 
 def _is_absolute_any_platform(raw_path: str) -> bool:
     """Return True if ``raw_path`` is absolute under POSIX or Windows path syntax."""
-    norm = raw_path.replace("\\", "/")
-    has_drive_prefix = len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha()
+    has_drive_prefix = len(raw_path) >= 2 and raw_path[1] == ":" and raw_path[0].isalpha()
+    is_unc = raw_path.startswith("\\\\") or raw_path.startswith("//")
     return (
-        norm.startswith("/")
+        raw_path.startswith("/")
         or has_drive_prefix
-        or PurePosixPath(norm).is_absolute()
+        or is_unc
+        or PurePosixPath(raw_path).is_absolute()
         or PureWindowsPath(raw_path).is_absolute()
     )
 
 
-def _check_relative_symlink_escapes(
+def _is_symlink_or_reparse_point(path: Path) -> bool:
+    """Return True iff ``path`` is a symlink, Windows NTFS junction, or reparse point (U7)."""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        pass
+    is_junction = getattr(path, "is_junction", None)
+    if callable(is_junction):
+        try:
+            if bool(is_junction()):
+                return True
+        except OSError:
+            pass
+    if os.name == "nt":
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return False
+        file_attrs = int(getattr(st, "st_file_attributes", 0))
+        reparse_flag = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
+        if bool(file_attrs & reparse_flag):
+            return True
+    return False
+
+
+def _split_os_relative_segments(cleaned_rel: str) -> list[str]:
+    """Split a relative path using OS-native separators only (U7).
+
+    On Windows (``os.name == 'nt'``), both ``\\`` and ``/`` act as path separators.
+    On POSIX (``os.name != 'nt'``), only ``/`` is a separator and ``\\`` is preserved
+    as a literal filename character so validation and materialization inspect the exact
+    same path.
+    """
+    normalized = cleaned_rel.replace("\\", "/") if os.name == "nt" else cleaned_rel
+    return [segment for segment in normalized.split("/") if segment and segment != "."]
+
+
+def _walk_and_validate_relative_path(
     base: Path,
-    norm_rel: str,
+    segments: Sequence[str],
     allowed_roots: Sequence[Path],
     raw_spec: str,
     *,
     has_wildcard_root: bool = False,
-) -> None:
-    """Reject relative ``read_only_paths`` traversing an in-root symlink escaping allowed roots."""
-    if has_wildcard_root:
-        return
+) -> Path:
+    """Walk ``segments`` from ``base``, failing closed on escaping symlinks/junctions (U7)."""
     current = base
-    for part in (segment for segment in norm_rel.split("/") if segment and segment != "."):
+    for part in segments:
         if part == "..":
             current = current.parent
             continue
         nxt = current / part
-        if _is_within_granted_roots(current, allowed_roots) and nxt.is_symlink():
+        if (
+            not has_wildcard_root
+            and _is_within_granted_roots(current, allowed_roots)
+            and _is_symlink_or_reparse_point(nxt)
+        ):
             try:
                 resolved_nxt = nxt.resolve()
             except (OSError, ValueError) as exc:
                 raise SandboxUnavailableError(
-                    f"read_only_path {raw_spec!r} traverses unreadable symlink {nxt}: {exc}"
+                    f"read_only_path {raw_spec!r} traverses unreadable symlink/junction {nxt}: "
+                    f"{exc}"
                 ) from exc
             if not _is_within_granted_roots(resolved_nxt, allowed_roots):
                 raise SandboxUnavailableError(
-                    f"read_only_path {raw_spec!r} traverses symlink {nxt} escaping granted roots."
+                    f"read_only_path {raw_spec!r} traverses symlink/junction {nxt} "
+                    "escaping granted roots."
                 )
             current = resolved_nxt
             continue
-        if not nxt.exists():
-            break
         current = nxt
+    return current
 
 
 def _check_resolved_chain_symlink_escapes(
@@ -260,7 +307,7 @@ def _check_resolved_chain_symlink_escapes(
     allowed_roots: Sequence[Path],
     raw_spec: str,
 ) -> None:
-    """Verify no existing component between ``root`` and ``resolved_target`` escapes via symlink."""
+    """Verify no existing component between ``root`` and ``resolved_target`` escapes via link."""
     try:
         rel_parts = resolved_target.relative_to(root).parts
     except ValueError:
@@ -270,16 +317,18 @@ def _check_resolved_chain_symlink_escapes(
         if not part or part == ".":
             continue
         nxt = current / part
-        if nxt.is_symlink():
+        if _is_symlink_or_reparse_point(nxt):
             try:
                 resolved_nxt = nxt.resolve()
             except (OSError, ValueError) as exc:
                 raise SandboxUnavailableError(
-                    f"read_only_path {raw_spec!r} traverses unreadable symlink {nxt}: {exc}"
+                    f"read_only_path {raw_spec!r} traverses unreadable symlink/junction {nxt}: "
+                    f"{exc}"
                 ) from exc
             if not _is_within_granted_roots(resolved_nxt, allowed_roots):
                 raise SandboxUnavailableError(
-                    f"read_only_path {raw_spec!r} traverses symlink {nxt} escaping granted roots."
+                    f"read_only_path {raw_spec!r} traverses symlink/junction {nxt} "
+                    "escaping granted roots."
                 )
             current = resolved_nxt
             continue
@@ -295,14 +344,17 @@ def _resolve_in_root_read_only_paths(
     *,
     has_wildcard_root: bool = False,
 ) -> list[Path]:
-    """Normalize and validate ``read_only_paths`` inside ``granted_roots`` (H2 + T3).
+    """Normalize and validate ``read_only_paths`` inside ``granted_roots`` (H2 + T3 + U7).
 
+    - Uses a single OS-consistent segment normalization for both symlink/junction validation and
+      candidate path construction (U7).
     - Lexically/canonically normalizes relative paths containing ``..`` (e.g.
       ``existing/../.codex`` -> ``<workspace>/.codex``) so in-root targets are never silently
       skipped.
-    - Rejects null bytes and in-root symlink escapes fail-closed via ``SandboxUnavailableError``.
-    - Excludes paths that normalize outside all ``granted_roots`` (H2) so external ungranted paths
-      are never bound or granted read access.
+    - Rejects null bytes and in-root symlink/NTFS-junction escapes fail-closed via
+      ``SandboxUnavailableError``.
+    - Excludes explicit non-traversing paths that normalize outside all ``granted_roots`` (H2)
+      so external ungranted paths are never bound or granted read access.
     - Deduplicates normalized targets while preserving order.
     """
     resolved_granted: list[Path] = []
@@ -334,28 +386,29 @@ def _resolve_in_root_read_only_paths(
                 f"read_only_paths entry {protected!r} must not contain null bytes; failing closed."
             )
 
-        norm = cleaned.replace("\\", "/")
         is_abs = _is_absolute_any_platform(cleaned)
 
-        candidate_pairs: list[tuple[Path | None, Path]]
+        candidate_paths: list[Path] = []
         if is_abs:
             raw_abs = Path(cleaned)
             if not raw_abs.is_absolute():
                 # Foreign-platform absolute path cannot lie inside local roots.
                 continue
-            candidate_pairs = [(None, raw_abs)]
+            candidate_paths.append(raw_abs)
         else:
-            candidate_pairs = [(base, base / Path(cleaned)) for base in resolved_bases]
-
-        for opt_base, raw_candidate in candidate_pairs:
-            if opt_base is not None:
-                _check_relative_symlink_escapes(
-                    opt_base,
-                    norm,
-                    resolved_granted,
-                    protected,
-                    has_wildcard_root=has_wildcard_root,
+            segments = _split_os_relative_segments(cleaned)
+            for base in resolved_bases:
+                candidate_paths.append(
+                    _walk_and_validate_relative_path(
+                        base,
+                        segments,
+                        resolved_granted,
+                        protected,
+                        has_wildcard_root=has_wildcard_root,
+                    )
                 )
+
+        for raw_candidate in candidate_paths:
             try:
                 resolved_candidate = raw_candidate.resolve()
             except (OSError, ValueError) as exc:
@@ -390,12 +443,15 @@ def _resolve_in_root_read_only_paths(
 def _resolve_placeholder_targets(
     writable_roots: Sequence[Path],
     read_only_paths: Sequence[str],
+    *,
+    has_wildcard_root: bool = False,
 ) -> tuple[list[Path], list[tuple[Path, list[str]]]]:
     """Resolve normalized in-root placeholder ``(base, rel_parts)`` targets for ``writable_roots``.
 
-    Normalizes relative ``..`` segments (e.g. ``existing/../.codex`` -> ``.codex``) so in-root
-    protected subpaths are never silently skipped (T3), rejects null bytes and escaping symlinks
-    fail-closed with ``SandboxUnavailableError``, and ignores targets outside ``writable_roots``.
+    Normalizes relative ``..`` segments using OS-consistent separators (T3 + U7), supports
+    wildcard ``writable_roots=["*"]`` (U4) for both relative and absolute protected paths,
+    rejects null bytes and escaping symlinks/junctions fail-closed with
+    ``SandboxUnavailableError``, and ignores explicit external paths when not wildcard.
     """
     resolved_bases: list[Path] = []
     seen_bases: set[str] = set()
@@ -413,11 +469,29 @@ def _resolve_placeholder_targets(
             seen_bases.add(key)
             resolved_bases.append(resolved_base)
 
-    if not resolved_bases:
+    if not resolved_bases and not has_wildcard_root:
         return [], []
 
     targets: list[tuple[Path, list[str]]] = []
     seen_targets: set[str] = set()
+
+    def _record_target(base: Path, target: Path) -> None:
+        try:
+            rel_parts = [
+                part
+                for part in target.relative_to(base).parts
+                if part and part != "."
+            ]
+        except ValueError as exc:
+            raise SandboxUnavailableError(
+                f"Failed to prepare read-only placeholder for {target}: {exc}"
+            ) from exc
+        if not rel_parts or ".." in rel_parts:
+            return
+        target_key = _path_dedup_key(base.joinpath(*rel_parts))
+        if target_key not in seen_targets:
+            seen_targets.add(target_key)
+            targets.append((base, rel_parts))
 
     for protected in read_only_paths:
         cleaned = protected.strip()
@@ -428,7 +502,6 @@ def _resolve_placeholder_targets(
                 f"Failed to prepare read-only placeholder for {protected}: null byte in path"
             )
 
-        norm = cleaned.replace("\\", "/")
         is_abs = _is_absolute_any_platform(cleaned)
 
         if is_abs:
@@ -442,53 +515,38 @@ def _resolve_placeholder_targets(
                 raise SandboxUnavailableError(
                     f"Failed to prepare read-only placeholder for {raw_abs}: {exc}"
                 ) from exc
+            matched_base = False
             for base in resolved_bases:
-                if not _is_subpath(resolved_abs, base):
-                    continue
-                try:
-                    rel_parts = [
-                        part
-                        for part in resolved_abs.relative_to(base).parts
-                        if part and part != "."
-                    ]
-                except ValueError as exc:
-                    raise SandboxUnavailableError(
-                        f"Failed to prepare read-only placeholder for {resolved_abs}: {exc}"
-                    ) from exc
-                if not rel_parts or ".." in rel_parts:
-                    continue
-                target_key = _path_dedup_key(base.joinpath(*rel_parts))
-                if target_key not in seen_targets:
-                    seen_targets.add(target_key)
-                    targets.append((base, rel_parts))
+                if _is_subpath(resolved_abs, base):
+                    _record_target(base, resolved_abs)
+                    matched_base = True
+            if not matched_base and has_wildcard_root and resolved_abs.anchor:
+                anchor = Path(resolved_abs.anchor)
+                if anchor.is_dir():
+                    _record_target(anchor, resolved_abs)
         else:
+            segments = _split_os_relative_segments(cleaned)
             for base in resolved_bases:
-                _check_relative_symlink_escapes(base, norm, [base], protected)
+                raw_candidate = _walk_and_validate_relative_path(
+                    base,
+                    segments,
+                    resolved_bases,
+                    protected,
+                    has_wildcard_root=has_wildcard_root,
+                )
                 try:
-                    resolved_target = (base / Path(cleaned)).resolve()
+                    resolved_target = raw_candidate.resolve()
                 except (OSError, ValueError) as exc:
                     raise SandboxUnavailableError(
                         f"Failed to prepare read-only placeholder for {protected}: {exc}"
                     ) from exc
-                if not _is_subpath(resolved_target, base):
-                    # Outside this writable root (e.g. ../outside_dir); never create externally.
-                    continue
-                try:
-                    rel_parts = [
-                        part
-                        for part in resolved_target.relative_to(base).parts
-                        if part and part != "."
-                    ]
-                except ValueError as exc:
-                    raise SandboxUnavailableError(
-                        f"Failed to prepare read-only placeholder for {resolved_target}: {exc}"
-                    ) from exc
-                if not rel_parts or ".." in rel_parts:
-                    continue
-                target_key = _path_dedup_key(base.joinpath(*rel_parts))
-                if target_key not in seen_targets:
-                    seen_targets.add(target_key)
-                    targets.append((base, rel_parts))
+                if _is_subpath(resolved_target, base):
+                    _record_target(base, resolved_target)
+                elif has_wildcard_root and resolved_target.anchor:
+                    anchor = Path(resolved_target.anchor)
+                    if anchor.is_dir():
+                        _record_target(anchor, resolved_target)
+                # Outside writable roots when not wildcard (e.g. ../outside_dir); never create.
 
     return resolved_bases, targets
 
@@ -497,14 +555,17 @@ def _prepare_read_only_placeholders(
     writable_roots: Sequence[Path],
     read_only_paths: Sequence[str],
     created_dirs: list[Path],
+    *,
+    has_wildcard_root: bool = False,
 ) -> None:
     """Create temporary empty placeholder dirs for nonexistent in-root ``read_only_paths``.
 
     Supports both relative paths (including normalized in-root ``..`` segments such as
     ``existing/../.codex``) and canonical absolute paths that lie strictly inside any
-    existing ``writable_roots`` directory, rejecting escaping symlinks fail-closed and ignoring
-    paths outside ``writable_roots``. Records only newly created directories into ``created_dirs``
-    so callers can remove them in reverse order on teardown.
+    existing ``writable_roots`` directory (or anywhere when ``has_wildcard_root=True``),
+    rejecting escaping symlinks/junctions fail-closed and ignoring paths outside
+    ``writable_roots``. Records only newly created directories into ``created_dirs`` so callers
+    can remove them in reverse order on teardown.
     """
     initial_len = len(created_dirs)
     locally_created: list[Path] = []
@@ -516,7 +577,11 @@ def _prepare_read_only_placeholders(
             f"Failed to prepare read-only placeholder for {candidate}: {exc}"
         ) from exc
 
-    _resolved_bases, targets = _resolve_placeholder_targets(writable_roots, read_only_paths)
+    _resolved_bases, targets = _resolve_placeholder_targets(
+        writable_roots,
+        read_only_paths,
+        has_wildcard_root=has_wildcard_root,
+    )
     if not targets:
         return
 
@@ -525,20 +590,20 @@ def _prepare_read_only_placeholders(
         current = base
         for idx, part in enumerate(parts):
             nxt = current / part
-            if nxt.is_symlink():
+            if _is_symlink_or_reparse_point(nxt):
                 try:
                     resolved_nxt = nxt.resolve()
                 except (OSError, ValueError) as exc:
                     _rollback_and_fail(candidate, exc)
-                if not _is_subpath(resolved_nxt, base):
+                if not has_wildcard_root and not _is_subpath(resolved_nxt, base):
                     _rollback_and_fail(
                         candidate,
-                        ValueError(f"symlink {nxt} escapes writable root {base}"),
+                        ValueError(f"symlink/junction {nxt} escapes writable root {base}"),
                     )
                 if idx < len(parts) - 1 and not resolved_nxt.is_dir():
                     _rollback_and_fail(
                         candidate,
-                        ValueError(f"intermediate symlink {nxt} is not a directory"),
+                        ValueError(f"intermediate symlink/junction {nxt} is not a directory"),
                     )
                 current = nxt
                 continue
@@ -548,7 +613,7 @@ def _prepare_read_only_placeholders(
                     resolved_nxt = nxt.resolve()
                 except (OSError, ValueError) as exc:
                     _rollback_and_fail(candidate, exc)
-                if not _is_subpath(resolved_nxt, base):
+                if not has_wildcard_root and not _is_subpath(resolved_nxt, base):
                     _rollback_and_fail(
                         candidate,
                         ValueError(f"path {resolved_nxt} escapes writable root {base}"),
@@ -565,7 +630,7 @@ def _prepare_read_only_placeholders(
                 resolved_parent = current.resolve()
             except (OSError, ValueError) as exc:
                 _rollback_and_fail(candidate, exc)
-            if not _is_subpath(resolved_parent, base):
+            if not has_wildcard_root and not _is_subpath(resolved_parent, base):
                 _rollback_and_fail(
                     candidate,
                     ValueError(f"parent path {resolved_parent} escapes writable root {base}"),
@@ -575,10 +640,10 @@ def _prepare_read_only_placeholders(
             except FileExistsError:
                 # Another process created it concurrently; verify it is usable and do not
                 # claim ownership for teardown.
-                if nxt.is_symlink():
+                if _is_symlink_or_reparse_point(nxt):
                     _rollback_and_fail(
                         candidate,
-                        ValueError(f"concurrently created symlink at {nxt}"),
+                        ValueError(f"concurrently created symlink/junction at {nxt}"),
                     )
                 if idx < len(parts) - 1 and not nxt.is_dir():
                     _rollback_and_fail(
@@ -674,93 +739,271 @@ def _placeholder_lock(lock_path: Path) -> Iterator[None]:
             yield
 
 
-def _load_placeholder_state(state_path: Path) -> dict[str, list[dict[str, object]]]:
-    """Load per-workspace managed placeholder lease state from ``state_path``."""
+def _resolve_placeholder_state_root(state_dir: Path | None = None) -> Path:
+    """Resolve the single stable coordination state root independent of TMPDIR/TEMP/TMP (U2).
+
+    Resolution order:
+    1. Explicit ``state_dir`` parameter (unit tests).
+    2. Explicit ``CODEX_SANDBOX_PLACEHOLDER_STATE_DIR`` env var (test override only).
+    3. On POSIX (``os.name != 'nt'``): ``/tmp/codex-py-bwrap-placeholders-<uid>`` created
+       ``0o700`` and verified via ``lstat`` to be a real directory owned by ``os.getuid()``.
+    4. On Windows (``os.name == 'nt'``): ``%LOCALAPPDATA%/codex-py-placeholder-leases``
+       (falling back to ``Path.home() / "codex-py-placeholder-leases"``). Never reads
+       ``TMPDIR``/``TEMP``/``TMP``.
+    """
+    if state_dir is not None:
+        try:
+            state_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise SandboxUnavailableError(
+                f"Failed to prepare read-only placeholder coordination directory: {exc}"
+            ) from exc
+        return state_dir
+
+    env_override = os.environ.get(_PLACEHOLDER_STATE_DIR_ENV_VAR, "").strip()
+    if env_override:
+        override_path = Path(env_override)
+        try:
+            override_path.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise SandboxUnavailableError(
+                f"Failed to prepare read-only placeholder coordination directory: {exc}"
+            ) from exc
+        return override_path
+
+    getuid = getattr(os, "getuid", None)
+    if os.name != "nt" and callable(getuid):
+        uid = int(getuid())
+        root = Path("/tmp") / f"codex-py-bwrap-placeholders-{uid}"
+        try:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(root, 0o700)
+            st = os.lstat(root)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise SandboxUnavailableError(
+                    f"Placeholder coordination root {root} is not a real directory; refusing."
+                )
+            if st.st_uid != uid:
+                raise SandboxUnavailableError(
+                    f"Placeholder coordination root {root} is owned by uid {st.st_uid}, "
+                    f"expected {uid}; refusing."
+                )
+            if (st.st_mode & 0o077) != 0:
+                os.chmod(root, 0o700)
+        except SandboxUnavailableError:
+            raise
+        except OSError as exc:
+            raise SandboxUnavailableError(
+                f"Failed to prepare read-only placeholder coordination directory {root}: {exc}"
+            ) from exc
+        return root
+
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    base_dir = Path(local_app_data) if local_app_data else Path.home()
+    root = base_dir / _WIN_PLACEHOLDER_STATE_DIR_NAME
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise SandboxUnavailableError(
+            f"Failed to prepare read-only placeholder coordination directory {root}: {exc}"
+        ) from exc
+    return root
+
+
+def _query_dir_identity(path: Path) -> list[int] | None:
+    """Return ``[st_dev, st_ino]`` for a real non-symlink/non-junction directory, else ``None``."""
+    if _is_symlink_or_reparse_point(path):
+        return None
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return None
+    return [int(st.st_dev), int(st.st_ino)]
+
+
+def _placeholder_state_files(state_root: Path, canonical_path: Path) -> tuple[Path, Path]:
+    """Return per-canonical-placeholder ``(lock_path, json_state_path)`` under ``state_root``."""
+    digest = hashlib.sha256(_path_dedup_key(canonical_path).encode("utf-8")).hexdigest()
+    return (
+        state_root / f"{digest}.lock",
+        state_root / f"{digest}.json",
+    )
+
+
+def _load_single_placeholder_state(state_path: Path) -> dict[str, object] | None:
+    """Load per-placeholder lease state ``{path, managed, identity, leases}``."""
     if not state_path.is_file():
-        return {}
+        return None
     try:
         raw = json.loads(state_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return {}
+        return None
     if not isinstance(raw, dict):
-        return {}
-    raw_placeholders = raw.get("placeholders")
-    if not isinstance(raw_placeholders, dict):
-        return {}
-    result: dict[str, list[dict[str, object]]] = {}
-    for path_str, raw_leases in raw_placeholders.items():
-        if not isinstance(path_str, str) or not isinstance(raw_leases, list):
-            continue
-        cleaned_leases: list[dict[str, object]] = []
-        for entry in raw_leases:
-            if (
-                isinstance(entry, dict)
-                and isinstance(entry.get("pid"), int)
-                and isinstance(entry.get("token"), str)
-            ):
-                cleaned_leases.append({"pid": entry["pid"], "token": entry["token"]})
-        if cleaned_leases:
-            result[path_str] = cleaned_leases
-    return result
+        return None
+    raw_path = raw.get("path")
+    raw_managed = raw.get("managed")
+    raw_identity = raw.get("identity")
+    raw_leases = raw.get("leases")
+    if (
+        not isinstance(raw_path, str)
+        or not isinstance(raw_managed, bool)
+        or not isinstance(raw_identity, list)
+        or len(raw_identity) != 2
+        or not all(isinstance(v, int) and not isinstance(v, bool) for v in raw_identity)
+        or not isinstance(raw_leases, list)
+    ):
+        return None
+    cleaned_leases: list[list[int | str]] = []
+    for entry in raw_leases:
+        if (
+            isinstance(entry, list)
+            and len(entry) == 2
+            and isinstance(entry[0], int)
+            and not isinstance(entry[0], bool)
+            and isinstance(entry[1], str)
+        ):
+            cleaned_leases.append([entry[0], entry[1]])
+    return {
+        "path": raw_path,
+        "managed": raw_managed,
+        "identity": [int(raw_identity[0]), int(raw_identity[1])],
+        "leases": cleaned_leases,
+    }
 
 
-def _save_placeholder_state(
+def _save_single_placeholder_state(
     state_path: Path,
-    placeholders: dict[str, list[dict[str, object]]],
+    state: dict[str, object] | None,
 ) -> None:
-    """Atomically persist per-workspace managed placeholder lease state."""
-    if not placeholders:
+    """Atomically persist per-placeholder lease state or delete the state file when unleased."""
+    if state is None:
+        with contextlib.suppress(OSError):
+            state_path.unlink()
+        return
+    leases = state.get("leases")
+    if not isinstance(leases, list) or not leases:
         with contextlib.suppress(OSError):
             state_path.unlink()
         return
     state_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = state_path.with_name(f"{state_path.name}.{os.getpid()}.{uuid4().hex[:8]}.tmp")
-    payload = json.dumps({"placeholders": placeholders}, sort_keys=True)
+    payload = json.dumps(state, sort_keys=True)
     tmp_path.write_text(payload, encoding="utf-8")
     os.replace(tmp_path, state_path)
 
 
-def _prune_placeholder_leases(
-    placeholders: dict[str, list[dict[str, object]]],
+def _prune_single_placeholder_leases(
+    state: dict[str, object],
     *,
     release_lease: tuple[int, str] | None = None,
-) -> list[Path]:
-    """Prune dead PIDs (and optional ``release_lease``); return newly-unreferenced dirs."""
-    to_remove: list[Path] = []
-    for path_str in list(placeholders):
-        leases = placeholders[path_str]
-        kept: list[dict[str, object]] = []
-        for entry in leases:
-            raw_pid = entry.get("pid")
-            raw_token = entry.get("token")
-            if not isinstance(raw_pid, int) or not isinstance(raw_token, str):
-                continue
-            if release_lease is not None and (raw_pid, raw_token) == release_lease:
-                continue
-            if _is_pid_alive(raw_pid):
-                kept.append({"pid": raw_pid, "token": raw_token})
-        if kept:
-            placeholders[path_str] = kept
-        else:
-            del placeholders[path_str]
-            to_remove.append(Path(path_str))
-    to_remove.sort(key=lambda p: (len(p.parts), str(p)), reverse=True)
-    return to_remove
-
-
-def _remove_unreferenced_placeholder_dirs(paths: Sequence[Path]) -> None:
-    """Remove empty placeholder directories deepest-first without touching non-empty dirs."""
-    for placeholder_dir in sorted(paths, key=lambda p: (len(p.parts), str(p)), reverse=True):
-        try:
-            placeholder_dir.rmdir()
-        except FileNotFoundError:
+) -> list[list[int | str]]:
+    """Filter dead PIDs (and optional ``release_lease``) from a single placeholder state."""
+    raw_leases = state.get("leases")
+    if not isinstance(raw_leases, list):
+        return []
+    kept: list[list[int | str]] = []
+    for entry in raw_leases:
+        if (
+            not isinstance(entry, list)
+            or len(entry) != 2
+            or not isinstance(entry[0], int)
+            or isinstance(entry[0], bool)
+            or not isinstance(entry[1], str)
+        ):
             continue
+        pid, token = entry[0], entry[1]
+        if release_lease is not None and (pid, token) == release_lease:
+            continue
+        if _is_pid_alive(pid):
+            kept.append([pid, token])
+    state["leases"] = kept
+    return kept
+
+
+def _try_remove_managed_placeholder(path: Path, state: dict[str, object]) -> None:
+    """Remove ``path`` ONLY if ``managed=True`` and current ``lstat`` matches stored identity."""
+    if state.get("managed") is not True:
+        return
+    expected_identity = state.get("identity")
+    if not isinstance(expected_identity, list) or len(expected_identity) != 2:
+        return
+    actual_identity = _query_dir_identity(path)
+    if actual_identity is None or actual_identity != expected_identity:
+        # Directory was already deleted, replaced by another directory, or turned into a
+        # symlink/reparse point — preserve it and drop ownership cleanly (U1/U2).
+        return
+    try:
+        path.rmdir()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        logger.warning(
+            "Failed to remove temporary read-only placeholder directory %s: %s",
+            path,
+            exc,
+        )
+
+
+def _sweep_stale_placeholder_states(state_root: Path) -> None:
+    """Opportunistically prune dead-PID-only placeholder state files deepest-first."""
+    try:
+        json_files = list(state_root.glob("*.json"))
+    except OSError:
+        return
+
+    candidates: list[tuple[int, str, Path]] = []
+    for state_path in json_files:
+        preview = _load_single_placeholder_state(state_path)
+        if preview is None:
+            continue
+        raw_path = preview.get("path")
+        if not isinstance(raw_path, str):
+            continue
+        raw_leases = preview.get("leases")
+        if not isinstance(raw_leases, list):
+            continue
+        has_live = any(
+            isinstance(e, list)
+            and len(e) == 2
+            and isinstance(e[0], int)
+            and not isinstance(e[0], bool)
+            and _is_pid_alive(e[0])
+            for e in raw_leases
+        )
+        if not has_live:
+            candidates.append((len(Path(raw_path).parts), raw_path, state_path))
+
+    # Deepest first so nested orphaned placeholders are removed before their managed parents.
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    for _depth, _path_str, state_path in candidates:
+        lock_path = state_path.with_suffix(".lock")
+        try:
+            with _placeholder_lock(lock_path):
+                state = _load_single_placeholder_state(state_path)
+                if state is None:
+                    continue
+                kept = _prune_single_placeholder_leases(state)
+                if not kept:
+                    raw_path = state.get("path")
+                    if isinstance(raw_path, str):
+                        _try_remove_managed_placeholder(Path(raw_path), state)
+                    _save_single_placeholder_state(state_path, None)
+                else:
+                    _save_single_placeholder_state(state_path, state)
         except OSError as exc:
-            logger.warning(
-                "Failed to remove temporary read-only placeholder directory %s: %s",
-                placeholder_dir,
-                exc,
-            )
+            logger.warning("Failed to sweep stale placeholder state %s: %s", state_path, exc)
+
+
+@dataclass(slots=True)
+class _PlaceholderStep:
+    """Single canonical directory step to validate/materialize/lease in sorted order."""
+
+    path: Path
+    base: Path
+    candidate: Path
+    requires_dir: bool
 
 
 @contextlib.contextmanager
@@ -769,190 +1012,212 @@ def _coordinated_read_only_placeholders(
     read_only_paths: Sequence[str],
     *,
     state_dir: Path | None = None,
+    has_wildcard_root: bool = False,
 ) -> Iterator[None]:
-    """Cross-process refcounted placeholder lifecycle for Linux ``bwrap`` runs (T1 + T3).
+    """Global canonical-placeholder-keyed refcounted lifecycle for Linux ``bwrap`` (U2 + U4).
 
-    Uses a per-workspace lockfile (``fcntl.flock(LOCK_EX)`` on POSIX) and tracks ``(pid, token)``
-    leases in a JSON state file so concurrent sandbox runs on the same workspace never delete a
-    placeholder directory while another live run still references it, and dead-PID leases from
-    crashed runs are automatically pruned and cleaned up.
+    Uses one stable state root (independent of ``TMPDIR``/``TEMP``/``TMP``) and per-canonical-
+    placeholder-path lock/state files (``<sha256>.lock`` and ``<sha256>.json``) storing
+    filesystem identity ``[st_dev, st_ino]``, ``managed=True``, and ``[[pid, token], ...]``
+    leases. Locks are acquired in deterministic sorted canonical-path order (shallowest first)
+    and released in reverse order (deepest first), coordinating seamlessly across ancestor vs
+    descendant writable roots and different ``TMPDIR`` environments.
     """
-    _resolved_bases, targets = _resolve_placeholder_targets(writable_roots, read_only_paths)
+    _resolved_bases, targets = _resolve_placeholder_targets(
+        writable_roots,
+        read_only_paths,
+        has_wildcard_root=has_wildcard_root,
+    )
     if not targets:
         yield
         return
 
-    effective_state_dir = (
-        state_dir
-        if state_dir is not None
-        else Path(tempfile.gettempdir()) / _LINUX_PLACEHOLDER_STATE_DIR_NAME
-    )
-    try:
-        effective_state_dir.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise SandboxUnavailableError(
-            f"Failed to prepare read-only placeholder coordination directory: {exc}"
-        ) from exc
+    effective_state_dir = _resolve_placeholder_state_root(state_dir)
 
-    targets_by_base: dict[Path, list[list[str]]] = {}
+    # Expand all target chains into unique canonical steps ordered shallowest-first,
+    # lexicographically by canonical path key so lock acquisition order is globally deterministic.
+    step_map: dict[str, _PlaceholderStep] = {}
     for base, parts in targets:
-        targets_by_base.setdefault(base, []).append(parts)
+        candidate = base.joinpath(*parts)
+        current = base
+        for idx, part in enumerate(parts):
+            nxt = current / part
+            is_intermediate = idx < len(parts) - 1
+            step_key = _path_dedup_key(nxt)
+            existing_step = step_map.get(step_key)
+            if existing_step is None:
+                step_map[step_key] = _PlaceholderStep(
+                    path=nxt,
+                    base=base,
+                    candidate=candidate,
+                    requires_dir=is_intermediate,
+                )
+            elif is_intermediate and not existing_step.requires_dir:
+                existing_step.requires_dir = True
+            current = nxt
 
-    ordered_bases = sorted(targets_by_base, key=_path_dedup_key)
+    ordered_steps = sorted(
+        step_map.values(),
+        key=lambda step: (len(step.path.parts), _path_dedup_key(step.path)),
+    )
+
     lease_pid = os.getpid()
     lease_token = uuid4().hex
     lease_id = (lease_pid, lease_token)
-    acquired_bases: list[tuple[Path, Path, Path]] = []
-
-    def _base_files(base: Path) -> tuple[Path, Path]:
-        digest = hashlib.sha256(_path_dedup_key(base).encode("utf-8")).hexdigest()[:24]
-        return (
-            effective_state_dir / f"{digest}.lock",
-            effective_state_dir / f"{digest}.json",
-        )
+    acquired_placeholders: list[tuple[Path, Path, Path]] = []
 
     def _release_all() -> None:
-        for _base, lock_path, state_path in reversed(acquired_bases):
+        # Release deepest-first so leaf placeholders are rmdir'd before managed parents.
+        for canonical_path, lock_path, state_path in reversed(acquired_placeholders):
             try:
                 with _placeholder_lock(lock_path):
-                    placeholders = _load_placeholder_state(state_path)
-                    to_remove = _prune_placeholder_leases(
-                        placeholders,
-                        release_lease=lease_id,
-                    )
-                    _remove_unreferenced_placeholder_dirs(to_remove)
-                    _save_placeholder_state(state_path, placeholders)
+                    state = _load_single_placeholder_state(state_path)
+                    if state is None:
+                        continue
+                    kept = _prune_single_placeholder_leases(state, release_lease=lease_id)
+                    if not kept:
+                        _try_remove_managed_placeholder(canonical_path, state)
+                        _save_single_placeholder_state(state_path, None)
+                    else:
+                        _save_single_placeholder_state(state_path, state)
             except OSError as exc:
                 logger.warning(
                     "Failed to release coordinated read-only placeholder lock %s: %s",
                     lock_path,
                     exc,
                 )
+        acquired_placeholders.clear()
+
+    def _fail_step(candidate: Path | str, exc: Exception) -> NoReturn:
+        raise SandboxUnavailableError(
+            f"Failed to prepare read-only placeholder for {candidate}: {exc}"
+        ) from exc
 
     try:
-        for base in ordered_bases:
-            lock_path, state_path = _base_files(base)
+        for step in ordered_steps:
+            nxt = step.path
+            base = step.base
+            candidate = step.candidate
+            lock_path, state_path = _placeholder_state_files(effective_state_dir, nxt)
+
             with _placeholder_lock(lock_path):
-                placeholders = _load_placeholder_state(state_path)
-                stale_dirs = _prune_placeholder_leases(placeholders)
-                if stale_dirs:
-                    _remove_unreferenced_placeholder_dirs(stale_dirs)
+                state = _load_single_placeholder_state(state_path)
+                if state is not None:
+                    _prune_single_placeholder_leases(state)
 
-                base_acquired_any = False
+                if _is_symlink_or_reparse_point(nxt):
+                    try:
+                        resolved_nxt = nxt.resolve()
+                    except (OSError, ValueError) as exc:
+                        _fail_step(candidate, exc)
+                    if not has_wildcard_root and not _is_subpath(resolved_nxt, base):
+                        _fail_step(
+                            candidate,
+                            ValueError(f"symlink/junction {nxt} escapes writable root {base}"),
+                        )
+                    if step.requires_dir and not resolved_nxt.is_dir():
+                        _fail_step(
+                            candidate,
+                            ValueError(f"intermediate symlink/junction {nxt} is not a directory"),
+                        )
+                    if state is not None and not state.get("leases"):
+                        _save_single_placeholder_state(state_path, None)
+                    continue
 
-                def _fail_in_base(
-                    candidate: Path | str,
-                    exc: Exception,
-                    *,
-                    _placeholders: dict[str, list[dict[str, object]]] = placeholders,
-                    _state_path: Path = state_path,
-                ) -> NoReturn:
-                    to_remove = _prune_placeholder_leases(
-                        _placeholders,
-                        release_lease=lease_id,
+                if nxt.exists():
+                    try:
+                        resolved_nxt = nxt.resolve()
+                    except (OSError, ValueError) as exc:
+                        _fail_step(candidate, exc)
+                    if not has_wildcard_root and not _is_subpath(resolved_nxt, base):
+                        _fail_step(
+                            candidate,
+                            ValueError(f"path {resolved_nxt} escapes writable root {base}"),
+                        )
+                    if step.requires_dir and not resolved_nxt.is_dir():
+                        _fail_step(
+                            candidate,
+                            ValueError(f"intermediate path {nxt} is not a directory"),
+                        )
+                    if state is not None and state.get("managed") is True:
+                        actual_id = _query_dir_identity(nxt)
+                        if actual_id is not None and actual_id == state.get("identity"):
+                            leases = state.get("leases")
+                            if isinstance(leases, list):
+                                if not any(
+                                    e[0] == lease_pid and e[1] == lease_token for e in leases
+                                ):
+                                    leases.append([lease_pid, lease_token])
+                                _save_single_placeholder_state(state_path, state)
+                                acquired_placeholders.append((nxt, lock_path, state_path))
+                        elif not state.get("leases"):
+                            # Replacement dir with no remaining live leases: drop stale ownership.
+                            _save_single_placeholder_state(state_path, None)
+                    continue
+
+                # Directory does not exist yet: drop any stale state for deleted dir.
+                if state is not None and not state.get("leases"):
+                    _save_single_placeholder_state(state_path, None)
+                    state = None
+
+                try:
+                    resolved_parent = nxt.parent.resolve()
+                except (OSError, ValueError) as exc:
+                    _fail_step(candidate, exc)
+                if not has_wildcard_root and not _is_subpath(resolved_parent, base):
+                    _fail_step(
+                        candidate,
+                        ValueError(
+                            f"parent path {resolved_parent} escapes writable root {base}"
+                        ),
                     )
-                    _remove_unreferenced_placeholder_dirs(to_remove)
-                    _save_placeholder_state(_state_path, _placeholders)
-                    raise SandboxUnavailableError(
-                        f"Failed to prepare read-only placeholder for {candidate}: {exc}"
-                    ) from exc
+                try:
+                    nxt.mkdir(exist_ok=False)
+                except FileExistsError:
+                    if _is_symlink_or_reparse_point(nxt):
+                        _fail_step(
+                            candidate,
+                            ValueError(f"concurrently created symlink/junction at {nxt}"),
+                        )
+                    if step.requires_dir and not nxt.is_dir():
+                        _fail_step(
+                            candidate,
+                            ValueError(f"concurrently created non-directory at {nxt}"),
+                        )
+                    reloaded = _load_single_placeholder_state(state_path)
+                    if reloaded is not None and reloaded.get("managed") is True:
+                        _prune_single_placeholder_leases(reloaded)
+                        actual_id = _query_dir_identity(nxt)
+                        if actual_id is not None and actual_id == reloaded.get("identity"):
+                            leases = reloaded.get("leases")
+                            if isinstance(leases, list):
+                                if not any(
+                                    e[0] == lease_pid and e[1] == lease_token for e in leases
+                                ):
+                                    leases.append([lease_pid, lease_token])
+                                _save_single_placeholder_state(state_path, reloaded)
+                                acquired_placeholders.append((nxt, lock_path, state_path))
+                    continue
+                except (OSError, ValueError) as exc:
+                    _fail_step(candidate, exc)
 
-                def _record_lease(
-                    path: Path,
-                    *,
-                    _placeholders: dict[str, list[dict[str, object]]] = placeholders,
-                ) -> None:
-                    nonlocal base_acquired_any
-                    key = str(path)
-                    leases = _placeholders.setdefault(key, [])
-                    if not any(
-                        entry.get("pid") == lease_pid and entry.get("token") == lease_token
-                        for entry in leases
-                    ):
-                        leases.append({"pid": lease_pid, "token": lease_token})
-                    base_acquired_any = True
+                created_identity = _query_dir_identity(nxt)
+                if created_identity is None:
+                    with contextlib.suppress(OSError):
+                        nxt.rmdir()
+                    _fail_step(
+                        candidate,
+                        ValueError(f"failed to query filesystem identity for {nxt}"),
+                    )
 
-                for parts in targets_by_base[base]:
-                    candidate = base.joinpath(*parts)
-                    current = base
-                    for idx, part in enumerate(parts):
-                        nxt = current / part
-                        nxt_key = str(nxt)
-                        if nxt.is_symlink():
-                            try:
-                                resolved_nxt = nxt.resolve()
-                            except (OSError, ValueError) as exc:
-                                _fail_in_base(candidate, exc)
-                            if not _is_subpath(resolved_nxt, base):
-                                _fail_in_base(
-                                    candidate,
-                                    ValueError(f"symlink {nxt} escapes writable root {base}"),
-                                )
-                            if idx < len(parts) - 1 and not resolved_nxt.is_dir():
-                                _fail_in_base(
-                                    candidate,
-                                    ValueError(f"intermediate symlink {nxt} is not a directory"),
-                                )
-                            current = nxt
-                            continue
-
-                        if nxt.exists():
-                            try:
-                                resolved_nxt = nxt.resolve()
-                            except (OSError, ValueError) as exc:
-                                _fail_in_base(candidate, exc)
-                            if not _is_subpath(resolved_nxt, base):
-                                _fail_in_base(
-                                    candidate,
-                                    ValueError(f"path {resolved_nxt} escapes writable root {base}"),
-                                )
-                            if idx < len(parts) - 1 and not resolved_nxt.is_dir():
-                                _fail_in_base(
-                                    candidate,
-                                    ValueError(f"intermediate path {nxt} is not a directory"),
-                                )
-                            if nxt_key in placeholders and resolved_nxt.is_dir():
-                                _record_lease(nxt)
-                            current = nxt
-                            continue
-
-                        try:
-                            resolved_parent = current.resolve()
-                        except (OSError, ValueError) as exc:
-                            _fail_in_base(candidate, exc)
-                        if not _is_subpath(resolved_parent, base):
-                            _fail_in_base(
-                                candidate,
-                                ValueError(
-                                    f"parent path {resolved_parent} escapes writable root {base}"
-                                ),
-                            )
-                        try:
-                            nxt.mkdir(exist_ok=False)
-                        except FileExistsError:
-                            if nxt.is_symlink():
-                                _fail_in_base(
-                                    candidate,
-                                    ValueError(f"concurrently created symlink at {nxt}"),
-                                )
-                            if idx < len(parts) - 1 and not nxt.is_dir():
-                                _fail_in_base(
-                                    candidate,
-                                    ValueError(f"concurrently created non-directory at {nxt}"),
-                                )
-                            if nxt_key in placeholders and nxt.is_dir():
-                                _record_lease(nxt)
-                            current = nxt
-                            continue
-                        except (OSError, ValueError) as exc:
-                            _fail_in_base(candidate, exc)
-
-                        _record_lease(nxt)
-                        current = nxt
-
-                _save_placeholder_state(state_path, placeholders)
-                if base_acquired_any:
-                    acquired_bases.append((base, lock_path, state_path))
+                new_state: dict[str, object] = {
+                    "path": str(nxt),
+                    "managed": True,
+                    "identity": created_identity,
+                    "leases": [[lease_pid, lease_token]],
+                }
+                _save_single_placeholder_state(state_path, new_state)
+                acquired_placeholders.append((nxt, lock_path, state_path))
     except BaseException:
         _release_all()
         raise
@@ -961,6 +1226,7 @@ def _coordinated_read_only_placeholders(
         yield
     finally:
         _release_all()
+        _sweep_stale_placeholder_states(effective_state_dir)
 
 
 def _network_requires_proxy(profile: PermissionProfile) -> bool:
@@ -1715,7 +1981,9 @@ class LinuxBwrapSandboxBackend:
         argv.extend(["--ro-bind", "/", "/"])
         argv.extend(["--dev", "/dev", "--proc", "/proc"])
 
-        has_wildcard_root = "*" in spec.profile.writable_roots
+        has_wildcard_root = any(
+            raw_root.strip() == "*" for raw_root in spec.profile.writable_roots
+        )
 
         # Hide host $HOME secrets (and /tmp when not wildcard) with fresh tmpfs mounts
         # before binding workspace, readable roots, and writable roots.
@@ -1733,6 +2001,9 @@ class LinuxBwrapSandboxBackend:
             if cwd_hidden:
                 cwd_str = str(spec.cwd)
                 argv.extend(["--ro-bind", cwd_str, cwd_str])
+        else:
+            # Wildcard writable root "/" sits at shallowest depth before deeper RO/RW overlays.
+            argv.extend(["--bind", "/", "/"])
 
         resolved_readable: list[Path] = []
         seen_readable: set[str] = set()
@@ -1747,34 +2018,97 @@ class LinuxBwrapSandboxBackend:
             if key not in seen_readable:
                 seen_readable.add(key)
                 resolved_readable.append(root_path)
-                argv.extend(["--ro-bind", key, key])
 
         bound_roots: list[Path] = []
+        seen_writable: set[str] = set()
         for raw_root in spec.profile.writable_roots:
-            if raw_root == "*":
-                argv.extend(["--bind", "/", "/"])
+            cleaned = raw_root.strip()
+            if not cleaned or cleaned == "*":
                 continue
-            root_path = _resolve_root_path(raw_root, spec.cwd)
-            root_str = str(root_path)
-            argv.extend(["--bind", root_str, root_str])
-            bound_roots.append(root_path)
+            root_path = _resolve_root_path(cleaned, spec.cwd)
+            root_key = _path_dedup_key(root_path)
+            if root_key not in seen_writable:
+                seen_writable.add(root_key)
+                bound_roots.append(root_path)
 
-        # Overlay protected paths as read-only on top of writable roots (or cwd if read-only).
+        # Collect depth-sorted mounts (U6): shallowest canonical depth first, tie-break
+        # ro_root (0) < rw_root (1) < read_only_path (2) so descendant RW regrades override
+        # ancestor RO while deeper/equal-depth read_only_paths override ancestor/equal RW.
+        # tuple: (depth, priority, dedup_key, flag, path_str)
+        mount_ops: list[tuple[int, int, str, str, str]] = []
+
+        for root_path in resolved_readable:
+            resolved_root = root_path.resolve()
+            mount_ops.append(
+                (
+                    len(resolved_root.parts),
+                    0,
+                    _path_dedup_key(resolved_root),
+                    "--ro-bind",
+                    str(root_path),
+                )
+            )
+
+        resolved_bound_roots: list[Path] = []
+        for root_path in bound_roots:
+            resolved_root = root_path.resolve()
+            resolved_bound_roots.append(resolved_root)
+            mount_ops.append(
+                (
+                    len(resolved_root.parts),
+                    1,
+                    _path_dedup_key(resolved_root),
+                    "--bind",
+                    str(root_path),
+                )
+            )
+
+        # Overlay protected paths as read-only (NEVER --ro-bind-try for writable targets: U4).
         # Never bind external paths outside granted roots (H2); normalize in-root `..` paths (T3).
         granted_roots: list[Path] = [spec.cwd, *resolved_readable, *bound_roots]
-        overlay_bases = bound_roots if bound_roots else [spec.cwd]
-        seen_overlays: set[str] = set()
+        overlay_bases: list[Path] = (
+            [spec.cwd, *bound_roots]
+            if has_wildcard_root
+            else (bound_roots if bound_roots else [spec.cwd])
+        )
         for resolved_candidate in _resolve_in_root_read_only_paths(
             spec.profile.read_only_paths,
             overlay_bases,
             granted_roots,
             has_wildcard_root=has_wildcard_root,
         ):
-            overlay_str = str(resolved_candidate)
-            if overlay_str not in seen_overlays:
-                seen_overlays.add(overlay_str)
-                flag = "--ro-bind" if resolved_candidate.exists() else "--ro-bind-try"
-                argv.extend([flag, overlay_str, overlay_str])
+            is_under_writable = has_wildcard_root or any(
+                _is_subpath(resolved_candidate, rw_root) for rw_root in resolved_bound_roots
+            )
+            if not is_under_writable and not resolved_candidate.exists():
+                # Read-only mode / non-writable root: path is already read-only and absent.
+                continue
+            if (
+                is_under_writable
+                and spec.require_existing_read_only_paths
+                and not resolved_candidate.exists()
+            ):
+                raise SandboxUnavailableError(
+                    f"Protected read_only_path {resolved_candidate} does not exist; "
+                    "failing closed instead of emitting ineffective --ro-bind-try."
+                )
+            mount_ops.append(
+                (
+                    len(resolved_candidate.parts),
+                    2,
+                    _path_dedup_key(resolved_candidate),
+                    "--ro-bind",
+                    str(resolved_candidate),
+                )
+            )
+
+        mount_ops.sort(key=lambda item: (item[0], item[1], item[2]))
+        last_flag_for_path: dict[str, str] = {}
+        for _depth, _prio, key, flag, path_str in mount_ops:
+            if last_flag_for_path.get(key) == flag:
+                continue
+            last_flag_for_path[key] = flag
+            argv.extend([flag, path_str, path_str])
 
         effective_denied: tuple[Path, ...] = spec.denied_paths
         if not effective_denied and spec.profile.denied_globs:
@@ -1943,7 +2277,9 @@ class MacOSSeatbeltSandboxBackend:
             "(deny file-write*)",
         ]
 
-        has_wildcard_root = "*" in spec.profile.writable_roots
+        has_wildcard_root = any(
+            raw_root.strip() == "*" for raw_root in spec.profile.writable_roots
+        )
 
         # Deny reading external $HOME secrets while allowing the workspace and system libs.
         home_dir = _resolve_home_dir()
@@ -1954,33 +2290,67 @@ class MacOSSeatbeltSandboxBackend:
             lines.append(f'(allow file-read* (subpath "{escaped_cwd}"))')
 
         resolved_readable: list[Path] = []
-        seen_readable: set[str] = set()
+        seen_read_allows: set[str] = set()
+        readable_real_paths: list[str] = []
         for raw_root in spec.profile.readable_roots:
             cleaned = raw_root.strip()
             if not cleaned:
                 continue
             root_path = _resolve_root_path(cleaned, spec.cwd)
             real_root = os.path.realpath(root_path)
-            if real_root not in seen_readable:
-                seen_readable.add(real_root)
+            if real_root not in seen_read_allows:
+                seen_read_allows.add(real_root)
                 resolved_readable.append(root_path)
+                readable_real_paths.append(real_root)
                 escaped = _escape_sbpl_string(real_root)
                 lines.append(f'(allow file-read* (subpath "{escaped}"))')
 
         resolved_roots: list[Path] = []
+        writable_real_paths: list[str] = []
+        seen_writable_reals: set[str] = set()
         for raw_root in spec.profile.writable_roots:
-            if raw_root == "*":
-                lines.append("(allow file-write*)")
+            cleaned = raw_root.strip()
+            if not cleaned or cleaned == "*":
                 continue
-            root_path = _resolve_root_path(raw_root, spec.cwd)
+            root_path = _resolve_root_path(cleaned, spec.cwd)
             resolved_roots.append(root_path)
-            escaped = _escape_sbpl_string(os.path.realpath(root_path))
-            lines.append(f'(allow file-read* (subpath "{escaped}"))')
-            lines.append(f'(allow file-write* (subpath "{escaped}"))')
+            real_root = os.path.realpath(root_path)
+            if real_root not in seen_read_allows:
+                seen_read_allows.add(real_root)
+                escaped = _escape_sbpl_string(real_root)
+                lines.append(f'(allow file-read* (subpath "{escaped}"))')
+            if real_root not in seen_writable_reals:
+                seen_writable_reals.add(real_root)
+                writable_real_paths.append(real_root)
+
+        if has_wildcard_root:
+            lines.append("(allow file-write*)")
+
+        # Emit file-write* rules sorted by canonical path component depth ascending (U6):
+        # In SBPL, last matching rule wins, so shallowest -> deepest ordering with tie-break
+        # ro_root (0) < rw_root (1) < read_only_path (2) supports parent RW -> child RO ->
+        # grandchild RW -> nested RO/DENY.
+        # tuple: (depth, priority, real_path, action)
+        write_rules: list[tuple[int, int, str, str]] = []
+        writable_path_objs = [Path(p) for p in writable_real_paths]
+
+        for real_root in readable_real_paths:
+            r_path = Path(real_root)
+            if has_wildcard_root or any(
+                _is_subpath(r_path, w_path) and r_path != w_path for w_path in writable_path_objs
+            ):
+                write_rules.append((len(r_path.parts), 0, real_root, "deny"))
+
+        for real_root in writable_real_paths:
+            w_path = Path(real_root)
+            write_rules.append((len(w_path.parts), 1, real_root, "allow"))
 
         granted_roots: list[Path] = [spec.cwd, *resolved_readable, *resolved_roots]
-        overlay_bases = resolved_roots if resolved_roots else [spec.cwd]
-        seen_protected: set[str] = set()
+        overlay_bases: list[Path] = (
+            [spec.cwd, *resolved_roots]
+            if has_wildcard_root
+            else (resolved_roots if resolved_roots else [spec.cwd])
+        )
         for resolved_candidate in _resolve_in_root_read_only_paths(
             spec.profile.read_only_paths,
             overlay_bases,
@@ -1988,10 +2358,16 @@ class MacOSSeatbeltSandboxBackend:
             has_wildcard_root=has_wildcard_root,
         ):
             real_candidate = os.path.realpath(resolved_candidate)
-            if real_candidate not in seen_protected:
-                seen_protected.add(real_candidate)
-                escaped = _escape_sbpl_string(real_candidate)
-                lines.append(f'(deny file-write* (subpath "{escaped}"))')
+            write_rules.append((len(Path(real_candidate).parts), 2, real_candidate, "deny"))
+
+        write_rules.sort(key=lambda item: (item[0], item[1], item[2]))
+        last_action_for_path: dict[str, str] = {}
+        for _depth, _prio, real_path, action in write_rules:
+            if last_action_for_path.get(real_path) == action:
+                continue
+            last_action_for_path[real_path] = action
+            escaped = _escape_sbpl_string(real_path)
+            lines.append(f'({action} file-write* (subpath "{escaped}"))')
 
         effective_denied: tuple[Path, ...] = spec.denied_paths
         if not effective_denied and spec.profile.denied_globs:
@@ -2209,12 +2585,38 @@ def _parse_windows_status_stderr_fallback(stderr_text: str) -> dict[str, object]
     return None
 
 
+def _parse_windows_status_preserved_lines(
+    preserved_lines: Sequence[bytes],
+) -> dict[str, object] | None:
+    """Parse the last valid ``CODEX_SANDBOX_STATUS:{...}`` line captured during streaming (U8)."""
+    if not preserved_lines:
+        return None
+    for raw_line in reversed(preserved_lines):
+        decoded = raw_line.decode("utf-8", errors="replace").strip()
+        if not decoded.startswith(_WIN_STATUS_FALLBACK_PREFIX):
+            continue
+        raw_json = decoded[len(_WIN_STATUS_FALLBACK_PREFIX) :].strip()
+        try:
+            payload = json.loads(raw_json)
+        except json.JSONDecodeError as exc:
+            logger.warning(
+                "Failed to parse preserved Windows sandbox status line %r: %s",
+                decoded,
+                exc,
+            )
+            continue
+        if isinstance(payload, dict):
+            return payload
+    return None
+
+
 def _read_windows_status(
     status_file: Path | None,
     *,
     stderr_text: str = "",
+    preserved_status_lines: Sequence[bytes] = (),
 ) -> dict[str, object] | None:
-    """Read Windows helper JSON status from ``status_file``, falling back to stderr (T5 + T9)."""
+    """Read Windows helper JSON status from ``status_file``, falling back to stderr (T5+T9+U8)."""
     if status_file is not None and status_file.is_file():
         try:
             payload = json.loads(status_file.read_text(encoding="utf-8"))
@@ -2227,6 +2629,9 @@ def _read_windows_status(
                 "Windows sandbox status file %s contained non-object JSON payload.",
                 status_file,
             )
+    preserved_payload = _parse_windows_status_preserved_lines(preserved_status_lines)
+    if preserved_payload is not None:
+        return preserved_payload
     return _parse_windows_status_stderr_fallback(stderr_text)
 
 
@@ -2234,9 +2639,14 @@ def _read_windows_status_timed_out(
     status_file: Path | None,
     *,
     stderr_text: str = "",
+    preserved_status_lines: Sequence[bytes] = (),
 ) -> bool:
-    """Parse ``timed_out`` / ``lock_timed_out`` from status file or stderr fallback (T9)."""
-    payload = _read_windows_status(status_file, stderr_text=stderr_text)
+    """Parse ``timed_out`` / ``lock_timed_out`` from status file or stderr fallback (T9 + U8)."""
+    payload = _read_windows_status(
+        status_file,
+        stderr_text=stderr_text,
+        preserved_status_lines=preserved_status_lines,
+    )
     if payload is None:
         return False
     return bool(payload.get("timed_out", False) or payload.get("lock_timed_out", False))
@@ -2324,25 +2734,31 @@ async def execute_sandboxed_command(
         profile_name: str | None = None
 
         async with contextlib.AsyncExitStack() as stack:
-            # T1: On Windows, codex-win-sandbox.exe manages missing read_only_paths placeholders
-            # atomically inside CrossProcessAclLock. On macOS, Seatbelt uses path-based deny rules
-            # without host placeholders. On Linux (bwrap), coordinate missing placeholders with
-            # a per-workspace lockfile + (pid, token) lease refcount.
+            # T1 + U2 + U4: On Windows, codex-win-sandbox.exe manages missing read_only_paths
+            # placeholders atomically inside CrossProcessAclLock. On macOS, Seatbelt uses
+            # path-based deny rules without host placeholders. On Linux (bwrap), coordinate
+            # missing placeholders globally per canonical path (including wildcard "*").
             if (
                 isinstance(selected_backend, LinuxBwrapSandboxBackend)
                 and effective_profile.read_only_paths
             ):
+                has_wildcard_writable = any(
+                    raw_root.strip() == "*" for raw_root in effective_profile.writable_roots
+                )
                 writable_root_dirs: list[Path] = []
                 for raw_root in effective_profile.writable_roots:
                     cleaned = raw_root.strip()
                     if not cleaned or cleaned == "*":
                         continue
                     writable_root_dirs.append(_resolve_root_path(cleaned, resolved_cwd))
-                if writable_root_dirs:
+                if has_wildcard_writable and resolved_cwd not in writable_root_dirs:
+                    writable_root_dirs.insert(0, resolved_cwd)
+                if writable_root_dirs or has_wildcard_writable:
                     stack.enter_context(
                         _coordinated_read_only_placeholders(
                             writable_root_dirs,
                             effective_profile.read_only_paths,
+                            has_wildcard_root=has_wildcard_writable,
                         )
                     )
 
@@ -2427,6 +2843,9 @@ async def execute_sandboxed_command(
                 profile_name=profile_name,
                 lock_timeout_ms=lock_timeout_ms,
                 status_file=status_file_path,
+                require_existing_read_only_paths=isinstance(
+                    selected_backend, LinuxBwrapSandboxBackend
+                ),
             )
             wrapped_argv = selected_backend.build_argv(spec)
             win_exe = Path(wrapped_argv[0]) if is_win_backend and wrapped_argv else None
@@ -2437,18 +2856,33 @@ async def execute_sandboxed_command(
                 if is_win_backend
                 else timeout_seconds
             )
+            captured_status_lines: list[bytes] = []
+            run_kwargs: dict[str, Any] = {
+                "cwd": cwd,
+                "env": effective_env,
+                "timeout_seconds": outer_timeout,
+                "max_output_bytes": effective_max_output,
+                "on_stdout": on_stdout,
+                "on_stderr": on_stderr,
+                "argv": wrapped_argv,
+            }
+            if is_win_backend:
+                run_sig = inspect.signature(run_command_bounded)
+                if (
+                    "preserved_stderr_prefixes" in run_sig.parameters
+                    or any(
+                        param.kind == inspect.Parameter.VAR_KEYWORD
+                        for param in run_sig.parameters.values()
+                    )
+                ):
+                    run_kwargs["preserved_stderr_prefixes"] = (
+                        _WIN_STATUS_FALLBACK_PREFIX_BYTES,
+                    )
+                    run_kwargs["preserved_stderr_lines"] = captured_status_lines
+
             needs_win_recovery = False
             try:
-                result = await run_command_bounded(
-                    command,
-                    cwd=cwd,
-                    env=effective_env,
-                    timeout_seconds=outer_timeout,
-                    max_output_bytes=effective_max_output,
-                    on_stdout=on_stdout,
-                    on_stderr=on_stderr,
-                    argv=wrapped_argv,
-                )
+                result = await run_command_bounded(command, **run_kwargs)
                 if is_win_backend and result.timed_out:
                     needs_win_recovery = True
             except BaseException:
@@ -2469,6 +2903,7 @@ async def execute_sandboxed_command(
                 status_payload = _read_windows_status(
                     status_file_path,
                     stderr_text=result.stderr,
+                    preserved_status_lines=captured_status_lines,
                 )
                 helper_timed_out = bool(
                     status_payload is not None

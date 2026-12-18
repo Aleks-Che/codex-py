@@ -7,6 +7,7 @@ import os
 import stat
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -65,18 +66,157 @@ def _matches_denied_glob(relative: Path, pattern: str) -> bool:
     return False
 
 
+@dataclass(frozen=True, slots=True)
+class _RelativeReadOnlyRule:
+    """Normalized relative read-only rule evaluated against matched roots."""
+
+    raw: str
+    parts: tuple[str, ...]
+    parts_lower: tuple[str, ...]
+    match_any_depth: bool
+
+
+def _is_symlink_or_reparse_point(path: Path) -> bool:
+    """Return True if ``path`` is a symlink or (on Windows) an NTFS junction/reparse point."""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+
+    is_junction_fn = getattr(path, "is_junction", None)
+    if callable(is_junction_fn):
+        try:
+            if is_junction_fn():
+                return True
+        except OSError:
+            return True
+
+    if sys.platform == "win32":
+        try:
+            st = os.lstat(path)
+            attrs = getattr(st, "st_file_attributes", 0)
+            reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+            if attrs & reparse_flag:
+                return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+
+    return False
+
+
+def _split_relative_segments(raw: str) -> list[str]:
+    """Split a relative path string into non-empty segments using OS path semantics."""
+    normalized = raw.replace("\\", "/") if os.name == "nt" else raw
+    return [seg for seg in normalized.split("/") if seg]
+
+
+def _normalize_relative_segments(
+    segments: Sequence[str],
+) -> tuple[tuple[str, ...] | None, bool]:
+    """Lexically normalize relative path segments.
+
+    Returns ``(normalized_parts, escaped_above_root)``:
+    - ``(None, True)`` if ``..`` traverses above the root.
+    - ``((), False)`` if segments normalize to the root itself (e.g. ``"."`` or ``"a/.."``).
+    - ``(tuple(stack), False)`` otherwise.
+    """
+    stack: list[str] = []
+    for seg in segments:
+        if seg == ".":
+            continue
+        if seg == "..":
+            if not stack:
+                return None, True
+            stack.pop()
+        else:
+            stack.append(seg)
+    return tuple(stack), False
+
+
+def _resolve_relative_segments_stepwise(
+    base: Path,
+    raw_segments: Sequence[str],
+    *,
+    only_if_reparse: bool = False,
+) -> Path | None:
+    """Walk ``raw_segments`` from ``base``, resolving symlinks/junctions step-by-step.
+
+    When ``only_if_reparse`` is True, returns ``None`` if no traversed component is a
+    symlink or Windows reparse point/junction.
+    """
+    current = base
+    saw_reparse = False
+    for seg in raw_segments:
+        if seg == ".":
+            continue
+        if seg == "..":
+            current = current.parent
+            continue
+        nxt = current / seg
+        if _is_symlink_or_reparse_point(nxt):
+            saw_reparse = True
+            try:
+                current = Path(os.path.realpath(nxt))
+            except OSError:
+                current = nxt
+        else:
+            current = nxt
+
+    if only_if_reparse and not saw_reparse:
+        return None
+    try:
+        return Path(os.path.realpath(current))
+    except OSError:
+        return current
+
+
+def _match_relative_rule_depth(
+    anchor_depth: int,
+    rel_parts: tuple[str, ...],
+    rule: _RelativeReadOnlyRule,
+) -> int | None:
+    """Return canonical path depth of the deepest match of ``rule`` under an anchor root."""
+    if not rule.parts_lower:
+        return anchor_depth
+
+    rel_lower = tuple(part.lower() for part in rel_parts)
+    if rule.match_any_depth:
+        needle = rule.parts_lower[0]
+        deepest_idx: int | None = None
+        for idx, part in enumerate(rel_lower):
+            if part == needle:
+                deepest_idx = idx
+        if deepest_idx is None:
+            return None
+        return anchor_depth + deepest_idx + 1
+
+    prefix_len = len(rule.parts_lower)
+    if len(rel_lower) >= prefix_len and rel_lower[:prefix_len] == rule.parts_lower:
+        return anchor_depth + prefix_len
+    return None
+
+
 def _matches_protected_prefix(relative: Path, protected: str) -> bool:
     """Return True if ``relative`` targets or resides inside ``protected``."""
-    cleaned = protected.strip().replace("\\", "/").strip("/")
-    if not cleaned:
+    raw_segments = _split_relative_segments(protected.strip())
+    if not raw_segments:
         return False
 
-    cleaned_lower = cleaned.lower()
-    if "/" not in cleaned_lower:
-        return any(part.lower() == cleaned_lower for part in relative.parts)
+    normalized_parts, escaped = _normalize_relative_segments(raw_segments)
+    if escaped or normalized_parts is None:
+        return False
 
-    rel_posix = PurePosixPath(*relative.parts).as_posix().lower()
-    return rel_posix == cleaned_lower or rel_posix.startswith(f"{cleaned_lower}/")
+    is_bare_single_name = len(raw_segments) == 1 and raw_segments[0] not in {".", ".."}
+    rule = _RelativeReadOnlyRule(
+        raw=protected,
+        parts=normalized_parts,
+        parts_lower=tuple(part.lower() for part in normalized_parts),
+        match_any_depth=is_bare_single_name,
+    )
+    return _match_relative_rule_depth(0, relative.parts, rule) is not None
 
 
 def _is_within_root(root_norm: str, target_norm: str) -> bool:
@@ -102,24 +242,6 @@ class PathGuard:
         self._workspace_root = Path(os.path.realpath(workspace_root))
         self._root_norm = _norm_for_containment(self._workspace_root)
         self._read_only_paths = tuple(read_only_paths)
-        relative_ro: list[str] = []
-        absolute_ro: list[tuple[str, str]] = []
-        seen_abs_ro: set[str] = set()
-        for raw_ro in read_only_paths:
-            cleaned = str(raw_ro).strip()
-            if not cleaned or _is_unc_path(cleaned):
-                continue
-            ro_path = Path(cleaned).expanduser()
-            if ro_path.is_absolute():
-                canonical_ro = Path(os.path.realpath(ro_path))
-                ro_norm = _norm_for_containment(canonical_ro)
-                if ro_norm not in seen_abs_ro:
-                    seen_abs_ro.add(ro_norm)
-                    absolute_ro.append((cleaned, ro_norm))
-            else:
-                relative_ro.append(cleaned)
-        self._relative_read_only_paths = tuple(relative_ro)
-        self._absolute_read_only_paths = tuple(absolute_ro)
         self._denied_globs = tuple(denied_globs)
 
         allow_all_writes = False
@@ -130,6 +252,7 @@ class PathGuard:
         if writable_roots is None:
             resolved_roots.append(self._workspace_root)
             resolved_norms.append(self._root_norm)
+            seen_norms.add(self._root_norm)
         else:
             for raw_root in writable_roots:
                 raw_str = str(raw_root).strip()
@@ -177,6 +300,85 @@ class PathGuard:
 
         self._readable_roots = tuple(resolved_readable)
         self._readable_root_norms = tuple(resolved_readable_norms)
+
+        # Normalize read_only_paths into canonical absolute entries and lexically normalized
+        # root-relative rules (also guarding symlink/NTFS-junction intermediate traversal).
+        reparse_check_bases: list[Path] = [self._workspace_root]
+        seen_check_bases: set[str] = {self._root_norm}
+        for w_root, w_norm in zip(self._writable_roots, self._writable_root_norms, strict=True):
+            if w_norm not in seen_check_bases:
+                seen_check_bases.add(w_norm)
+                reparse_check_bases.append(w_root)
+
+        relative_ro: list[_RelativeReadOnlyRule] = []
+        seen_rel_ro: set[tuple[tuple[str, ...], bool]] = set()
+        absolute_ro: list[tuple[str, Path, str]] = []
+        seen_abs_ro: set[str] = set()
+
+        def _add_abs_ro(raw_label: str, canonical: Path) -> None:
+            ro_norm = _norm_for_containment(canonical)
+            if ro_norm not in seen_abs_ro:
+                seen_abs_ro.add(ro_norm)
+                absolute_ro.append((raw_label, canonical, ro_norm))
+
+        for raw_ro in read_only_paths:
+            cleaned = str(raw_ro).strip()
+            if not cleaned or _is_unc_path(cleaned):
+                continue
+            if "\x00" in cleaned:
+                raise PathSecurityError("Read-only path must not contain null bytes.")
+            ro_path = Path(cleaned).expanduser()
+            if ro_path.is_absolute() or bool(ro_path.drive) or bool(ro_path.root):
+                canonical_ro = Path(os.path.realpath(ro_path))
+                _add_abs_ro(cleaned, canonical_ro)
+                continue
+
+            raw_segments = _split_relative_segments(cleaned)
+            if not raw_segments:
+                continue
+
+            normalized_parts, escaped = _normalize_relative_segments(raw_segments)
+            if escaped or normalized_parts is None:
+                # Relative path lexically escapes above root (e.g. "../sibling"):
+                # resolve canonically relative to workspace_root so writes there are blocked.
+                stepwise_target = _resolve_relative_segments_stepwise(
+                    self._workspace_root,
+                    raw_segments,
+                    only_if_reparse=False,
+                )
+                if stepwise_target is not None:
+                    _add_abs_ro(cleaned, stepwise_target)
+                lexical_candidate = self._workspace_root / Path(*raw_segments)
+                _add_abs_ro(cleaned, Path(os.path.realpath(lexical_candidate)))
+                continue
+
+            is_bare_single_name = len(raw_segments) == 1 and raw_segments[0] not in {".", ".."}
+            parts_lower = tuple(part.lower() for part in normalized_parts)
+            rel_key = (parts_lower, is_bare_single_name)
+            if rel_key not in seen_rel_ro:
+                seen_rel_ro.add(rel_key)
+                relative_ro.append(
+                    _RelativeReadOnlyRule(
+                        raw=cleaned,
+                        parts=normalized_parts,
+                        parts_lower=parts_lower,
+                        match_any_depth=is_bare_single_name,
+                    )
+                )
+
+            # Guard against intermediate or target symlinks / Windows NTFS junctions redirecting
+            # the relative path to another location inside writable roots.
+            for base in reparse_check_bases:
+                reparse_target = _resolve_relative_segments_stepwise(
+                    base,
+                    raw_segments,
+                    only_if_reparse=True,
+                )
+                if reparse_target is not None:
+                    _add_abs_ro(cleaned, reparse_target)
+
+        self._relative_read_only_paths = tuple(relative_ro)
+        self._absolute_read_only_paths = tuple(absolute_ro)
 
     @property
     def workspace_root(self) -> Path:
@@ -236,7 +438,6 @@ class PathGuard:
                 matched_writable_norm = root_norm
 
         matched_readable_root: Path | None = None
-        matched_readable_norm: str | None = None
         for root_path, root_norm in zip(
             self._readable_roots, self._readable_root_norms, strict=True
         ):
@@ -245,7 +446,6 @@ class PathGuard:
                 or len(root_path.parts) > len(matched_readable_root.parts)
             ):
                 matched_readable_root = root_path
-                matched_readable_norm = root_norm
 
         base_root: Path | None
         if write:
@@ -259,21 +459,70 @@ class PathGuard:
                     raise PathSecurityError(
                         f"Writing to '{raw_str}' is not permitted outside allowed writable roots."
                     )
-            if matched_readable_norm is not None:
-                is_narrower_ro = matched_writable_norm is None or (
-                    matched_readable_norm != matched_writable_norm
-                    and _is_within_root(matched_writable_norm, matched_readable_norm)
+
+            # Wildcard "*" has depth 0 (broader than any concrete path).
+            writable_depth = (
+                len(matched_writable_root.parts) if matched_writable_root is not None else 0
+            )
+            if (
+                matched_readable_root is not None
+                and len(matched_readable_root.parts) > writable_depth
+            ):
+                raise PathSecurityError(
+                    f"Writing to '{raw_str}' is not permitted inside read-only root "
+                    f"'{matched_readable_root}'."
                 )
-                if is_narrower_ro:
-                    raise PathSecurityError(
-                        f"Writing to '{raw_str}' is not permitted inside read-only root "
-                        f"'{matched_readable_root}'."
-                    )
-            for protected_raw, protected_norm in self._absolute_read_only_paths:
+
+            deepest_ro_depth: int | None = None
+            deepest_ro_label: str | None = None
+
+            for protected_raw, protected_path, protected_norm in self._absolute_read_only_paths:
                 if _is_within_root(protected_norm, target_norm):
-                    raise PathSecurityError(
-                        f"Writing to protected path '{raw_str}' ({protected_raw}) is not permitted."
+                    depth = len(protected_path.parts)
+                    if deepest_ro_depth is None or depth > deepest_ro_depth:
+                        deepest_ro_depth = depth
+                        deepest_ro_label = protected_raw
+
+            anchor_roots: list[tuple[int, tuple[str, ...]]] = []
+            if in_workspace:
+                anchor_roots.append(
+                    (
+                        len(self._workspace_root.parts),
+                        target.parts[len(self._workspace_root.parts) :],
                     )
+                )
+            if matched_writable_root is not None and (
+                not in_workspace or matched_writable_norm != self._root_norm
+            ):
+                anchor_roots.append(
+                    (
+                        len(matched_writable_root.parts),
+                        target.parts[len(matched_writable_root.parts) :],
+                    )
+                )
+            if not anchor_roots:
+                anchor_roots.append((1, target.parts[1:]))
+
+            for anchor_depth, anchor_rel_parts in anchor_roots:
+                for rule in self._relative_read_only_paths:
+                    matched_depth = _match_relative_rule_depth(
+                        anchor_depth,
+                        anchor_rel_parts,
+                        rule,
+                    )
+                    if matched_depth is not None and (
+                        deepest_ro_depth is None or matched_depth > deepest_ro_depth
+                    ):
+                        deepest_ro_depth = matched_depth
+                        deepest_ro_label = rule.raw
+
+            # Most-specific-path-wins for read_only_paths vs concrete writable_roots;
+            # at equal depth (depth(R) >= depth(W)), read-only/deny wins over write.
+            if deepest_ro_depth is not None and deepest_ro_depth >= writable_depth:
+                raise PathSecurityError(
+                    f"Writing to protected path '{raw_str}' ({deepest_ro_label}) is not permitted."
+                )
+
             base_root = (
                 self._workspace_root
                 if in_workspace
@@ -302,6 +551,11 @@ class PathGuard:
         if not check_parts and target.is_file():
             check_parts = (target.name,)
 
+        if base_root is not None and base_root.name.lower() == ".git":
+            raise PathSecurityError(
+                f"Access to '.git' metadata path '{raw_str}' is not permitted."
+            )
+
         if check_parts:
             relative = Path(*check_parts)
             for pattern in self._denied_globs:
@@ -315,13 +569,6 @@ class PathGuard:
                 raise PathSecurityError(
                     f"Access to '.git' metadata path '{raw_str}' is not permitted."
                 )
-
-            if write:
-                for protected in self._relative_read_only_paths:
-                    if _matches_protected_prefix(relative, protected):
-                        raise PathSecurityError(
-                            f"Writing to protected path '{raw_str}' ({protected}) is not permitted."
-                        )
 
         if write:
             try:

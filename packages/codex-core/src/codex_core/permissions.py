@@ -136,7 +136,11 @@ def _merge_root_layer(
       and when strictly nested inside a remaining effective writable root, record a
       canonical path in ``read_only_overrides`` so writes are blocked on that subtree.
     - Paths explicitly listed in ``layer_writable`` upgrade matching inherited
-      ``readable_roots`` and clear any covered prior ``read_only_overrides``.
+      ``readable_roots`` and clear any prior ``read_only_overrides`` covered by (equal
+      to or nested beneath) that newly granted writable root, while preserving strictly
+      broader ancestor ``read_only_overrides`` so most-specific-path-wins applies for
+      descendant RW regrades (e.g. ``external`` RW -> ``external/nested`` RO ->
+      ``external/nested/deep`` RW).
     """
     current_ro_overrides = list(read_only_overrides) if read_only_overrides else []
     layer_w_keys = {_root_match_key(item, workspace_root) for item in layer_writable}

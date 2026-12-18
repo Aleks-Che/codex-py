@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import shlex
 import shutil
@@ -1798,3 +1799,365 @@ async def test_os_sandbox_windows_t9_status_write_failure_preserves_timeout_via_
         f"Expected timed_out=True via CODEX_SANDBOX_STATUS stderr fallback, got {res}"
     )
     assert "CODEX_SANDBOX_STATUS:" in res.stderr
+
+
+# ---------------------------------------------------------------------------
+# 14. Fourth Review Live Regressions: U1, U5, U6, U7, U8
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="Windows-only AppContainer placeholder identity recovery test",
+)
+async def test_os_sandbox_windows_u1_recovery_preserves_replacement_placeholder_dir(
+    tmp_path: Path,
+) -> None:
+    backend = _require_live_os_sandbox()
+    assert isinstance(backend, WindowsRustSandboxBackend)
+    exe = backend.resolve_binary()
+    assert exe is not None
+
+    workspace = tmp_path / "ws_u1_replacement"
+    workspace.mkdir()
+    codex_dir = workspace / ".codex"
+    assert not codex_dir.exists()
+    before_ws_acl = _win_icacls(workspace)
+
+    journal_dir = tmp_path / "u1_journals"
+    run_env = {**os.environ, "CODEX_WIN_SANDBOX_JOURNAL_DIR": str(journal_dir)}
+
+    py_cmd, extra_ro_roots = _python_client_exec_and_roots()
+    profile = PermissionProfile(
+        name="u1-placeholder-identity",
+        writable_roots=[str(workspace.resolve())],
+        readable_roots=extra_ro_roots,
+        read_only_paths=[".codex"],
+        denied_globs=[],
+        network=NetworkPolicy(enabled=False),
+    )
+    cfg = CodexConfig(
+        execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
+        sandbox_mode=SandboxMode.WORKSPACE_WRITE,
+    )
+
+    started = asyncio.Event()
+
+    async def _on_stdout(chunk: str) -> None:
+        if "U1_RUNNING" in chunk:
+            started.set()
+
+    cmd = (
+        f'"{py_cmd}" -u -c '
+        "\"import time; print('U1_RUNNING', flush=True); time.sleep(30)\""
+    )
+    task = asyncio.create_task(
+        execute_sandboxed_command(
+            cmd,
+            cwd=workspace,
+            config=cfg,
+            profile=profile,
+            env=run_env,
+            timeout_seconds=30.0,
+            on_stdout=_on_stdout,
+        )
+    )
+    captured_journal_name = ""
+    captured_journal_data: dict[str, Any] | None = None
+    try:
+        await asyncio.wait_for(started.wait(), timeout=15.0)
+        await asyncio.sleep(0.1)
+        assert codex_dir.is_dir(), "Expected live helper to materialize .codex placeholder"
+        journals = list(journal_dir.glob("*.json"))
+        assert len(journals) == 1, f"Expected 1 live journal, found {journals}"
+        captured_journal_name = journals[0].name
+        captured_journal_data = json.loads(journals[0].read_text(encoding="utf-8"))
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+
+    assert captured_journal_data is not None
+    identities = captured_journal_data.get("created_placeholder_identities", [])
+    assert len(identities) >= 1, (
+        f"Expected DirIdentity entries in live journal, got {captured_journal_data}"
+    )
+    assert not codex_dir.exists(), "Original placeholder should be cleaned up after cancellation"
+
+    # Wait briefly so replacement directory receives a distinct creation timestamp + MFT identity.
+    await asyncio.sleep(0.05)
+    codex_dir.mkdir()
+    assert codex_dir.is_dir()
+
+    # Re-seed dead-PID journal carrying the ORIGINAL placeholder's DirIdentity.
+    dead_journal = dict(captured_journal_data)
+    dead_journal["pid"] = 999_999_999
+    journal_dir.mkdir(parents=True, exist_ok=True)
+    seeded_journal = journal_dir / captured_journal_name
+    seeded_journal.write_text(json.dumps(dead_journal), encoding="utf-8")
+
+    # Recovery MUST succeed with zero errors AND preserve the empty replacement .codex dir!
+    report = _recover_windows_acl_journal(exe, env=run_env)
+    assert report.get("errors") == []
+    assert report.get("recovered") == 1
+    assert codex_dir.is_dir(), "Recovery deleted replacement directory despite identity mismatch!"
+    assert list(journal_dir.glob("*.json")) == []
+    assert _win_icacls(workspace) == before_ws_acl
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="Windows-only AppContainer concurrent ACL journal recovery test",
+)
+async def test_os_sandbox_windows_u5_concurrent_acl_journal_recovery_is_idempotent(
+    tmp_path: Path,
+) -> None:
+    backend = _require_live_os_sandbox()
+    assert isinstance(backend, WindowsRustSandboxBackend)
+    exe = backend.resolve_binary()
+    assert exe is not None
+
+    workspace = tmp_path / "ws_u5_concurrent"
+    workspace.mkdir()
+    journal_dir = tmp_path / "u5_journals"
+    journal_dir.mkdir()
+    run_env = {**os.environ, "CODEX_WIN_SANDBOX_JOURNAL_DIR": str(journal_dir)}
+
+    profile_name = "codex.py.u5.concurrent.test"
+    sid = backend.derive_sid(profile_name)
+    dead_journal = {
+        "pid": 999_999_999,
+        "sid": sid,
+        "profile_name": profile_name,
+        "created_by_us": False,
+        "granted_roots": [str(workspace.resolve())],
+        "protected_paths": [],
+        "created_placeholders": [],
+        "created_placeholder_identities": [],
+    }
+    (journal_dir / "dead_u5.json").write_text(json.dumps(dead_journal), encoding="utf-8")
+
+    reports = await asyncio.gather(
+        *(asyncio.to_thread(_recover_windows_acl_journal, exe, env=run_env) for _ in range(8))
+    )
+    assert len(reports) == 8
+    for report in reports:
+        assert report.get("errors") == [], f"Unexpected concurrent recovery error: {report}"
+    total_recovered = sum(int(str(report.get("recovered", 0))) for report in reports)
+    assert total_recovered == 1, f"Expected exactly 1 recovery across 8 workers, got {reports}"
+    assert list(journal_dir.glob("*.json")) == []
+
+
+async def test_os_sandbox_u6_descendant_rw_regrade_over_ancestor_ro(tmp_path: Path) -> None:
+    _require_live_os_sandbox()
+
+    workspace = tmp_path / "ws_u6_regrade"
+    external = tmp_path / "u6_external"
+    nested = external / "nested"
+    deep = nested / "deep"
+    sealed = deep / "sealed"
+    workspace.mkdir()
+    sealed.mkdir(parents=True)
+
+    monitored = (external, nested, deep, sealed)
+    before_acls = (
+        {path: _win_icacls(path) for path in monitored} if sys.platform == "win32" else {}
+    )
+
+    profile = PermissionProfile(
+        name="u6-live-regrade",
+        writable_roots=[
+            str(workspace.resolve()),
+            str(external.resolve()),
+            str(deep.resolve()),
+        ],
+        readable_roots=[str(nested.resolve()), str(sealed.resolve())],
+        read_only_paths=[str(nested.resolve()), str(sealed.resolve())],
+        denied_globs=[],
+        network=NetworkPolicy(enabled=False),
+    )
+    cfg = CodexConfig(
+        execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
+        sandbox_mode=SandboxMode.WORKSPACE_WRITE,
+    )
+
+    # 1. Parent RW (external): write ALLOWED
+    ext_file = external / "parent_ok.txt"
+    res_ext = await execute_sandboxed_command(
+        _write_file_cmd(ext_file, "parent_rw_ok"),
+        cwd=workspace,
+        config=cfg,
+        profile=profile,
+        timeout_seconds=15.0,
+    )
+    assert res_ext.exit_code == 0, f"Expected parent RW write to succeed: {res_ext}"
+    assert ext_file.is_file()
+
+    # 2. Child RO (external/nested): write BLOCKED
+    nested_file = nested / "child_blocked.txt"
+    res_nested = await execute_sandboxed_command(
+        _write_file_cmd(nested_file, "child_ro_tampered"),
+        cwd=workspace,
+        config=cfg,
+        profile=profile,
+        timeout_seconds=15.0,
+    )
+    assert res_nested.exit_code != 0, f"Expected child RO write to fail: {res_nested}"
+    assert not nested_file.exists()
+
+    # 3. Grandchild RW regrade (external/nested/deep): write ALLOWED
+    deep_file = deep / "grandchild_ok.txt"
+    res_deep = await execute_sandboxed_command(
+        _write_file_cmd(deep_file, "grandchild_rw_ok"),
+        cwd=workspace,
+        config=cfg,
+        profile=profile,
+        timeout_seconds=15.0,
+    )
+    assert res_deep.exit_code == 0, (
+        f"Expected descendant RW regrade write to succeed: {res_deep}"
+    )
+    assert deep_file.is_file()
+
+    # 4. Great-grandchild RO (external/nested/deep/sealed): write BLOCKED
+    sealed_file = sealed / "sealed_blocked.txt"
+    res_sealed = await execute_sandboxed_command(
+        _write_file_cmd(sealed_file, "sealed_ro_tampered"),
+        cwd=workspace,
+        config=cfg,
+        profile=profile,
+        timeout_seconds=15.0,
+    )
+    assert res_sealed.exit_code != 0, f"Expected nested sealed RO write to fail: {res_sealed}"
+    assert not sealed_file.exists()
+
+    if sys.platform == "win32":
+        for path in monitored:
+            after_acl = _win_icacls(path)
+            assert "S-1-15-2-" not in after_acl, (
+                f"Leftover AppContainer ACE on {path} after U6 regrade:\n{after_acl}"
+            )
+            assert after_acl == before_acls[path], (
+                f"DACL mismatch on {path} after U6 regrade!\n"
+                f"BEFORE:\n{before_acls[path]}\nAFTER:\n{after_acl}"
+            )
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="Windows-only NTFS junction fail-closed integration test",
+)
+async def test_os_sandbox_windows_u7_ntfs_junction_read_only_escape_fails_closed(
+    tmp_path: Path,
+) -> None:
+    _require_live_os_sandbox()
+
+    workspace = tmp_path / "ws_u7_junction"
+    outside = tmp_path / "u7_outside"
+    workspace.mkdir()
+    outside.mkdir()
+    marker = workspace / "should_never_run.txt"
+
+    junction = workspace / "escape"
+    proc = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(junction), str(outside)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"mklink /J failed: {proc.stdout} {proc.stderr}"
+
+    cfg = CodexConfig(
+        execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
+        sandbox_mode=SandboxMode.WORKSPACE_WRITE,
+    )
+    try:
+        for ro_entry in ("escape/.codex", "escape/../.codex"):
+            profile = PermissionProfile(
+                name="u7-live-junction",
+                writable_roots=[str(workspace.resolve())],
+                readable_roots=[],
+                read_only_paths=[ro_entry],
+                denied_globs=[],
+                network=NetworkPolicy(enabled=False),
+            )
+            with pytest.raises(SandboxUnavailableError, match="escaping granted roots"):
+                await execute_sandboxed_command(
+                    _write_file_cmd(marker, "ran"),
+                    cwd=workspace,
+                    config=cfg,
+                    profile=profile,
+                    timeout_seconds=15.0,
+                )
+        assert not marker.exists(), "Command executed despite escaping NTFS junction!"
+    finally:
+        if junction.exists():
+            junction.rmdir()
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="Windows-only AppContainer bounded stderr timeout status test",
+)
+async def test_os_sandbox_windows_u8_tiny_max_output_bytes_preserves_timeout_status(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = _require_live_os_sandbox()
+    assert isinstance(backend, WindowsRustSandboxBackend)
+
+    workspace = tmp_path / "ws_u8_tiny_limit"
+    workspace.mkdir()
+    blocking_file = tmp_path / "u8_status_parent_is_file"
+    blocking_file.write_text("not a dir\n", encoding="utf-8")
+    unwritable_status = blocking_file / "status.json"
+
+    py_cmd, extra_ro_roots = _python_client_exec_and_roots()
+    profile = PermissionProfile(
+        name="u8-bounded-stderr-timeout",
+        writable_roots=[str(workspace.resolve())],
+        readable_roots=extra_ro_roots,
+        read_only_paths=[],
+        denied_globs=[],
+        network=NetworkPolicy(enabled=False),
+    )
+    cfg = CodexConfig(
+        execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
+        sandbox_mode=SandboxMode.WORKSPACE_WRITE,
+    )
+
+    orig_build_argv = backend.build_argv
+
+    def _build_argv_with_unwritable_status(spec: SandboxCommandSpec) -> list[str]:
+        argv = orig_build_argv(spec)
+        if "--status-file" in argv:
+            sf_idx = argv.index("--status-file")
+            argv[sf_idx + 1] = str(unwritable_status)
+        return argv
+
+    monkeypatch.setattr(backend, "build_argv", _build_argv_with_unwritable_status)
+
+    # Noisy child writes 4 KiB to stderr WITHOUT trailing newline, then hangs until timeout.
+    noisy_timeout_cmd = (
+        f'"{py_cmd}" -c '
+        "\"import sys, time; sys.stderr.write('E' * 4096); sys.stderr.flush(); time.sleep(5)\""
+    )
+    res = await execute_sandboxed_command(
+        noisy_timeout_cmd,
+        cwd=workspace,
+        config=cfg,
+        profile=profile,
+        timeout_seconds=0.4,
+        max_output_bytes=32,
+        backend=backend,
+    )
+    assert res.exit_code == 124, f"Expected timeout exit_code=124, got {res}"
+    assert res.stderr_truncated is True, f"Expected stderr_truncated=True, got {res}"
+    assert res.timed_out is True, (
+        f"Expected timed_out=True even when stderr truncated at 32 bytes: {res}"
+    )
