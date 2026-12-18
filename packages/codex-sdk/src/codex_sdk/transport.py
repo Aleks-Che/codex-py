@@ -212,6 +212,7 @@ class StdioTransport:
         self._stderr_tail: deque[str] = deque(maxlen=50)
         self._pending: dict[RequestId, asyncio.Future[RpcResponse]] = {}
         self._write_lock = asyncio.Lock()
+        self._close_task: asyncio.Task[None] | None = None
         self._closed = False
 
     def set_notification_handler(self, handler: NotificationHandler | None) -> None:
@@ -230,6 +231,8 @@ class StdioTransport:
         _invoke_disconnect_handler(self._disconnect_handler, exc, self._disconnect_tasks)
 
     async def connect(self) -> None:
+        if self._close_task is not None and not self._close_task.done():
+            await asyncio.shield(self._close_task)
         if self._proc is not None and self._proc.returncode is None:
             return
 
@@ -259,60 +262,144 @@ class StdioTransport:
         self._reader_task = asyncio.create_task(self._read_loop())
         self._stderr_task = asyncio.create_task(self._drain_stderr())
 
-    async def close(self) -> None:
-        was_open = not self._closed and self._proc is not None
-        self._closed = True
+    def _emergency_close_sync(self) -> None:
+        """Best-effort synchronous cleanup when shutdown cannot be awaited."""
         proc = self._proc
-        reader_task = self._reader_task
-        stderr_task = self._stderr_task
-        self._proc = None
-        self._reader_task = None
-        self._stderr_task = None
-
         if proc is not None:
             if proc.stdin is not None:
                 with contextlib.suppress(Exception):
                     proc.stdin.close()
-                with contextlib.suppress(Exception):
-                    await proc.stdin.wait_closed()
-
             if proc.returncode is None:
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=3.0)
-                except TimeoutError:
-                    with contextlib.suppress(ProcessLookupError):
-                        proc.terminate()
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=2.0)
-                    except TimeoutError:
-                        with contextlib.suppress(ProcessLookupError):
-                            proc.kill()
-                        with contextlib.suppress(Exception):
-                            await proc.wait()
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    proc.terminate()
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    proc.kill()
             transport = getattr(proc, "_transport", None)
             if transport is not None:
                 with contextlib.suppress(Exception):
                     transport.close()
-                await asyncio.sleep(0)
+        for task in (
+            self._reader_task,
+            self._stderr_task,
+            *list(self._server_request_tasks),
+            *list(self._disconnect_tasks),
+        ):
+            if task is not None and not task.done():
+                task.cancel()
+        self._server_request_tasks.clear()
+        self._disconnect_tasks.clear()
+        self._fail_pending(ConnectionError("StdioTransport closed"))
+        self._proc = None
+        self._reader_task = None
+        self._stderr_task = None
 
-        for task in (reader_task, stderr_task, *list(self._server_request_tasks)):
-            if task is not None:
+    async def _close_impl(self, *, was_open: bool) -> None:
+        proc = self._proc
+        reader_task = self._reader_task
+        stderr_task = self._stderr_task
+        try:
+            if proc is not None:
+                if proc.stdin is not None:
+                    with contextlib.suppress(Exception):
+                        proc.stdin.close()
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(proc.stdin.wait_closed(), timeout=1.0)
+
+                if proc.returncode is None:
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=3.0)
+                    except TimeoutError:
+                        with contextlib.suppress(ProcessLookupError, OSError):
+                            proc.terminate()
+                        try:
+                            await asyncio.wait_for(proc.wait(), timeout=2.0)
+                        except TimeoutError:
+                            with contextlib.suppress(ProcessLookupError, OSError):
+                                proc.kill()
+                            with contextlib.suppress(Exception):
+                                await proc.wait()
+
+            for task in (reader_task, stderr_task, *list(self._server_request_tasks)):
+                if task is not None:
+                    if not task.done():
+                        task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await task
+            self._server_request_tasks.clear()
+
+            if proc is not None:
+                transport = getattr(proc, "_transport", None)
+                if transport is not None:
+                    with contextlib.suppress(Exception):
+                        transport.close()
+                    await asyncio.sleep(0)
+
+            close_err = ConnectionError("StdioTransport closed")
+            self._fail_pending(close_err)
+            if was_open:
+                self._notify_disconnect(close_err)
+            for task in list(self._disconnect_tasks):
                 if not task.done():
                     task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await task
-        self._server_request_tasks.clear()
+            self._disconnect_tasks.clear()
+        except asyncio.CancelledError:
+            self._emergency_close_sync()
+            raise
+        finally:
+            if self._proc is proc:
+                if proc is not None:
+                    if proc.returncode is None:
+                        with contextlib.suppress(ProcessLookupError, OSError):
+                            proc.kill()
+                    transport = getattr(proc, "_transport", None)
+                    if transport is not None:
+                        with contextlib.suppress(Exception):
+                            transport.close()
+                self._proc = None
+            if self._reader_task is reader_task:
+                self._reader_task = None
+            if self._stderr_task is stderr_task:
+                self._stderr_task = None
 
-        close_err = ConnectionError("StdioTransport closed")
-        self._fail_pending(close_err)
-        if was_open:
-            self._notify_disconnect(close_err)
-        for task in list(self._disconnect_tasks):
-            if not task.done():
-                task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
-        self._disconnect_tasks.clear()
+    async def close(self) -> None:
+        if self._close_task is not None:
+            if not self._close_task.done():
+                await asyncio.shield(self._close_task)
+            return
+
+        if (
+            self._proc is None
+            and self._reader_task is None
+            and self._stderr_task is None
+            and not self._server_request_tasks
+            and not self._pending
+            and not self._disconnect_tasks
+        ):
+            self._closed = True
+            return
+
+        was_open = not self._closed and self._proc is not None
+        self._closed = True
+
+        try:
+            task = asyncio.create_task(self._close_impl(was_open=was_open))
+        except RuntimeError:
+            self._emergency_close_sync()
+            return
+
+        self._close_task = task
+
+        def _clear_close_task(done: asyncio.Task[None]) -> None:
+            if self._close_task is done:
+                self._close_task = None
+            if not done.cancelled():
+                with contextlib.suppress(Exception):
+                    _ = done.exception()
+
+        task.add_done_callback(_clear_close_task)
+        await asyncio.shield(task)
 
     async def send_request(
         self,
@@ -321,7 +408,7 @@ class StdioTransport:
         timeout: float | None = None,
     ) -> RpcResponse:
         proc = self._proc
-        if proc is None or proc.stdin is None or proc.returncode is not None:
+        if proc is None or proc.stdin is None or proc.returncode is not None or self._closed:
             raise RuntimeError("StdioTransport is not connected")
 
         effective_timeout = self._request_timeout if timeout is None else timeout
@@ -343,7 +430,7 @@ class StdioTransport:
 
     async def send_notification(self, notification: RpcNotification) -> None:
         proc = self._proc
-        if proc is None or proc.stdin is None or proc.returncode is not None:
+        if proc is None or proc.stdin is None or proc.returncode is not None or self._closed:
             raise RuntimeError("StdioTransport is not connected")
         await self._write_line(notification.model_dump_json())
 

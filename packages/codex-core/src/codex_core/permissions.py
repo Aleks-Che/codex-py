@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
@@ -68,19 +69,44 @@ def _dedupe_ordered(items: Iterable[str]) -> list[str]:
     return result
 
 
+def _resolve_root_path(raw: str, workspace_root: Path) -> Path:
+    """Resolve a permission root path relative to ``workspace_root``."""
+    path_obj = Path(raw.strip()).expanduser()
+    if not path_obj.is_absolute():
+        path_obj = workspace_root / path_obj
+    try:
+        return path_obj.resolve()
+    except OSError:
+        return path_obj
+
+
 def _root_match_key(raw: str, workspace_root: Path) -> str:
     """Return a canonical cross-platform comparison key for a permission root path."""
     stripped = raw.strip()
     if stripped == "*":
         return "*"
-    path_obj = Path(stripped).expanduser()
-    if not path_obj.is_absolute():
-        path_obj = workspace_root / path_obj
+    resolved = _resolve_root_path(stripped, workspace_root)
+    normalized = os.path.normcase(os.path.normpath(str(resolved)))
+    if sys.platform == "darwin":
+        return normalized.lower()
+    return normalized
+
+
+def _is_subpath_key(child_key: str, parent_key: str) -> bool:
+    """Return True if normalized ``child_key`` equals or resides inside ``parent_key``."""
+    if parent_key == "*":
+        return child_key != "*"
+    if child_key == "*":
+        return False
     try:
-        resolved = path_obj.resolve()
-    except OSError:
-        resolved = path_obj
-    return os.path.normcase(os.path.normpath(str(resolved)))
+        return os.path.commonpath([parent_key, child_key]) == parent_key
+    except ValueError:
+        return False
+
+
+def _is_strict_subpath_key(child_key: str, parent_key: str) -> bool:
+    """Return True if normalized ``child_key`` resides strictly inside ``parent_key``."""
+    return child_key != parent_key and _is_subpath_key(child_key, parent_key)
 
 
 def _dedupe_paths(items: Iterable[str], workspace_root: Path) -> list[str]:
@@ -101,14 +127,18 @@ def _merge_root_layer(
     layer_writable: list[str],
     layer_readable: list[str],
     workspace_root: Path,
-) -> tuple[list[str], list[str]]:
-    """Apply a child/overlay root layer with canonical override precedence.
+    read_only_overrides: list[str] | None = None,
+) -> tuple[list[str], list[str], list[str]]:
+    """Apply a child/overlay root layer with canonical and nested override precedence.
 
     - Paths explicitly listed only in ``layer_readable`` downgrade matching inherited
-      ``writable_roots`` to read-only (removing them from ``writable_roots``).
+      ``writable_roots`` to read-only (removing exact matches from ``writable_roots``),
+      and when strictly nested inside a remaining effective writable root, record a
+      canonical path in ``read_only_overrides`` so writes are blocked on that subtree.
     - Paths explicitly listed in ``layer_writable`` upgrade matching inherited
-      ``readable_roots`` to read-write (removing ambiguous duplicates from ``readable_roots``).
+      ``readable_roots`` and clear any covered prior ``read_only_overrides``.
     """
+    current_ro_overrides = list(read_only_overrides) if read_only_overrides else []
     layer_w_keys = {_root_match_key(item, workspace_root) for item in layer_writable}
     layer_r_keys = {_root_match_key(item, workspace_root) for item in layer_readable}
     downgraded_keys = layer_r_keys - layer_w_keys
@@ -123,7 +153,18 @@ def _merge_root_layer(
         readable_roots = [
             root
             for root in readable_roots
-            if _root_match_key(root, workspace_root) not in layer_w_keys
+            if not any(
+                _is_subpath_key(_root_match_key(root, workspace_root), w_key)
+                for w_key in layer_w_keys
+            )
+        ]
+        current_ro_overrides = [
+            ro
+            for ro in current_ro_overrides
+            if not any(
+                _is_subpath_key(_root_match_key(ro, workspace_root), w_key)
+                for w_key in layer_w_keys
+            )
         ]
 
     next_writable = _dedupe_paths([*writable_roots, *layer_writable], workspace_root)
@@ -136,7 +177,21 @@ def _merge_root_layer(
         [*readable_roots, *filtered_layer_readable],
         workspace_root,
     )
-    return next_writable, next_readable
+
+    next_writable_keys = [_root_match_key(root, workspace_root) for root in next_writable]
+    new_ro_overrides: list[str] = []
+    for root in filtered_layer_readable:
+        r_key = _root_match_key(root, workspace_root)
+        if r_key == "*":
+            continue
+        if any(_is_strict_subpath_key(r_key, w_key) for w_key in next_writable_keys):
+            new_ro_overrides.append(str(_resolve_root_path(root, workspace_root)))
+
+    next_ro_overrides = _dedupe_paths(
+        [*current_ro_overrides, *new_ro_overrides],
+        workspace_root,
+    )
+    return next_writable, next_readable, next_ro_overrides
 
 
 def _build_catalog(config: CodexConfig) -> dict[str, PermissionProfile]:
@@ -351,6 +406,7 @@ def resolve_permission_profile(
 
     writable_roots: list[str] = []
     readable_roots: list[str] = []
+    read_only_overrides: list[str] = []
     read_only_paths: list[str] = []
     denied_globs: list[str] = []
     description = ""
@@ -363,12 +419,13 @@ def resolve_permission_profile(
         entry_readable = [raw.strip() for raw in entry.readable_roots if raw.strip()]
 
         if idx == 0:
-            writable_roots, readable_roots = _merge_root_layer(
+            writable_roots, readable_roots, read_only_overrides = _merge_root_layer(
                 [],
                 [],
                 entry_writable,
                 entry_readable,
                 effective_ws,
+                [],
             )
             read_only_paths = _dedupe_ordered(entry.read_only_paths)
             denied_globs = _dedupe_ordered(entry.denied_globs)
@@ -376,12 +433,13 @@ def resolve_permission_profile(
             network = entry.network.model_copy(deep=True)
             continue
 
-        writable_roots, readable_roots = _merge_root_layer(
+        writable_roots, readable_roots, read_only_overrides = _merge_root_layer(
             writable_roots,
             readable_roots,
             entry_writable,
             entry_readable,
             effective_ws,
+            read_only_overrides,
         )
         if "read_only_paths" in entry.model_fields_set:
             read_only_paths = _dedupe_ordered([*read_only_paths, *entry.read_only_paths])
@@ -412,13 +470,25 @@ def resolve_permission_profile(
             effective_ws,
         )
     else:
-        writable_roots, readable_roots = _merge_root_layer(
+        writable_roots, readable_roots, read_only_overrides = _merge_root_layer(
             writable_roots,
             readable_roots,
             extra_writable,
             extra_readable,
             effective_ws,
+            read_only_overrides,
         )
+        if read_only_overrides:
+            existing_abs_keys = {
+                _root_match_key(item, effective_ws)
+                for item in read_only_paths
+                if Path(item.strip()).expanduser().is_absolute()
+            }
+            for ro_override in read_only_overrides:
+                ro_key = _root_match_key(ro_override, effective_ws)
+                if ro_key not in existing_abs_keys:
+                    existing_abs_keys.add(ro_key)
+                    read_only_paths.append(ro_override)
 
     return PermissionProfile(
         name=target_name,

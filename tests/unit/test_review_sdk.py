@@ -820,3 +820,70 @@ async def _collect_stream(handle: Any) -> list[ProtocolEvent]:
     async for ev in handle.stream():
         events.append(ev)
     return events
+
+
+# ---------------------------------------------------------------------------
+# Third review regression test: T7 (Cancellation-safe StdioTransport.close())
+# ---------------------------------------------------------------------------
+
+
+async def test_t7_stdio_transport_close_cancellation_preserves_ownership_and_reaps_child() -> None:
+    """T7: Cancelling StdioTransport.close() mid-shutdown must not leak or orphan the child."""
+    import gc
+    import warnings
+
+    sleeping_script = "import time; time.sleep(60)"
+    transport = StdioTransport(
+        command=[sys.executable, "-u", "-c", sleeping_script],
+        request_timeout=5.0,
+    )
+    await asyncio.wait_for(transport.connect(), timeout=5.0)
+    proc = transport._proc
+    assert proc is not None
+    assert proc.returncode is None
+
+    try:
+        # Start close(); child ignores stdin EOF so close() awaits proc.wait() / terminate().
+        close_task = asyncio.create_task(transport.close())
+        await asyncio.sleep(0.15)
+
+        # Ownership MUST still be held while shutdown is in progress.
+        assert transport._proc is proc
+        assert transport._close_task is not None
+        assert not transport._close_task.done()
+
+        # Cancel caller's close() mid-shutdown.
+        close_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await close_task
+
+        # Shielded background close task retains ownership and continues cleanup.
+        assert transport._close_task is not None or proc.returncode is not None
+        if proc.returncode is None:
+            assert transport._proc is proc
+
+        # Subsequent close() awaits the shielded shutdown task until child is fully reaped.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            await asyncio.wait_for(transport.close(), timeout=8.0)
+            assert proc.returncode is not None
+            assert transport._proc is None
+            assert transport._reader_task is None
+            assert transport._stderr_task is None
+            assert transport._close_task is None
+            # Idempotent follow-up close() completes immediately with no error.
+            await asyncio.wait_for(transport.close(), timeout=2.0)
+            gc.collect()
+            await asyncio.sleep(0)
+
+        transport_warnings = [
+            w
+            for w in caught
+            if "BaseSubprocessTransport" in str(w.message)
+            or "unclosed" in str(w.message).lower()
+        ]
+        assert transport_warnings == []
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()

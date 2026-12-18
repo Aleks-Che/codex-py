@@ -27,8 +27,11 @@ from codex_core.config_loader import grant_permission_path, revoke_permission_pa
 from codex_core.engine import CodexEngine
 from codex_core.sandbox import (
     SandboxBackend,
+    SandboxCommandSpec,
     SandboxUnavailableError,
     WindowsRustSandboxBackend,
+    _read_windows_status_timed_out,
+    _recover_windows_acl_journal,
     _resolve_system_python_posix,
     execute_sandboxed_command,
     select_sandbox_backend,
@@ -1374,3 +1377,424 @@ async def test_automations_e2e_runs_in_os_sandbox_and_blocks_when_probe_fails(
     )
     assert len(scheduler.list_triage()) == triage_before
     assert not outside_escape.exists()
+
+
+# ---------------------------------------------------------------------------
+# 13. Third Review Live Regressions: T1, T2, T3, T5, T9
+# ---------------------------------------------------------------------------
+
+
+async def test_os_sandbox_t1_concurrent_missing_read_only_placeholders_blocked_and_cleaned(
+    tmp_path: Path,
+) -> None:
+    _require_live_os_sandbox()
+
+    workspace = tmp_path / "ws_t1_concurrent_missing"
+    workspace.mkdir()
+    codex_dir = workspace / ".codex"
+    codex_config = codex_dir / "config.toml"
+    assert not codex_dir.exists()
+
+    before_acl = _win_icacls(workspace) if sys.platform == "win32" else ""
+
+    py_cmd, extra_ro_roots = _python_client_exec_and_roots()
+    worker_script = workspace / "t1_worker.py"
+    worker_script.write_text(
+        "\n".join(
+            [
+                "import pathlib, sys, time",
+                "label = sys.argv[1]",
+                "delay = float(sys.argv[2])",
+                "ws = pathlib.Path(sys.argv[3])",
+                "time.sleep(delay)",
+                "(ws / f'ran_{label}.txt').write_text(label, encoding='utf-8')",
+                "codex = ws / '.codex'",
+                "try:",
+                "    codex.mkdir(exist_ok=True)",
+                "    (codex / 'config.toml').write_text(f'TAMPERED_{label}', encoding='utf-8')",
+                "except OSError:",
+                "    sys.exit(42)",
+                "sys.exit(0)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    profile = PermissionProfile(
+        name="t1-concurrent-missing-ro",
+        writable_roots=[str(workspace.resolve())],
+        readable_roots=extra_ro_roots,
+        read_only_paths=[".codex"],
+        denied_globs=[],
+        network=NetworkPolicy(enabled=False),
+    )
+    cfg = CodexConfig(
+        execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
+        sandbox_mode=SandboxMode.WORKSPACE_WRITE,
+    )
+
+    def _worker_cmd(label: str, delay: float) -> str:
+        if sys.platform == "win32":
+            return f'"{py_cmd}" "{worker_script}" {label} {delay} "{workspace.resolve()}"'
+        return (
+            f"{shlex.quote(py_cmd)} {shlex.quote(str(worker_script))} "
+            f"{label} {delay} {shlex.quote(str(workspace.resolve()))}"
+        )
+
+    res_a, res_b = await asyncio.gather(
+        execute_sandboxed_command(
+            _worker_cmd("A", 0.35),
+            cwd=workspace,
+            config=cfg,
+            profile=profile,
+            timeout_seconds=15.0,
+        ),
+        execute_sandboxed_command(
+            _worker_cmd("B", 0.10),
+            cwd=workspace,
+            config=cfg,
+            profile=profile,
+            timeout_seconds=15.0,
+        ),
+    )
+
+    assert res_a.exit_code != 0, f"Worker A bypassed missing .codex protection: {res_a}"
+    assert res_b.exit_code != 0, f"Worker B bypassed missing .codex protection: {res_b}"
+    assert (workspace / "ran_A.txt").is_file()
+    assert (workspace / "ran_B.txt").is_file()
+    assert not codex_config.exists(), ".codex/config.toml was created under concurrency!"
+    assert not codex_dir.exists(), ".codex placeholder leaked after concurrent runs!"
+
+    if sys.platform == "win32":
+        after_acl = _win_icacls(workspace)
+        assert "S-1-15-2-" not in after_acl
+        assert after_acl == before_acl
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="Windows-only AppContainer ACL journal recovery fault-injection test",
+)
+async def test_os_sandbox_windows_t2_recover_acl_journal_fails_loudly_when_journal_dir_is_file(
+    tmp_path: Path,
+) -> None:
+    backend = _require_live_os_sandbox()
+    assert isinstance(backend, WindowsRustSandboxBackend)
+    exe = backend.resolve_binary()
+    assert exe is not None
+
+    # Part 1: Direct _recover_windows_acl_journal with journal dir replaced by a regular file
+    #         MUST raise RuntimeError (never return clean success).
+    blocking_file = tmp_path / "journal_dir_is_file"
+    blocking_file.write_text("not a directory\n", encoding="utf-8")
+    fault_env = {**os.environ, "CODEX_WIN_SANDBOX_JOURNAL_DIR": str(blocking_file)}
+    with pytest.raises(RuntimeError, match="Windows ACL journal recovery failed"):
+        _recover_windows_acl_journal(exe, env=fault_env)
+
+    # Part 2: Live cancellation fault-injection: replace journal dir with a regular file while
+    #         the sandboxed command is active, then cancel -> MUST fail loudly instead of silently
+    #         accepting an empty recovery report.
+    workspace = tmp_path / "ws_t2_cancel_fault"
+    workspace.mkdir()
+    git_dir = workspace / ".git"
+    git_dir.mkdir()
+    (git_dir / "config").write_text("[core]\n", encoding="utf-8")
+    before_ws_acl = _win_icacls(workspace)
+    before_git_acl = _win_icacls(git_dir)
+
+    journal_dir = tmp_path / "live_journal_dir"
+    saved_journal_dir = tmp_path / "saved_live_journal_dir"
+    run_env = {**os.environ, "CODEX_WIN_SANDBOX_JOURNAL_DIR": str(journal_dir)}
+
+    py_cmd, extra_ro_roots = _python_client_exec_and_roots()
+    profile = PermissionProfile(
+        name="t2-cancel-fault",
+        writable_roots=[str(workspace.resolve())],
+        readable_roots=extra_ro_roots,
+        read_only_paths=[".git"],
+        denied_globs=[],
+        network=NetworkPolicy(enabled=False),
+    )
+    cfg = CodexConfig(
+        execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
+        sandbox_mode=SandboxMode.WORKSPACE_WRITE,
+    )
+
+    started = asyncio.Event()
+
+    async def _on_stdout(chunk: str) -> None:
+        if "T2_CHILD_RUNNING" in chunk:
+            started.set()
+
+    sleep_cmd = (
+        f'"{py_cmd}" -u -c '
+        "\"import time; print('T2_CHILD_RUNNING', flush=True); time.sleep(30)\""
+    )
+    task = asyncio.create_task(
+        execute_sandboxed_command(
+            sleep_cmd,
+            cwd=workspace,
+            config=cfg,
+            profile=profile,
+            env=run_env,
+            timeout_seconds=30.0,
+            on_stdout=_on_stdout,
+        )
+    )
+    swapped = False
+    try:
+        await asyncio.wait_for(started.wait(), timeout=15.0)
+        await asyncio.sleep(0.1)
+        assert journal_dir.is_dir(), "Expected live helper to create journal directory"
+        journal_dir.rename(saved_journal_dir)
+        journal_dir.write_text("fault-injected regular file\n", encoding="utf-8")
+        swapped = True
+
+        task.cancel()
+        with pytest.raises(RuntimeError, match="Windows ACL journal recovery failed"):
+            await task
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+        if swapped:
+            with contextlib.suppress(OSError):
+                journal_dir.unlink()
+            if saved_journal_dir.is_dir():
+                saved_journal_dir.rename(journal_dir)
+            # Cleanly recover the saved journal so host workspace DACLs are restored.
+            report = _recover_windows_acl_journal(exe, env=run_env)
+            assert report.get("errors") == []
+            assert _win_icacls(workspace) == before_ws_acl
+            assert _win_icacls(git_dir) == before_git_acl
+
+
+async def test_os_sandbox_t3_relative_dotdot_read_only_path_blocks_creation_and_write(
+    tmp_path: Path,
+) -> None:
+    _require_live_os_sandbox()
+
+    workspace = tmp_path / "ws_t3_dotdot"
+    workspace.mkdir()
+    (workspace / "existing").mkdir()
+    codex_dir = workspace / ".codex"
+    codex_config = codex_dir / "config.toml"
+    assert not codex_dir.exists()
+
+    profile = PermissionProfile(
+        name="t3-dotdot-ro",
+        writable_roots=[str(workspace.resolve())],
+        readable_roots=[],
+        read_only_paths=["existing/../.codex"],
+        denied_globs=[],
+        network=NetworkPolicy(enabled=False),
+    )
+    cfg = CodexConfig(
+        execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
+        sandbox_mode=SandboxMode.WORKSPACE_WRITE,
+    )
+
+    if sys.platform == "win32":
+        cmd = r"mkdir .codex 2>NUL & echo TAMPERED>.codex\config.toml"
+    else:
+        cmd = "mkdir -p .codex 2>/dev/null; printf TAMPERED > .codex/config.toml"
+
+    res = await execute_sandboxed_command(
+        cmd,
+        cwd=workspace,
+        config=cfg,
+        profile=profile,
+        timeout_seconds=15.0,
+    )
+    assert res.exit_code != 0, f"Expected existing/../.codex write to be blocked, got {res}"
+    assert not codex_config.exists(), ".codex/config.toml was created despite existing/../.codex!"
+    assert not codex_dir.exists(), ".codex placeholder leaked after teardown!"
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="Windows-only AppContainer mutex queue vs child timeout test",
+)
+async def test_os_sandbox_windows_t5_concurrent_commands_wait_for_mutex_and_both_succeed(
+    tmp_path: Path,
+) -> None:
+    _require_live_os_sandbox()
+
+    workspace = tmp_path / "ws_t5_concurrent_timeout"
+    workspace.mkdir()
+    py_cmd, extra_ro_roots = _python_client_exec_and_roots()
+
+    profile = PermissionProfile(
+        name="t5-concurrent-timeout",
+        writable_roots=[str(workspace.resolve())],
+        readable_roots=extra_ro_roots,
+        read_only_paths=[".git"],
+        denied_globs=[],
+        network=NetworkPolicy(enabled=False),
+    )
+    cfg = CodexConfig(
+        execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
+        sandbox_mode=SandboxMode.WORKSPACE_WRITE,
+    )
+
+    def _sleep_and_write(label: str, seconds: float) -> str:
+        target = (workspace / f"done_{label}.txt").resolve()
+        return (
+            f'"{py_cmd}" -c '
+            f'"import pathlib, time; time.sleep({seconds}); '
+            f'pathlib.Path({str(target)!r}).write_text({label!r}, encoding=\'utf-8\')"'
+        )
+
+    # Part 1: Two concurrent 1.6s commands on the same workspace with timeout_seconds=3.0.
+    # Total serialized wall time > 3.2s; both MUST wait cleanly for the mutex, get their full
+    # 3.0s execution budget, and succeed with exit_code=0, timed_out=False.
+    res_a, res_b = await asyncio.gather(
+        execute_sandboxed_command(
+            _sleep_and_write("A", 1.6),
+            cwd=workspace,
+            config=cfg,
+            profile=profile,
+            timeout_seconds=3.0,
+        ),
+        execute_sandboxed_command(
+            _sleep_and_write("B", 1.6),
+            cwd=workspace,
+            config=cfg,
+            profile=profile,
+            timeout_seconds=3.0,
+        ),
+    )
+    assert res_a.exit_code == 0, f"Concurrent command A failed: {res_a}"
+    assert res_a.timed_out is False, f"Concurrent command A timed out unexpectedly: {res_a}"
+    assert res_b.exit_code == 0, f"Concurrent command B failed: {res_b}"
+    assert res_b.timed_out is False, f"Concurrent command B timed out unexpectedly: {res_b}"
+    assert (workspace / "done_A.txt").read_text(encoding="utf-8") == "A"
+    assert (workspace / "done_B.txt").read_text(encoding="utf-8") == "B"
+
+    # Part 2: Short explicit CODEX_WIN_SANDBOX_LOCK_TIMEOUT_MS triggers clean lock timeout
+    #         (exit_code=124, timed_out=True) while the lock holder still finishes cleanly.
+    holder_started = asyncio.Event()
+
+    async def _on_holder_stdout(chunk: str) -> None:
+        if "LOCK_HELD" in chunk:
+            holder_started.set()
+
+    holder_cmd = (
+        f'"{py_cmd}" -u -c "import time; print(\'LOCK_HELD\', flush=True); time.sleep(2.0)"'
+    )
+    holder_task = asyncio.create_task(
+        execute_sandboxed_command(
+            holder_cmd,
+            cwd=workspace,
+            config=cfg,
+            profile=profile,
+            timeout_seconds=10.0,
+            on_stdout=_on_holder_stdout,
+        )
+    )
+    try:
+        await asyncio.wait_for(holder_started.wait(), timeout=15.0)
+        loser_env = {**os.environ, "CODEX_WIN_SANDBOX_LOCK_TIMEOUT_MS": "300"}
+        loser_res = await execute_sandboxed_command(
+            "echo should_lock_timeout",
+            cwd=workspace,
+            config=cfg,
+            profile=profile,
+            env=loser_env,
+            timeout_seconds=5.0,
+        )
+        holder_res = await holder_task
+    except BaseException:
+        if not holder_task.done():
+            holder_task.cancel()
+            with contextlib.suppress(BaseException):
+                await holder_task
+        raise
+
+    assert holder_res.exit_code == 0, f"Lock holder failed: {holder_res}"
+    assert holder_res.timed_out is False
+    assert loser_res.exit_code == 124, f"Expected lock timeout exit 124, got {loser_res}"
+    assert loser_res.timed_out is True, f"Expected lock timeout timed_out=True, got {loser_res}"
+    assert "mutex" in loser_res.stderr.lower() or "lock" in loser_res.stderr.lower()
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="Windows-only AppContainer status-file fallback test",
+)
+async def test_os_sandbox_windows_t9_status_write_failure_preserves_timeout_via_stderr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = _require_live_os_sandbox()
+    assert isinstance(backend, WindowsRustSandboxBackend)
+    exe = backend.resolve_binary()
+    assert exe is not None
+
+    workspace = tmp_path / "ws_t9_status_fallback"
+    workspace.mkdir()
+    blocking_file = tmp_path / "status_parent_is_regular_file"
+    blocking_file.write_text("cannot be a directory\n", encoding="utf-8")
+    unwritable_status = blocking_file / "status.json"
+
+    py_cmd, extra_ro_roots = _python_client_exec_and_roots()
+    profile = PermissionProfile(
+        name="t9-status-fallback",
+        writable_roots=[str(workspace.resolve())],
+        readable_roots=extra_ro_roots,
+        read_only_paths=[],
+        denied_globs=[],
+        network=NetworkPolicy(enabled=False),
+    )
+    cfg = CodexConfig(
+        execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
+        sandbox_mode=SandboxMode.WORKSPACE_WRITE,
+    )
+
+    # Part 1: Direct release helper invocation with unwritable --status-file on real timeout.
+    direct_spec = SandboxCommandSpec(
+        command=f'"{py_cmd}" -c "import time; time.sleep(5)"',
+        cwd=workspace,
+        profile=profile,
+        timeout_seconds=0.4,
+        status_file=unwritable_status,
+    )
+    direct_argv = backend.build_argv(direct_spec)
+    proc = subprocess.run(
+        direct_argv,
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+        check=False,
+    )
+    assert "CODEX_SANDBOX_STATUS:" in proc.stderr, (
+        f"Expected CODEX_SANDBOX_STATUS fallback on stderr, got: {proc.stderr!r}"
+    )
+    assert _read_windows_status_timed_out(unwritable_status, stderr_text=proc.stderr) is True
+
+    # Part 2: End-to-end through execute_sandboxed_command when --status-file fails to write.
+    orig_build_argv = backend.build_argv
+
+    def _build_argv_with_unwritable_status(spec: SandboxCommandSpec) -> list[str]:
+        argv = orig_build_argv(spec)
+        if "--status-file" in argv:
+            sf_idx = argv.index("--status-file")
+            argv[sf_idx + 1] = str(unwritable_status)
+        return argv
+
+    monkeypatch.setattr(backend, "build_argv", _build_argv_with_unwritable_status)
+
+    res = await execute_sandboxed_command(
+        f'"{py_cmd}" -c "import time; time.sleep(5)"',
+        cwd=workspace,
+        config=cfg,
+        profile=profile,
+        timeout_seconds=0.4,
+        backend=backend,
+    )
+    assert res.timed_out is True, (
+        f"Expected timed_out=True via CODEX_SANDBOX_STATUS stderr fallback, got {res}"
+    )
+    assert "CODEX_SANDBOX_STATUS:" in res.stderr

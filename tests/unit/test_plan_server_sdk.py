@@ -761,8 +761,8 @@ async def test_r10_rpc_config_read_update_roundtrip_preserves_readonly_default_p
     assert reloaded.default_permissions == ":read-only"
     assert resolve_permission_profile(reloaded, workspace_root=workspace).writable_roots == []
 
-    # 2) SDK config_read -> modify -> config_update (sends full model_dump including default
-    #    sandbox_mode="workspace-write") MUST ALSO succeed and remain :read-only!
+    # 2) SDK config_read -> modify -> config_update (omits unset sandbox_mode when
+    #    default_permissions is active) MUST succeed and remain :read-only!
     async with AsyncCodex(InProcessTransport(server)) as client:
         sdk_cfg = await client.config_read()
         assert "sandbox_mode" not in sdk_cfg.model_fields_set
@@ -818,7 +818,7 @@ async def test_r10_rpc_config_read_update_roundtrip_preserves_readonly_default_p
         assert resolved_custom.readable_roots == [str(docs_dir.resolve())]
         assert resolve_permission_profile(updated_ro, workspace_root=workspace).writable_roots == []
 
-    # 4) Explicit conflicting sandbox_mode ("read-only" + ":workspace") is still rejected (-32602).
+    # 4) Explicit conflicting sandbox_mode ("read-only" + ":workspace") is rejected (-32602).
     conflict_resp = await server.handle_request(
         RpcRequest(
             id="r10_conflict",
@@ -834,3 +834,106 @@ async def test_r10_rpc_config_read_update_roundtrip_preserves_readonly_default_p
     assert conflict_resp.is_error
     assert conflict_resp.error is not None
     assert conflict_resp.error.code == JSONRPC_INVALID_PARAMS
+
+
+@pytest.mark.asyncio
+async def test_t6_explicit_conflicting_config_update_rpc_payloads_rejected_with_32602(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T6: Raw RPC and explicit SDK config/update MUST reject both conflict directions (-32602)."""
+    codex_home = tmp_path / "codex_home_t6"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_PY_HOME", str(codex_home))
+    workspace = tmp_path / "ws_t6"
+    workspace.mkdir()
+
+    # Start server with default config (sandbox_mode unset) AND with explicit :read-only config.
+    default_server, default_engine, _s1, _i1 = _make_server(
+        tmp_path / "srv_default",
+        config=CodexConfig(model_provider="scripted", model="scripted-model"),
+    )
+    ro_server, ro_engine, _s2, _i2 = _make_server(
+        tmp_path / "srv_ro",
+        config=CodexConfig(
+            model_provider="scripted",
+            model="scripted-model",
+            default_permissions=":read-only",
+        ),
+    )
+
+    for label, srv, eng in (
+        ("default", default_server, default_engine),
+        ("readonly", ro_server, ro_engine),
+    ):
+        before_model = eng.config.model
+        # Direction A: ":read-only" + explicit "workspace-write" -> MUST fail with -32602!
+        resp_a = await srv.handle_request(
+            RpcRequest(
+                id=f"t6_a_{label}",
+                method="config/update",
+                params={
+                    "config": {
+                        "default_permissions": ":read-only",
+                        "sandbox_mode": "workspace-write",
+                        "model": "should-not-apply",
+                    }
+                },
+            )
+        )
+        assert resp_a.is_error is True
+        assert resp_a.error is not None
+        assert resp_a.error.code == JSONRPC_INVALID_PARAMS
+        assert eng.config.model == before_model
+
+        # Direction B: ":workspace" + explicit "read-only" -> MUST fail with -32602!
+        resp_b = await srv.handle_request(
+            RpcRequest(
+                id=f"t6_b_{label}",
+                method="config/update",
+                params={
+                    "config": {
+                        "default_permissions": ":workspace",
+                        "sandbox_mode": "read-only",
+                        "model": "should-not-apply",
+                    }
+                },
+            )
+        )
+        assert resp_b.is_error is True
+        assert resp_b.error is not None
+        assert resp_b.error.code == JSONRPC_INVALID_PARAMS
+        assert eng.config.model == before_model
+
+    # SDK explicit conflict also fails with -32602 (since sandbox_mode IS in model_fields_set).
+    async with AsyncCodex(InProcessTransport(ro_server)) as client:
+        with pytest.raises(RpcCallError) as sdk_conflict:
+            await client.config_update(
+                CodexConfig(
+                    default_permissions=":read-only",
+                    sandbox_mode=SandboxMode.WORKSPACE_WRITE,
+                )
+            )
+        assert sdk_conflict.value.code == JSONRPC_INVALID_PARAMS
+
+        # Clean read -> tweak unrelated field -> update still succeeds!
+        clean_resp = await ro_server.handle_request(RpcRequest(id="t6_read", method="config/read"))
+        assert not clean_resp.is_error
+        assert isinstance(clean_resp.result, dict)
+        clean_cfg = dict(clean_resp.result["config"])
+        assert "sandbox_mode" not in clean_cfg
+        clean_cfg["model"] = "gpt-5-clean"
+
+        clean_update = await ro_server.handle_request(
+            RpcRequest(
+                id="t6_update",
+                method="config/update",
+                params={"config": clean_cfg},
+            )
+        )
+        assert not clean_update.is_error
+        assert ro_engine.config.model == "gpt-5-clean"
+        assert (
+            resolve_permission_profile(ro_engine.config, workspace_root=workspace).writable_roots
+            == []
+        )

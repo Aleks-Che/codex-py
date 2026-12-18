@@ -24,7 +24,12 @@ from codex_core.sandbox import (
     SandboxUnavailableError,
     WindowsRustSandboxBackend,
     _cleanup_placeholder_dirs,
+    _compute_windows_lock_timeout_ms,
+    _coordinated_read_only_placeholders,
     _prepare_read_only_placeholders,
+    _read_windows_status,
+    _read_windows_status_timed_out,
+    _recover_windows_acl_journal,
     _resolve_system_python_posix,
     execute_sandboxed_command,
     materialize_denied_globs,
@@ -1011,9 +1016,7 @@ async def test_r5_h4_placeholder_mkdir_failure_fails_closed_without_spawn(
     workspace = tmp_path / "ws_h4_fail_closed"
     workspace.mkdir()
 
-    fake_exe = tmp_path / "codex-win-sandbox.exe"
-    fake_exe.write_bytes(b"MZ")
-    backend = WindowsRustSandboxBackend(binary_path=fake_exe)
+    backend = LinuxBwrapSandboxBackend(bwrap_path="/usr/bin/bwrap")
     monkeypatch.setattr(backend, "enforces_isolation", lambda _profile=None: (True, "ok"))
 
     spawned = False
@@ -1074,6 +1077,7 @@ async def test_r5_h5_windows_timeout_adds_grace_period_and_maps_exit_124(
     fake_exe.write_bytes(b"MZ")
     backend = WindowsRustSandboxBackend(binary_path=fake_exe)
     monkeypatch.setattr(backend, "enforces_isolation", lambda _profile=None: (True, "ok"))
+    monkeypatch.delenv("CODEX_WIN_SANDBOX_LOCK_TIMEOUT_MS", raising=False)
 
     seen_timeouts: list[float] = []
     seen_argvs: list[list[str]] = []
@@ -1122,9 +1126,12 @@ async def test_r5_h5_windows_timeout_adds_grace_period_and_maps_exit_124(
     )
     assert res_timeout.exit_code == 124
     assert res_timeout.timed_out is True
-    assert seen_timeouts[0] == 7.0
+    # T5: outer_timeout = lock_timeout (30s) + child timeout (2s) + cleanup grace (5s) = 37.0s
+    assert seen_timeouts[0] == 37.0
     tm_idx = seen_argvs[0].index("--timeout-ms")
     assert seen_argvs[0][tm_idx + 1] == "2000"
+    lt_idx = seen_argvs[0].index("--lock-timeout-ms")
+    assert seen_argvs[0][lt_idx + 1] == "30000"
     assert "--status-file" in seen_argvs[0]
 
     # Case 2: Normal child `exit 124` reports timed_out=False in --status-file -> timed_out=False
@@ -1232,3 +1239,530 @@ def test_r5_h6_posix_system_python_skips_home_venv(
 
     chosen = _resolve_system_python_posix()
     assert not str(Path(chosen)).startswith(str(fake_home))
+
+
+# ---------------------------------------------------------------------------
+# 7. Third Review Fixes: T1, T2, T3, T5, T9
+# ---------------------------------------------------------------------------
+
+
+async def test_t1_windows_backend_delegates_missing_placeholders_to_rust_helper(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "ws_t1_win"
+    workspace.mkdir()
+    existing_git = workspace / ".git"
+    existing_git.mkdir()
+    missing_codex = workspace / ".codex"
+    assert not missing_codex.exists()
+
+    fake_exe = tmp_path / "codex-win-sandbox.exe"
+    fake_exe.write_bytes(b"MZ")
+    backend = WindowsRustSandboxBackend(binary_path=fake_exe)
+    monkeypatch.setattr(backend, "enforces_isolation", lambda _profile=None: (True, "ok"))
+
+    seen_argvs: list[list[str]] = []
+    codex_existed_at_spawn: list[bool] = []
+
+    async def _fake_run(
+        command: str,
+        *,
+        cwd: Path,
+        env: object = None,
+        timeout_seconds: float = 60.0,
+        max_output_bytes: int | None = None,
+        on_stdout: object = None,
+        on_stderr: object = None,
+        argv: list[str] | None = None,
+    ) -> CommandResult:
+        del command, cwd, env, timeout_seconds, max_output_bytes, on_stdout, on_stderr
+        assert argv is not None
+        seen_argvs.append(list(argv))
+        # Python MUST NOT pre-create missing .codex on Windows outside CrossProcessAclLock!
+        codex_existed_at_spawn.append(missing_codex.exists())
+        return CommandResult(exit_code=0, stdout="ok", stderr="", timed_out=False)
+
+    monkeypatch.setattr(sandbox_mod, "run_command_bounded", _fake_run)
+
+    profile = PermissionProfile(
+        name="t1-win-missing-ro",
+        writable_roots=[str(workspace.resolve())],
+        readable_roots=[],
+        read_only_paths=[".git", ".codex"],
+        denied_globs=[],
+        network=NetworkPolicy(enabled=False),
+    )
+    cfg = CodexConfig(
+        execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
+        sandbox_mode=SandboxMode.WORKSPACE_WRITE,
+    )
+
+    res = await execute_sandboxed_command(
+        "echo ok",
+        cwd=workspace,
+        config=cfg,
+        profile=profile,
+        backend=backend,
+    )
+    assert res.exit_code == 0
+    assert codex_existed_at_spawn == [False]
+    assert not missing_codex.exists()
+
+    argv = seen_argvs[0]
+    ro_values = [argv[idx + 1] for idx, tok in enumerate(argv) if tok == "--read-only-path"]
+    assert str(existing_git.resolve()) in ro_values
+    assert str(missing_codex.resolve()) in ro_values
+
+
+def test_t1_linux_coordinated_placeholders_refcount_and_dead_pid_pruning(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "ws_t1_linux_coord"
+    workspace.mkdir()
+    existing_git = workspace / ".git"
+    existing_git.mkdir()
+    state_dir = tmp_path / "coord_state"
+
+    codex_dir = workspace / ".codex"
+    nested_dir = workspace / "nested"
+    nested_protected = nested_dir / "protected"
+
+    # Two overlapping leases: releasing the first MUST NOT delete shared placeholders
+    # while the second lease is still active.
+    cm_a = _coordinated_read_only_placeholders(
+        [workspace],
+        [".git", ".codex", "nested/protected"],
+        state_dir=state_dir,
+    )
+    cm_b = _coordinated_read_only_placeholders(
+        [workspace],
+        [".git", ".codex", "nested/protected"],
+        state_dir=state_dir,
+    )
+    cm_a.__enter__()
+    try:
+        assert codex_dir.is_dir()
+        assert nested_protected.is_dir()
+        cm_b.__enter__()
+        try:
+            # Release A while B is still active!
+            cm_a.__exit__(None, None, None)
+            assert codex_dir.is_dir(), "First release deleted placeholder still leased by B!"
+            assert nested_protected.is_dir(), (
+                "First release deleted nested placeholder still leased by B!"
+            )
+            assert existing_git.is_dir()
+        finally:
+            cm_b.__exit__(None, None, None)
+    except BaseException:
+        cm_a.__exit__(None, None, None)
+        raise
+
+    # After BOTH leases exit, placeholders are cleaned up and pre-existing .git remains.
+    assert not codex_dir.exists()
+    assert not nested_protected.exists()
+    assert not nested_dir.exists()
+    assert existing_git.is_dir()
+
+    # Dead-PID lease pruning cleans up stale placeholders from crashed runs.
+    orphan_dir = workspace / ".orphan_codex"
+    orphan_dir.mkdir()
+    state_files = list(state_dir.glob("*.json"))
+    assert state_files == []
+
+    # Seed state file with a guaranteed-dead PID lease for orphan_dir, then acquire a new lease.
+    with _coordinated_read_only_placeholders(
+        [workspace],
+        [".codex"],
+        state_dir=state_dir,
+    ):
+        state_files = list(state_dir.glob("*.json"))
+        assert len(state_files) == 1
+        state_file = state_files[0]
+        state_data = json.loads(state_file.read_text(encoding="utf-8"))
+        state_data["placeholders"][str(orphan_dir.resolve())] = [
+            {"pid": 999_999_999, "token": "dead-crash-token"}
+        ]
+        state_file.write_text(json.dumps(state_data), encoding="utf-8")
+
+    # Exiting the lease pruned dead PID 999_999_999 and removed orphan_dir!
+    assert not orphan_dir.exists()
+    assert not codex_dir.exists()
+
+
+async def test_t2_recover_windows_acl_journal_fails_loudly_on_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_exe = tmp_path / "codex-win-sandbox.exe"
+    fake_exe.write_bytes(b"MZ")
+
+    # 1. Non-zero return code raises RuntimeError
+    def _nonzero_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            cmd,
+            1,
+            stdout='{"recovered": 0, "skipped_alive": 0, "errors": ["read_dir failed"]}',
+            stderr="journal dir is not a directory",
+        )
+
+    monkeypatch.setattr(subprocess, "run", _nonzero_run)
+    with pytest.raises(RuntimeError, match="Windows ACL journal recovery failed"):
+        _recover_windows_acl_journal(fake_exe)
+
+    # 2. Zero return code with non-empty errors array still raises RuntimeError
+    def _errors_with_rc0(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout='{"recovered": 0, "skipped_alive": 0, "errors": ["dacl restore failed"]}',
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", _errors_with_rc0)
+    with pytest.raises(RuntimeError, match="reported errors"):
+        _recover_windows_acl_journal(fake_exe)
+
+    # 3. Zero return code with malformed JSON raises RuntimeError
+    def _bad_json(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 0, stdout="not-json", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _bad_json)
+    with pytest.raises(RuntimeError, match="invalid JSON"):
+        _recover_windows_acl_journal(fake_exe)
+
+    # 4. OSError launching helper raises RuntimeError
+    def _os_error(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        del cmd
+        raise OSError("cannot execute helper")
+
+    monkeypatch.setattr(subprocess, "run", _os_error)
+    with pytest.raises(RuntimeError, match="cannot execute helper"):
+        _recover_windows_acl_journal(fake_exe)
+
+    # 5. Through execute_sandboxed_command: recovery failure on outer timeout or cancellation
+    #    propagates RuntimeError loudly instead of being silently swallowed.
+    backend = WindowsRustSandboxBackend(binary_path=fake_exe)
+    monkeypatch.setattr(backend, "enforces_isolation", lambda _profile=None: (True, "ok"))
+    monkeypatch.setattr(subprocess, "run", _nonzero_run)
+    cfg = CodexConfig(
+        execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
+        sandbox_mode=SandboxMode.READ_ONLY,
+    )
+
+    async def _outer_timeout(*args: object, **kwargs: object) -> CommandResult:
+        del args, kwargs
+        return CommandResult(exit_code=1, stdout="", stderr="", timed_out=True)
+
+    monkeypatch.setattr(sandbox_mod, "run_command_bounded", _outer_timeout)
+    with pytest.raises(RuntimeError, match="Windows ACL journal recovery failed"):
+        await execute_sandboxed_command(
+            "sleep 30",
+            cwd=tmp_path,
+            config=cfg,
+            timeout_seconds=5.0,
+            backend=backend,
+        )
+
+    async def _raise_cancelled(*args: object, **kwargs: object) -> CommandResult:
+        del args, kwargs
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(sandbox_mod, "run_command_bounded", _raise_cancelled)
+    with pytest.raises(RuntimeError, match="Windows ACL journal recovery failed"):
+        await execute_sandboxed_command(
+            "sleep 30",
+            cwd=tmp_path,
+            config=cfg,
+            timeout_seconds=5.0,
+            backend=backend,
+        )
+
+
+def test_t3_relative_dotdot_read_only_paths_normalized_across_all_backends(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "ws_t3"
+    workspace.mkdir()
+    existing_dir = workspace / "existing"
+    existing_dir.mkdir()
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+
+    expected_codex = (workspace / ".codex").resolve()
+    expected_agents = (workspace / ".agents").resolve()
+    assert not expected_codex.exists()
+    assert not expected_agents.exists()
+
+    fake_win_exe = tmp_path / "codex-win-sandbox.exe"
+    fake_win_exe.write_bytes(b"MZ")
+
+    profile = PermissionProfile(
+        name="t3-dotdot",
+        writable_roots=[str(workspace.resolve())],
+        readable_roots=[],
+        read_only_paths=[
+            "existing/../.codex",
+            "a/b/../../.agents",
+            "../outside",
+            "../../outside",
+        ],
+        denied_globs=[],
+        network=NetworkPolicy(enabled=False),
+    )
+    spec = SandboxCommandSpec(command="echo hi", cwd=workspace, profile=profile)
+
+    # 1. Windows: both normalized in-root missing paths are emitted; outside paths excluded.
+    win_argv = WindowsRustSandboxBackend(binary_path=fake_win_exe).build_argv(spec)
+    win_ro = [win_argv[i + 1] for i, tok in enumerate(win_argv) if tok == "--read-only-path"]
+    assert str(expected_codex) in win_ro
+    assert str(expected_agents) in win_ro
+    assert all("outside" not in p for p in win_ro)
+
+    # 2. Linux (bwrap) without placeholders yet: emits normalized paths, excludes outside.
+    linux_backend = LinuxBwrapSandboxBackend(bwrap_path="/usr/bin/bwrap")
+    linux_argv = linux_backend.build_argv(spec)
+    assert str(expected_codex) in linux_argv
+    assert str(expected_agents) in linux_argv
+    assert all("outside" not in tok for tok in linux_argv)
+
+    # 3. Placeholder preparation normalizes existing/../.codex & a/b/../../.agents -> creates dirs
+    #    and Linux build_argv upgrades them to --ro-bind.
+    created: list[Path] = []
+    _prepare_read_only_placeholders([workspace], profile.read_only_paths, created)
+    try:
+        assert expected_codex.is_dir()
+        assert expected_agents.is_dir()
+        assert not (tmp_path / "outside" / ".codex").exists()
+
+        linux_argv_with_ph = linux_backend.build_argv(spec)
+        codex_idx = linux_argv_with_ph.index(str(expected_codex))
+        assert linux_argv_with_ph[codex_idx - 1] == "--ro-bind"
+        agents_idx = linux_argv_with_ph.index(str(expected_agents))
+        assert linux_argv_with_ph[agents_idx - 1] == "--ro-bind"
+    finally:
+        _cleanup_placeholder_dirs(created)
+    assert not expected_codex.exists()
+    assert not expected_agents.exists()
+
+    # 4. macOS (Seatbelt): emits normalized deny rules for .codex & .agents, excludes outside.
+    macos_sbpl = MacOSSeatbeltSandboxBackend(
+        sandbox_exec_path="/usr/bin/sandbox-exec"
+    ).build_profile(spec)
+    escaped_codex = os.path.realpath(expected_codex).replace("\\", "\\\\")
+    escaped_agents = os.path.realpath(expected_agents).replace("\\", "\\\\")
+    assert f'(deny file-write* (subpath "{escaped_codex}"))' in macos_sbpl
+    assert f'(deny file-write* (subpath "{escaped_agents}"))' in macos_sbpl
+    assert "outside" not in macos_sbpl
+
+
+def test_t3_in_root_symlink_escape_rejected_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "ws_t3_symlink"
+    workspace.mkdir()
+    outside_dir = tmp_path / "outside_target"
+    outside_dir.mkdir()
+    escape_link = workspace / "escape_link"
+    escape_link.mkdir()
+
+    fake_win_exe = tmp_path / "codex-win-sandbox.exe"
+    fake_win_exe.write_bytes(b"MZ")
+
+    orig_is_symlink = Path.is_symlink
+    orig_resolve = Path.resolve
+
+    def _fake_is_symlink(self: Path) -> bool:
+        if self.name == "escape_link":
+            return True
+        return orig_is_symlink(self)
+
+    def _fake_resolve(self: Path, strict: bool = False) -> Path:
+        if self.name == "escape_link":
+            return orig_resolve(outside_dir, strict=strict)
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "is_symlink", _fake_is_symlink)
+    monkeypatch.setattr(Path, "resolve", _fake_resolve)
+
+    profile = PermissionProfile(
+        name="t3-symlink-escape",
+        writable_roots=[str(workspace.resolve())],
+        readable_roots=[],
+        read_only_paths=["escape_link/../.codex"],
+        denied_globs=[],
+        network=NetworkPolicy(enabled=False),
+    )
+    spec = SandboxCommandSpec(command="echo hi", cwd=workspace, profile=profile)
+
+    with pytest.raises(SandboxUnavailableError, match="escaping granted roots"):
+        WindowsRustSandboxBackend(binary_path=fake_win_exe).build_argv(spec)
+
+    with pytest.raises(SandboxUnavailableError, match="escaping granted roots"):
+        LinuxBwrapSandboxBackend(bwrap_path="/usr/bin/bwrap").build_argv(spec)
+
+    with pytest.raises(SandboxUnavailableError, match="escaping granted roots"):
+        MacOSSeatbeltSandboxBackend(sandbox_exec_path="/usr/bin/sandbox-exec").build_profile(spec)
+
+
+async def test_t5_windows_lock_timeout_and_outer_timeout_calculation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CODEX_WIN_SANDBOX_LOCK_TIMEOUT_MS", raising=False)
+    assert _compute_windows_lock_timeout_ms(2.0) == 30_000
+    assert _compute_windows_lock_timeout_ms(20.0) == 60_000
+    assert (
+        _compute_windows_lock_timeout_ms(
+            2.0,
+            env={"CODEX_WIN_SANDBOX_LOCK_TIMEOUT_MS": "2500"},
+        )
+        == 2500
+    )
+
+    for bad_val in ("0", "-100", "not-a-number"):
+        with pytest.raises(SandboxUnavailableError, match="CODEX_WIN_SANDBOX_LOCK_TIMEOUT_MS"):
+            _compute_windows_lock_timeout_ms(
+                2.0,
+                env={"CODEX_WIN_SANDBOX_LOCK_TIMEOUT_MS": bad_val},
+            )
+
+    fake_exe = tmp_path / "codex-win-sandbox.exe"
+    fake_exe.write_bytes(b"MZ")
+    backend = WindowsRustSandboxBackend(binary_path=fake_exe)
+    monkeypatch.setattr(backend, "enforces_isolation", lambda _profile=None: (True, "ok"))
+
+    seen_timeouts: list[float] = []
+    seen_argvs: list[list[str]] = []
+
+    async def _fake_run(
+        command: str,
+        *,
+        cwd: Path,
+        env: object = None,
+        timeout_seconds: float = 60.0,
+        max_output_bytes: int | None = None,
+        on_stdout: object = None,
+        on_stderr: object = None,
+        argv: list[str] | None = None,
+    ) -> CommandResult:
+        del command, cwd, env, max_output_bytes, on_stdout, on_stderr
+        seen_timeouts.append(timeout_seconds)
+        assert argv is not None
+        seen_argvs.append(list(argv))
+        sf_idx = argv.index("--status-file")
+        Path(argv[sf_idx + 1]).write_text(
+            json.dumps(
+                {
+                    "exit_code": 124,
+                    "timed_out": True,
+                    "lock_timed_out": True,
+                    "error": "timed out waiting for cross-process ACL mutex",
+                }
+            ),
+            encoding="utf-8",
+        )
+        return CommandResult(exit_code=124, stdout="", stderr="", timed_out=False)
+
+    monkeypatch.setattr(sandbox_mod, "run_command_bounded", _fake_run)
+    cfg = CodexConfig(
+        execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
+        sandbox_mode=SandboxMode.READ_ONLY,
+    )
+
+    # Large timeout (20s): lock_timeout_ms = 60_000, outer_timeout = 60 + 20 + 5 = 85.0
+    res_large = await execute_sandboxed_command(
+        "echo hi",
+        cwd=tmp_path,
+        config=cfg,
+        timeout_seconds=20.0,
+        backend=backend,
+    )
+    assert res_large.timed_out is True
+    assert "cross-process ACL mutex" in res_large.stderr
+    assert seen_timeouts[0] == 85.0
+    lt_idx = seen_argvs[0].index("--lock-timeout-ms")
+    assert seen_argvs[0][lt_idx + 1] == "60000"
+
+    # Env override CODEX_WIN_SANDBOX_LOCK_TIMEOUT_MS=2500 with timeout=2.0 -> outer=9.5
+    monkeypatch.setenv("CODEX_WIN_SANDBOX_LOCK_TIMEOUT_MS", "2500")
+    res_override = await execute_sandboxed_command(
+        "echo hi",
+        cwd=tmp_path,
+        config=cfg,
+        timeout_seconds=2.0,
+        backend=backend,
+    )
+    assert res_override.timed_out is True
+    assert seen_timeouts[1] == 9.5
+    lt_idx2 = seen_argvs[1].index("--lock-timeout-ms")
+    assert seen_argvs[1][lt_idx2 + 1] == "2500"
+
+
+async def test_t9_windows_status_stderr_fallback_when_status_file_missing_or_corrupt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    missing_file = tmp_path / "does_not_exist.json"
+    corrupt_file = tmp_path / "corrupt.json"
+    corrupt_file.write_text("{broken json", encoding="utf-8")
+    valid_false_file = tmp_path / "valid_false.json"
+    valid_false_file.write_text(
+        json.dumps({"exit_code": 0, "timed_out": False, "lock_timed_out": False}),
+        encoding="utf-8",
+    )
+
+    stderr_timeout = (
+        '{"error":"sandbox_timeout","detail":"timed out"}\n'
+        'CODEX_SANDBOX_STATUS:{"exit_code":124,"timed_out":true,"lock_timed_out":false,'
+        '"status_file_error":"failed to create status parent dir"}\n'
+    )
+    stderr_lock_timeout = (
+        'CODEX_SANDBOX_STATUS:{"exit_code":124,"timed_out":true,"lock_timed_out":true,'
+        '"status_file_error":"access denied"}\n'
+    )
+
+    # 1. Missing status file -> falls back to CODEX_SANDBOX_STATUS on stderr
+    assert _read_windows_status_timed_out(missing_file, stderr_text=stderr_timeout) is True
+    parsed = _read_windows_status(missing_file, stderr_text=stderr_lock_timeout)
+    assert parsed is not None
+    assert parsed["lock_timed_out"] is True
+    assert _read_windows_status_timed_out(missing_file, stderr_text=stderr_lock_timeout) is True
+
+    # 2. Corrupt status file -> falls back to CODEX_SANDBOX_STATUS on stderr
+    assert _read_windows_status_timed_out(corrupt_file, stderr_text=stderr_timeout) is True
+
+    # 3. Valid status file takes precedence over any spoofed child stderr line
+    assert _read_windows_status_timed_out(valid_false_file, stderr_text=stderr_timeout) is False
+
+    # 4. End-to-end through execute_sandboxed_command when status file is never written
+    fake_exe = tmp_path / "codex-win-sandbox.exe"
+    fake_exe.write_bytes(b"MZ")
+    backend = WindowsRustSandboxBackend(binary_path=fake_exe)
+    monkeypatch.setattr(backend, "enforces_isolation", lambda _profile=None: (True, "ok"))
+
+    async def _fake_run_with_stderr_fallback(*args: object, **kwargs: object) -> CommandResult:
+        del args, kwargs
+        return CommandResult(
+            exit_code=124,
+            stdout="",
+            stderr=stderr_timeout,
+            timed_out=False,
+        )
+
+    monkeypatch.setattr(sandbox_mod, "run_command_bounded", _fake_run_with_stderr_fallback)
+    cfg = CodexConfig(
+        execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
+        sandbox_mode=SandboxMode.READ_ONLY,
+    )
+    res = await execute_sandboxed_command(
+        "sleep 10",
+        cwd=tmp_path,
+        config=cfg,
+        timeout_seconds=1.0,
+        backend=backend,
+    )
+    assert res.exit_code == 124
+    assert res.timed_out is True

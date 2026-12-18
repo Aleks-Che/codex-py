@@ -55,6 +55,7 @@ struct RunConfig {
     cwd: PathBuf,
     mode: SandboxMode,
     timeout_ms: Option<u32>,
+    lock_timeout_ms: Option<u64>,
     allow_fallback: bool,
     readable_roots: Vec<PathBuf>,
     writable_roots: Vec<PathBuf>,
@@ -77,6 +78,7 @@ impl RunConfig {
             cwd,
             mode,
             timeout_ms: Some(10_000),
+            lock_timeout_ms: None,
             allow_fallback: false,
             readable_roots: Vec::new(),
             writable_roots: Vec::new(),
@@ -92,6 +94,18 @@ impl RunConfig {
             args,
         }
     }
+}
+
+const DEFAULT_ACL_LOCK_TIMEOUT_MS_U64: u64 = 30_000;
+
+fn effective_lock_timeout_ms(config: &RunConfig) -> u64 {
+    if let Some(explicit) = config.lock_timeout_ms {
+        return explicit;
+    }
+    let child_ms = config.timeout_ms.map(u64::from).unwrap_or(0);
+    child_ms
+        .saturating_mul(3)
+        .max(DEFAULT_ACL_LOCK_TIMEOUT_MS_U64)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +188,35 @@ fn format_json_error(code: &str, message: &str) -> String {
     )
 }
 
+fn format_status_file_json(
+    exit_code: i32,
+    timed_out: bool,
+    lock_timed_out: bool,
+    error: Option<&str>,
+) -> String {
+    match error {
+        Some(err) => format!(
+            "{{\"exit_code\": {exit_code}, \"timed_out\": {timed_out}, \"lock_timed_out\": {lock_timed_out}, \"error\": \"{}\"}}",
+            json_escape(err),
+        ),
+        None => format!(
+            "{{\"exit_code\": {exit_code}, \"timed_out\": {timed_out}, \"lock_timed_out\": {lock_timed_out}}}"
+        ),
+    }
+}
+
+fn format_status_fallback_line(
+    exit_code: i32,
+    timed_out: bool,
+    lock_timed_out: bool,
+    status_file_error: &str,
+) -> String {
+    format!(
+        "CODEX_SANDBOX_STATUS:{{\"exit_code\":{exit_code},\"timed_out\":{timed_out},\"lock_timed_out\":{lock_timed_out},\"status_file_error\":\"{}\"}}",
+        json_escape(status_file_error),
+    )
+}
+
 fn validate_profile_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("AppContainer profile name must not be empty".into());
@@ -208,10 +251,11 @@ fn usage_text() -> &'static str {
        --network <off|proxy-pipe>  Network mode (default: off; both grant zero AppContainer net capabilities)\n\
        --proxy-pipe <pipe_path>    Host-side Named Pipe path when using --network proxy-pipe\n\
        --profile-name <name>       Explicit AppContainer profile moniker (optional; newly created profiles are cleaned up on exit)\n\
-       --timeout-ms <ms>           Optional wall-clock timeout in milliseconds\n\
+       --timeout-ms <ms>           Optional child execution wall-clock timeout in milliseconds\n\
+       --lock-timeout-ms <ms>      Optional cross-process ACL mutex wait timeout in milliseconds (default: max(30000, timeout_ms * 3))\n\
        --max-processes <N>         Optional Job Object active process limit\n\
        --max-memory-mb <MB>        Optional Job Object memory limit in MiB\n\
-       --status-file <path>        Optional path to atomically write JSON execution status (timed_out, exit_code)\n\
+       --status-file <path>        Optional path to atomically write JSON execution status (exit_code, timed_out, lock_timed_out)\n\
        --allow-fallback            Permit fallback if AppContainer setup/spawn fails (default: fail-closed)\n\
        -h, --help                  Print this help text\n"
 }
@@ -238,6 +282,7 @@ where
     let mut cwd: Option<PathBuf> = None;
     let mut mode: Option<SandboxMode> = None;
     let mut timeout_ms: Option<u32> = None;
+    let mut lock_timeout_ms: Option<u64> = None;
     let mut allow_fallback = false;
     let mut readable_roots: Vec<PathBuf> = Vec::new();
     let mut writable_roots: Vec<PathBuf> = Vec::new();
@@ -374,6 +419,19 @@ where
                 timeout_ms = Some(parsed);
                 idx += 2;
             }
+            "--lock-timeout-ms" => {
+                let val = items
+                    .get(idx + 1)
+                    .ok_or_else(|| "missing value for --lock-timeout-ms".to_string())?;
+                let parsed = val.parse::<u64>().map_err(|_| {
+                    format!("invalid --lock-timeout-ms '{val}'; expected positive u64")
+                })?;
+                if parsed == 0 {
+                    return Err("--lock-timeout-ms must be greater than 0".into());
+                }
+                lock_timeout_ms = Some(parsed);
+                idx += 2;
+            }
             "--max-processes" => {
                 let val = items
                     .get(idx + 1)
@@ -423,6 +481,7 @@ where
     let has_run_only_flags = cwd.is_some()
         || mode.is_some()
         || timeout_ms.is_some()
+        || lock_timeout_ms.is_some()
         || allow_fallback
         || !readable_roots.is_empty()
         || !writable_roots.is_empty()
@@ -517,6 +576,7 @@ where
         cwd,
         mode,
         timeout_ms,
+        lock_timeout_ms,
         allow_fallback,
         readable_roots,
         writable_roots,
@@ -931,19 +991,21 @@ fn build_windows_command_line(program: &str, args: &[String]) -> String {
 #[allow(clippy::upper_case_acronyms, non_camel_case_types)]
 mod win32 {
     use super::{
-        build_windows_command_line, decode_u32_words_hex, encode_u32_words_hex, format_json_error,
-        json_escape, mini_json, NetworkMode, ProbeReport, RunConfig, SandboxMode,
-        INTERNAL_NET_PROBE_BLOCKED_EXIT,
+        build_windows_command_line, decode_u32_words_hex, effective_lock_timeout_ms,
+        encode_u32_words_hex, format_json_error, format_status_fallback_line,
+        format_status_file_json, json_escape, mini_json, NetworkMode, ProbeReport, RunConfig,
+        SandboxMode, DEFAULT_ACL_LOCK_TIMEOUT_MS_U64, INTERNAL_NET_PROBE_BLOCKED_EXIT,
     };
     use core::ffi::c_void;
     use std::collections::HashSet;
     use std::env;
     use std::ffi::{OsStr, OsString};
     use std::fs;
-    use std::io::{Read, Write};
+    use std::io::{self, Read, Write};
     use std::mem::{size_of, zeroed};
     use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::MetadataExt;
     use std::path::{Component, Path, PathBuf};
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -975,7 +1037,9 @@ mod win32 {
     const HRESULT_ERROR_FILE_NOT_FOUND: HRESULT = 0x8007_0002u32 as HRESULT;
     const HRESULT_ERROR_ALREADY_EXISTS: HRESULT = 0x8007_00B7u32 as HRESULT;
     const ACL_JOURNAL_DIR_ENV: &str = "CODEX_WIN_SANDBOX_JOURNAL_DIR";
-    const DEFAULT_ACL_LOCK_TIMEOUT_MS: DWORD = 30_000;
+    const DEFAULT_ACL_LOCK_TIMEOUT_MS: u64 = DEFAULT_ACL_LOCK_TIMEOUT_MS_U64;
+    const FILE_ATTRIBUTE_REPARSE_POINT: DWORD = 0x0000_0400;
+    const ERROR_DIR_NOT_EMPTY_OS: i32 = 145;
 
     // Job Object information classes & flags
     const JOB_OBJECT_BASIC_UI_RESTRICTIONS: i32 = 4;
@@ -1744,16 +1808,31 @@ mod win32 {
         Some(format!("Local\\codex-py-acl-{:016x}", fnv1a_64(key.as_bytes())))
     }
 
-    /// Cross-process Win32 Named Mutex guard coordinating DACL snapshot, mutation,
-    /// child execution, DACL restoration, and AppContainer profile deletion across
-    /// concurrent `codex-win-sandbox.exe` processes sharing any canonical path.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum AclLockError {
+        Timeout(String),
+        Other(String),
+    }
+
+    impl AclLockError {
+        fn into_message(self) -> String {
+            match self {
+                Self::Timeout(msg) | Self::Other(msg) => msg,
+            }
+        }
+    }
+
+    /// Cross-process Win32 Named Mutex guard coordinating placeholder lifecycle,
+    /// DACL snapshot/mutation, child execution, DACL restoration, placeholder cleanup,
+    /// and AppContainer profile deletion across concurrent `codex-win-sandbox.exe`
+    /// processes sharing any canonical path.
     struct CrossProcessAclLock {
         handles: Vec<SafeHandle>,
         saw_abandoned: bool,
     }
 
     impl CrossProcessAclLock {
-        fn acquire_for_paths(paths: &[PathBuf], timeout_ms: DWORD) -> Result<Self, String> {
+        fn acquire_for_paths(paths: &[PathBuf], timeout_ms: u64) -> Result<Self, AclLockError> {
             let mut mutex_names: Vec<String> = paths
                 .iter()
                 .filter_map(|p| acl_mutex_name_for_path(p))
@@ -1770,43 +1849,50 @@ mod win32 {
                 return Ok(guard);
             }
 
-            let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
             for name in mutex_names {
                 let wide = to_wide_null(&name);
                 let raw_handle = unsafe { CreateMutexW(null_mut(), FALSE, wide.as_ptr()) };
-                let handle = SafeHandle::from_raw(raw_handle)
-                    .ok_or_else(|| last_error_msg(&format!("CreateMutexW('{name}')")))?;
+                let handle = SafeHandle::from_raw(raw_handle).ok_or_else(|| {
+                    AclLockError::Other(last_error_msg(&format!("CreateMutexW('{name}')")))
+                })?;
 
-                let wait_ms = if timeout_ms == 0 {
-                    0
-                } else {
-                    let now = Instant::now();
-                    if now >= deadline {
+                loop {
+                    let wait_ms = if timeout_ms == 0 {
                         0
                     } else {
-                        let rem = deadline.saturating_duration_since(now).as_millis();
-                        u32::try_from(rem).unwrap_or(u32::MAX - 1)
-                    }
-                };
+                        let now = Instant::now();
+                        if now >= deadline {
+                            0
+                        } else {
+                            let rem = deadline.saturating_duration_since(now).as_millis();
+                            u32::try_from(rem).unwrap_or(u32::MAX - 1)
+                        }
+                    };
 
-                let wait_rc = unsafe { WaitForSingleObject(handle.raw(), wait_ms) };
-                match wait_rc {
-                    WAIT_OBJECT_0 => {
-                        guard.handles.push(handle);
-                    }
-                    WAIT_ABANDONED => {
-                        guard.saw_abandoned = true;
-                        guard.handles.push(handle);
-                    }
-                    WAIT_TIMEOUT => {
-                        return Err(format!(
-                            "timed out after {timeout_ms} ms waiting for cross-process ACL mutex '{name}'"
-                        ));
-                    }
-                    other => {
-                        return Err(last_error_msg(&format!(
-                            "WaitForSingleObject('{name}') returned {other}"
-                        )));
+                    let wait_rc = unsafe { WaitForSingleObject(handle.raw(), wait_ms) };
+                    match wait_rc {
+                        WAIT_OBJECT_0 => {
+                            guard.handles.push(handle);
+                            break;
+                        }
+                        WAIT_ABANDONED => {
+                            guard.saw_abandoned = true;
+                            guard.handles.push(handle);
+                            break;
+                        }
+                        WAIT_TIMEOUT => {
+                            if timeout_ms == 0 || Instant::now() >= deadline {
+                                return Err(AclLockError::Timeout(format!(
+                                    "timed out after {timeout_ms} ms waiting for cross-process ACL mutex '{name}'"
+                                )));
+                            }
+                        }
+                        other => {
+                            return Err(AclLockError::Other(last_error_msg(&format!(
+                                "WaitForSingleObject('{name}') returned {other}"
+                            ))));
+                        }
                     }
                 }
             }
@@ -1836,6 +1922,8 @@ mod win32 {
         sid: SafeSid,
         created_by_us: bool,
         deleted: bool,
+        #[cfg(test)]
+        test_delete_error: Option<String>,
     }
 
     impl AppContainerProfile {
@@ -1881,6 +1969,8 @@ mod win32 {
                 sid,
                 created_by_us,
                 deleted: false,
+                #[cfg(test)]
+                test_delete_error: None,
             })
         }
 
@@ -1896,9 +1986,18 @@ mod win32 {
             self.sid.raw()
         }
 
+        #[cfg(test)]
+        pub(crate) fn set_test_delete_error(&mut self, err: impl Into<String>) {
+            self.test_delete_error = Some(err.into());
+        }
+
         pub(crate) fn delete_if_created_by_us(&mut self) -> Result<(), String> {
             if !self.created_by_us || self.deleted {
                 return Ok(());
+            }
+            #[cfg(test)]
+            if let Some(ref err) = self.test_delete_error {
+                return Err(err.clone());
             }
             self.api.delete_profile(&self.name)?;
             self.deleted = true;
@@ -1929,6 +2028,7 @@ mod win32 {
         pub(crate) created_by_us: bool,
         pub(crate) granted_roots: Vec<PathBuf>,
         pub(crate) protected_paths: Vec<JournalProtectedPath>,
+        pub(crate) created_placeholders: Vec<PathBuf>,
     }
 
     impl AclJournalEntry {
@@ -1957,14 +2057,21 @@ mod win32 {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
+            let placeholders_json = self
+                .created_placeholders
+                .iter()
+                .map(|p| format!("\"{}\"", json_escape(&p.to_string_lossy())))
+                .collect::<Vec<_>>()
+                .join(", ");
             format!(
-                "{{\"pid\": {}, \"sid\": \"{}\", \"profile_name\": \"{}\", \"created_by_us\": {}, \"granted_roots\": [{}], \"protected_paths\": [{}]}}",
+                "{{\"pid\": {}, \"sid\": \"{}\", \"profile_name\": \"{}\", \"created_by_us\": {}, \"granted_roots\": [{}], \"protected_paths\": [{}], \"created_placeholders\": [{}]}}",
                 self.pid,
                 json_escape(&self.sid),
                 json_escape(&self.profile_name),
                 self.created_by_us,
                 roots_json,
                 protected_json,
+                placeholders_json,
             )
         }
 
@@ -2029,6 +2136,19 @@ mod win32 {
                 }
             }
 
+            let mut created_placeholders = Vec::new();
+            if let Some(arr) = root
+                .get("created_placeholders")
+                .and_then(mini_json::Value::as_array)
+            {
+                for item in arr {
+                    let s = item.as_str().ok_or_else(|| {
+                        "ACL journal 'created_placeholders' item must be string".to_string()
+                    })?;
+                    created_placeholders.push(PathBuf::from(s));
+                }
+            }
+
             Ok(Self {
                 pid,
                 sid,
@@ -2036,6 +2156,7 @@ mod win32 {
                 created_by_us,
                 granted_roots,
                 protected_paths,
+                created_placeholders,
             })
         }
     }
@@ -2139,12 +2260,46 @@ mod win32 {
         timed_out: bool,
     }
 
-    fn write_status_file_atomic(path: &Path, outcome: ChildWaitOutcome) -> Result<(), String> {
-        let content = format!(
-            "{{\"timed_out\": {}, \"exit_code\": {}}}",
-            outcome.timed_out, outcome.exit_code
-        );
+    fn write_status_file_atomic(
+        path: &Path,
+        exit_code: i32,
+        timed_out: bool,
+        lock_timed_out: bool,
+        error: Option<&str>,
+    ) -> Result<(), String> {
+        let content = format_status_file_json(exit_code, timed_out, lock_timed_out, error);
         write_file_atomic(path, &content, "status file")
+    }
+
+    /// Attempt to atomically write `--status-file` if configured. On failure, emit the
+    /// machine-readable `CODEX_SANDBOX_STATUS:...` fallback line and structured JSON
+    /// diagnostic on stderr so `timed_out` / `lock_timed_out` are NEVER discarded (T9).
+    /// Returns `Ok(())` when no status file was requested or the write succeeded, or
+    /// `Err(write_err)` when the write failed.
+    fn report_status_file_or_fallback(
+        status_file: Option<&Path>,
+        exit_code: i32,
+        timed_out: bool,
+        lock_timed_out: bool,
+        error: Option<&str>,
+    ) -> Result<(), String> {
+        let Some(status_path) = status_file else {
+            return Ok(());
+        };
+        match write_status_file_atomic(status_path, exit_code, timed_out, lock_timed_out, error) {
+            Ok(()) => Ok(()),
+            Err(write_err) => {
+                eprintln!(
+                    "{}",
+                    format_status_fallback_line(exit_code, timed_out, lock_timed_out, &write_err)
+                );
+                eprintln!(
+                    "{}",
+                    format_json_error("sandbox_status_file_failed", &write_err)
+                );
+                Err(write_err)
+            }
+        }
     }
 
     fn is_process_alive(pid: u32) -> bool {
@@ -2247,24 +2402,83 @@ mod win32 {
         Ok(())
     }
 
+    fn remove_placeholder_dir(path: &Path, allow_non_empty: bool) -> Result<(), String> {
+        match fs::remove_dir(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e)
+                if allow_non_empty
+                    && (e.kind() == io::ErrorKind::DirectoryNotEmpty
+                        || e.raw_os_error() == Some(ERROR_DIR_NOT_EMPTY_OS)) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(format!(
+                "failed to remove placeholder directory '{}': {e}",
+                path.display()
+            )),
+        }
+    }
+
+    fn existing_ancestor_is_non_dir(path: &Path) -> Option<PathBuf> {
+        for anc in path.ancestors() {
+            if anc.as_os_str().is_empty() {
+                break;
+            }
+            match fs::symlink_metadata(anc) {
+                Ok(meta) => {
+                    if !meta.is_dir() {
+                        return Some(anc.to_path_buf());
+                    }
+                    return None;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
     pub(crate) fn finalize_journal_after_cleanup(
         journal_path: Option<&Path>,
         journal_entry: &mut AclJournalEntry,
         dacl_ok: bool,
+        placeholders_ok: bool,
         profile_ok: bool,
-    ) {
+    ) -> Result<(), String> {
         let Some(jp) = journal_path else {
-            return;
+            return Ok(());
         };
-        if dacl_ok && profile_ok {
-            let _ = fs::remove_file(jp);
-        } else if dacl_ok && !profile_ok {
-            // DACLs are already clean, but AppContainer profile deletion failed.
-            // Rewrite the journal with empty DACL lists while keeping profile_name +
-            // created_by_us=true so future recovery retries deleting the profile.
+        if dacl_ok && placeholders_ok && profile_ok {
+            match fs::remove_file(jp) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(format!(
+                    "failed to remove ACL journal '{}': {e}",
+                    jp.display()
+                )),
+            }
+        } else if dacl_ok {
+            // DACLs are already clean, but AppContainer profile deletion and/or placeholder
+            // cleanup failed. Rewrite the journal with empty DACL lists while retaining only
+            // remaining unfinished items so future recovery retries without re-applying stale
+            // DACL snapshots.
             journal_entry.granted_roots.clear();
             journal_entry.protected_paths.clear();
-            let _ = write_journal_atomic(jp, &journal_entry.to_json());
+            if placeholders_ok {
+                journal_entry.created_placeholders.clear();
+            }
+            if profile_ok {
+                journal_entry.created_by_us = false;
+            }
+            write_journal_atomic(jp, &journal_entry.to_json()).map_err(|e| {
+                format!(
+                    "failed to rewrite retained ACL journal '{}': {e}",
+                    jp.display()
+                )
+            })
+        } else {
+            Ok(())
         }
     }
 
@@ -2277,7 +2491,7 @@ mod win32 {
 
     pub(crate) fn recover_acl_journals_in_dir_with_deleter<F>(
         dir: &Path,
-        lock_timeout_ms: DWORD,
+        lock_timeout_ms: u64,
         mut delete_profile_fn: F,
     ) -> RecoveryReport
     where
@@ -2286,10 +2500,36 @@ mod win32 {
         let mut report = RecoveryReport::default();
         let entries = match fs::read_dir(dir) {
             Ok(rd) => rd,
-            Err(_) => return report,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Some(non_dir) = existing_ancestor_is_non_dir(dir) {
+                    report.errors.push(format!(
+                        "failed to enumerate ACL journal directory '{}': ancestor '{}' is not a directory ({e})",
+                        dir.display(),
+                        non_dir.display()
+                    ));
+                }
+                return report;
+            }
+            Err(e) => {
+                report.errors.push(format!(
+                    "failed to enumerate ACL journal directory '{}': {e}",
+                    dir.display()
+                ));
+                return report;
+            }
         };
 
-        for item in entries.flatten() {
+        for item_res in entries {
+            let item = match item_res {
+                Ok(it) => it,
+                Err(e) => {
+                    report.errors.push(format!(
+                        "failed to read entry in ACL journal directory '{}': {e}",
+                        dir.display()
+                    ));
+                    continue;
+                }
+            };
             let path = item.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
@@ -2327,10 +2567,13 @@ mod win32 {
             }
 
             let mut lock_paths: Vec<PathBuf> = Vec::with_capacity(
-                entry.granted_roots.len() + entry.protected_paths.len(),
+                entry.granted_roots.len()
+                    + entry.protected_paths.len()
+                    + entry.created_placeholders.len(),
             );
             lock_paths.extend(entry.granted_roots.iter().cloned());
             lock_paths.extend(entry.protected_paths.iter().map(|p| p.path.clone()));
+            lock_paths.extend(entry.created_placeholders.iter().cloned());
 
             let _recovery_lock = match CrossProcessAclLock::acquire_for_paths(
                 &lock_paths,
@@ -2344,12 +2587,19 @@ mod win32 {
                         continue;
                     }
                     report.errors.push(format!(
-                        "failed to lock paths for journal '{}': {e}",
-                        path.display()
+                        "failed to lock paths for journal '{}': {}",
+                        path.display(),
+                        e.into_message()
                     ));
                     continue;
                 }
             };
+
+            let protected_keys: HashSet<String> = entry
+                .protected_paths
+                .iter()
+                .map(|p| normalize_path_key(&p.path))
+                .collect();
 
             let mut dacl_ok = true;
             if !entry.granted_roots.is_empty() || !entry.protected_paths.is_empty() {
@@ -2405,6 +2655,20 @@ mod win32 {
                 }
             }
 
+            // T1: Remove any placeholder directories created by the crashed run (deepest-first,
+            // never remove_dir_all) AFTER DACLs have been restored.
+            let mut remaining_placeholders: Vec<PathBuf> = Vec::new();
+            for placeholder in entry.created_placeholders.iter().rev() {
+                let allow_non_empty = !protected_keys.is_empty()
+                    && !protected_keys.contains(&normalize_path_key(placeholder));
+                if let Err(e) = remove_placeholder_dir(placeholder, allow_non_empty) {
+                    report.errors.push(e);
+                    remaining_placeholders.push(placeholder.clone());
+                }
+            }
+            remaining_placeholders.reverse();
+            let placeholders_ok = remaining_placeholders.is_empty();
+
             let mut profile_ok = true;
             if entry.created_by_us && !entry.profile_name.is_empty() {
                 if let Err(e) = delete_profile_fn(&entry.profile_name) {
@@ -2416,18 +2680,22 @@ mod win32 {
                 }
             }
 
-            if dacl_ok && profile_ok {
+            if dacl_ok && placeholders_ok && profile_ok {
                 if let Err(e) = fs::remove_file(&path) {
                     report.errors.push(format!(
-                        "recovered DACLs and profile but failed to remove journal '{}': {e}",
+                        "recovered DACLs, placeholders, and profile but failed to remove journal '{}': {e}",
                         path.display()
                     ));
                 } else {
                     report.recovered += 1;
                 }
-            } else if dacl_ok && !profile_ok {
+            } else if dacl_ok {
                 entry.granted_roots.clear();
                 entry.protected_paths.clear();
+                entry.created_placeholders = remaining_placeholders;
+                if profile_ok {
+                    entry.created_by_us = false;
+                }
                 if let Err(e) = write_journal_atomic(&path, &entry.to_json()) {
                     report.errors.push(format!(
                         "restored DACLs but failed to update retained journal '{}': {e}",
@@ -2508,24 +2776,33 @@ mod win32 {
         acl_words: Vec<u32>,
     }
 
-    struct AclGuard {
+    pub(crate) struct AclGuard {
         profile: AppContainerProfile,
         granted_paths: Vec<PathBuf>,
         seen_granted: HashSet<String>,
         protected_saves: Vec<SavedDacl>,
         seen_protected: HashSet<String>,
+        created_placeholders: Vec<PathBuf>,
         journal_path: Option<PathBuf>,
         journal_entry: AclJournalEntry,
         ac_temp: TempDirGuard,
+        cleaned_up: bool,
     }
 
     impl AclGuard {
-        fn new(profile: AppContainerProfile) -> Result<Self, String> {
+        pub(crate) fn new(profile: AppContainerProfile) -> Result<Self, String> {
+            Self::new_in_journal_dir(profile, &default_acl_journal_dir())
+        }
+
+        pub(crate) fn new_in_journal_dir(
+            profile: AppContainerProfile,
+            journal_dir: &Path,
+        ) -> Result<Self, String> {
             let ac_temp = TempDirGuard::create("codex-ac-tmp")?;
             let sid_str = sid_to_string(profile.sid())?;
             let seq = RUN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            let journal_path = default_acl_journal_dir()
-                .join(format!("run-{}-{seq}.json", std::process::id()));
+            let journal_path =
+                journal_dir.join(format!("run-{}-{seq}.json", std::process::id()));
             let journal_entry = AclJournalEntry {
                 pid: std::process::id(),
                 sid: sid_str,
@@ -2533,6 +2810,7 @@ mod win32 {
                 created_by_us: profile.created_by_us(),
                 granted_roots: Vec::new(),
                 protected_paths: Vec::new(),
+                created_placeholders: Vec::new(),
             };
             let mut guard = Self {
                 profile,
@@ -2540,15 +2818,32 @@ mod win32 {
                 seen_granted: HashSet::new(),
                 protected_saves: Vec::new(),
                 seen_protected: HashSet::new(),
+                created_placeholders: Vec::new(),
                 journal_path: Some(journal_path),
                 journal_entry,
                 ac_temp,
+                cleaned_up: false,
             };
             // Fail closed BEFORE any DACL mutation if the journal cannot be written atomically.
             guard.persist_journal()?;
             let temp_path = guard.ac_temp.path().to_path_buf();
             guard.grant_rw(&temp_path)?;
             Ok(guard)
+        }
+
+        #[cfg(test)]
+        pub(crate) fn journal_path(&self) -> Option<&Path> {
+            self.journal_path.as_deref()
+        }
+
+        #[cfg(test)]
+        pub(crate) fn set_journal_path(&mut self, path: PathBuf) {
+            self.journal_path = Some(path);
+        }
+
+        #[cfg(test)]
+        pub(crate) fn profile_mut(&mut self) -> &mut AppContainerProfile {
+            &mut self.profile
         }
 
         fn sid(&self) -> PSID {
@@ -2579,6 +2874,190 @@ mod win32 {
                 self.granted_paths.push(path.to_path_buf());
             }
             Ok(())
+        }
+
+        /// T1: Inside `CrossProcessAclLock`, ensure a missing `--read-only-path` directory
+        /// chain exists under granted writable roots. Persists every directory path to the
+        /// ACL journal BEFORE creation and records ONLY directories created by us so cleanup
+        /// removes them deepest-first with `fs::remove_dir` (never `remove_dir_all`).
+        fn ensure_placeholder_dir(
+            &mut self,
+            target: &Path,
+            granted_roots: &[PathBuf],
+        ) -> Result<PathBuf, String> {
+            // Re-validate existence and symlink/reparse containment under the cross-process lock
+            // to prevent TOCTOU races while waiting on the mutex.
+            match fs::symlink_metadata(target) {
+                Ok(meta) => {
+                    let canon = canonicalize_clean(target).map_err(|e| {
+                        format!(
+                            "--read-only-path '{}' is a broken or unreadable path: {e}",
+                            target.display()
+                        )
+                    })?;
+                    if is_reparse_point_meta(&meta) && !is_same_or_under(&canon, granted_roots) {
+                        return Err(format!(
+                            "--read-only-path '{}' resolves via symlink/reparse point to '{}' outside granted roots",
+                            target.display(),
+                            canon.display()
+                        ));
+                    }
+                    if !is_same_or_under(&canon, granted_roots) {
+                        return Err(format!(
+                            "--read-only-path '{}' resolves to '{}' outside granted roots",
+                            target.display(),
+                            canon.display()
+                        ));
+                    }
+                    verify_existing_chain_no_reparse_escape(target, granted_roots, target)?;
+                    return Ok(canon);
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!(
+                        "failed to inspect --read-only-path '{}': {e}",
+                        target.display()
+                    ));
+                }
+            }
+
+            let lexical = normalize_lexical_path(target);
+            let mut missing_tail: Vec<OsString> = Vec::new();
+            let mut cursor = lexical.clone();
+            let existing_ancestor = loop {
+                match fs::symlink_metadata(&cursor) {
+                    Ok(meta) => {
+                        if is_reparse_point_meta(&meta) {
+                            let target_canon = canonicalize_clean(&cursor).map_err(|err| {
+                                format!(
+                                    "--read-only-path '{}' traverses broken or unreadable symlink/reparse point '{}': {err}",
+                                    target.display(),
+                                    cursor.display()
+                                )
+                            })?;
+                            if !is_same_or_under(&target_canon, granted_roots) {
+                                return Err(format!(
+                                    "--read-only-path '{}' traverses symlink/reparse point '{}' resolving to '{}' outside all granted roots",
+                                    target.display(),
+                                    cursor.display(),
+                                    target_canon.display()
+                                ));
+                            }
+                            if !target_canon.is_dir() {
+                                return Err(format!(
+                                    "--read-only-path '{}' has non-directory existing ancestor '{}'",
+                                    target.display(),
+                                    cursor.display()
+                                ));
+                            }
+                        } else if !meta.is_dir() {
+                            return Err(format!(
+                                "--read-only-path '{}' has non-directory existing ancestor '{}'",
+                                target.display(),
+                                cursor.display()
+                            ));
+                        }
+                        break cursor;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        let Some(name) = cursor.file_name().map(OsStr::to_os_string) else {
+                            return Err(format!(
+                                "--read-only-path '{}' has no existing ancestor directory",
+                                target.display()
+                            ));
+                        };
+                        missing_tail.push(name);
+                        if !cursor.pop() {
+                            return Err(format!(
+                                "--read-only-path '{}' has no existing ancestor directory",
+                                target.display()
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        return Err(format!(
+                            "failed to inspect ancestor '{}' for --read-only-path '{}': {err}",
+                            cursor.display(),
+                            target.display()
+                        ));
+                    }
+                }
+            };
+
+            let canon_anc = canonicalize_clean(&existing_ancestor)?;
+            if !is_same_or_under(&canon_anc, granted_roots) {
+                return Err(format!(
+                    "--read-only-path '{}' has existing ancestor '{}' resolving to '{}' outside granted roots",
+                    target.display(),
+                    existing_ancestor.display(),
+                    canon_anc.display()
+                ));
+            }
+            verify_existing_chain_no_reparse_escape(&existing_ancestor, granted_roots, target)?;
+
+            let mut cur = canon_anc;
+            for part in missing_tail.into_iter().rev() {
+                cur.push(&part);
+                if !is_same_or_under(&cur, granted_roots) {
+                    return Err(format!(
+                        "--read-only-path placeholder '{}' escapes granted roots",
+                        cur.display()
+                    ));
+                }
+                // Persist BEFORE creating the directory so hard-kill crash recovery always
+                // knows to remove any placeholder created by us.
+                self.journal_entry.created_placeholders.push(cur.clone());
+                if let Err(err) = self.persist_journal() {
+                    self.journal_entry.created_placeholders.pop();
+                    return Err(err);
+                }
+                match fs::create_dir(&cur) {
+                    Ok(()) => {
+                        self.created_placeholders.push(cur.clone());
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        self.journal_entry.created_placeholders.pop();
+                        let _ = self.persist_journal();
+                        let meta = fs::symlink_metadata(&cur).map_err(|me| {
+                            format!("failed to inspect existing path '{}': {me}", cur.display())
+                        })?;
+                        let canon = canonicalize_clean(&cur).map_err(|ce| {
+                            format!(
+                                "existing path '{}' for --read-only-path is broken or unreadable: {ce}",
+                                cur.display()
+                            )
+                        })?;
+                        if !is_same_or_under(&canon, granted_roots) {
+                            let kind = if is_reparse_point_meta(&meta) {
+                                "symlink/reparse point"
+                            } else {
+                                "path"
+                            };
+                            return Err(format!(
+                                "existing {kind} '{}' resolves to '{}' outside granted roots",
+                                cur.display(),
+                                canon.display()
+                            ));
+                        }
+                        if !canon.is_dir() {
+                            return Err(format!(
+                                "placeholder path '{}' already exists and is not a directory",
+                                cur.display()
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        self.journal_entry.created_placeholders.pop();
+                        let _ = self.persist_journal();
+                        return Err(format!(
+                            "failed to create missing --read-only-path placeholder directory '{}': {e}",
+                            cur.display()
+                        ));
+                    }
+                }
+            }
+
+            Ok(cur)
         }
 
         fn grant_ro(&mut self, path: &Path) -> Result<(), String> {
@@ -2666,37 +3145,103 @@ mod win32 {
             }
             Ok(())
         }
+
+        fn cleanup_inner(&mut self) -> Result<(), String> {
+            if self.cleaned_up {
+                return Ok(());
+            }
+            self.cleaned_up = true;
+
+            let mut errors: Vec<String> = Vec::new();
+            let mut dacl_ok = true;
+
+            // 1. Strip our AppContainer SID from all granted roots so parent dirs are clean.
+            let sid = self.profile.sid();
+            for path in self.granted_paths.iter().rev() {
+                if path.exists() {
+                    if let Err(err) = remove_sid_from_dacl(path, sid) {
+                        dacl_ok = false;
+                        errors.push(format!(
+                            "failed to revoke AppContainer SID from '{}': {err}",
+                            path.display()
+                        ));
+                    }
+                }
+            }
+
+            // 2. Restore protected subpaths (including placeholders) in parent-first order so
+            //    unprotected children cleanly re-inherit from the already-cleaned parents with
+            //    zero leftover AppContainer ACEs.
+            for saved in &self.protected_saves {
+                if saved.path.exists() {
+                    if let Err(err) = restore_saved_dacl(saved) {
+                        dacl_ok = false;
+                        errors.push(format!(
+                            "failed to restore protected DACL on '{}': {err}",
+                            saved.path.display()
+                        ));
+                    }
+                }
+            }
+
+            // 3. Remove placeholder directories created by us (deepest-first, never remove_dir_all)
+            //    while STILL holding CrossProcessAclLock.
+            let mut remaining_placeholders: Vec<PathBuf> = Vec::new();
+            for placeholder in self.created_placeholders.iter().rev() {
+                let is_protected = self
+                    .seen_protected
+                    .contains(&normalize_path_key(placeholder));
+                if let Err(err) = remove_placeholder_dir(placeholder, !is_protected) {
+                    errors.push(err);
+                    remaining_placeholders.push(placeholder.clone());
+                }
+            }
+            remaining_placeholders.reverse();
+            let placeholders_ok = remaining_placeholders.is_empty();
+
+            // 4. Explicitly delete newly created AppContainer profile and preserve exact error.
+            let profile_ok = match self.profile.delete_if_created_by_us() {
+                Ok(()) => true,
+                Err(err) => {
+                    errors.push(format!(
+                        "failed to delete AppContainer profile '{}': {err}",
+                        self.profile.name()
+                    ));
+                    false
+                }
+            };
+
+            // 5. Finalize recovery journal, preserving any deletion or rewrite error.
+            if dacl_ok && !placeholders_ok {
+                self.journal_entry.created_placeholders = remaining_placeholders;
+            }
+            if let Err(err) = finalize_journal_after_cleanup(
+                self.journal_path.as_deref(),
+                &mut self.journal_entry,
+                dacl_ok,
+                placeholders_ok,
+                profile_ok,
+            ) {
+                errors.push(err);
+            }
+
+            if errors.is_empty() {
+                Ok(())
+            } else {
+                Err(errors.join("; "))
+            }
+        }
+
+        pub(crate) fn finish(mut self) -> Result<(), String> {
+            self.cleanup_inner()
+        }
     }
 
     impl Drop for AclGuard {
         fn drop(&mut self) {
-            let mut dacl_ok = true;
-            // 1. Strip our AppContainer SID from all granted roots so parent dirs are clean.
-            let sid = self.profile.sid();
-            for path in self.granted_paths.iter().rev() {
-                if path.exists() && remove_sid_from_dacl(path, sid).is_err() {
-                    dacl_ok = false;
-                }
+            if !self.cleaned_up {
+                let _ = self.cleanup_inner();
             }
-            // 2. Restore protected subpaths in parent-first order so unprotected children cleanly
-            //    re-inherit from the already-cleaned parents with zero leftover AppContainer ACEs.
-            for saved in &self.protected_saves {
-                if saved.path.exists() && restore_saved_dacl(saved).is_err() {
-                    dacl_ok = false;
-                }
-            }
-            // 3. Explicitly delete newly created AppContainer profile and check its Result BEFORE
-            //    removing the recovery journal.
-            let profile_ok = self.profile.delete_if_created_by_us().is_ok();
-            // 4. Remove journal ONLY if BOTH DACL restoration and profile deletion succeeded.
-            //    If DACLs succeeded and profile deletion failed, rewrite journal with empty DACL
-            //    lists while keeping profile_name + created_by_us=true for future recovery.
-            finalize_journal_after_cleanup(
-                self.journal_path.as_deref(),
-                &mut self.journal_entry,
-                dacl_ok,
-                profile_ok,
-            );
         }
     }
 
@@ -2745,6 +3290,27 @@ mod win32 {
         out
     }
 
+    fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+        let s = path.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{stripped}"));
+        }
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+        path
+    }
+
+    fn is_reparse_point_meta(meta: &fs::Metadata) -> bool {
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+
+    fn canonicalize_clean(path: &Path) -> Result<PathBuf, String> {
+        fs::canonicalize(path)
+            .map(strip_verbatim_prefix)
+            .map_err(|e| format!("failed to canonicalize '{}': {e}", path.display()))
+    }
+
     fn resolve_abs_path(path: &Path, base: &Path) -> PathBuf {
         let joined = if path.is_absolute() {
             path.to_path_buf()
@@ -2752,16 +3318,210 @@ mod win32 {
             base.join(path)
         };
         if let Ok(canon) = fs::canonicalize(&joined) {
-            let s = canon.to_string_lossy();
-            if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
-                return PathBuf::from(format!(r"\\{stripped}"));
-            }
-            if let Some(stripped) = s.strip_prefix(r"\\?\") {
-                return PathBuf::from(stripped);
-            }
-            return canon;
+            return strip_verbatim_prefix(canon);
         }
         normalize_lexical_path(&joined)
+    }
+
+    /// Walk `existing_path` top-down from its root. Once any prefix resolves inside
+    /// `granted_roots`, every subsequent component must also resolve inside `granted_roots`
+    /// (preventing symlink/reparse escapes out of granted roots, broken symlinks, or
+    /// escape-and-return reparse chains).
+    fn verify_existing_chain_no_reparse_escape(
+        existing_path: &Path,
+        granted_roots: &[PathBuf],
+        raw_display: &Path,
+    ) -> Result<(), String> {
+        let mut inside_granted = false;
+        let mut prefix = PathBuf::new();
+        for comp in existing_path.components() {
+            prefix.push(comp.as_os_str());
+            if matches!(comp, Component::Prefix(_) | Component::RootDir) {
+                continue;
+            }
+            let meta = fs::symlink_metadata(&prefix).map_err(|e| {
+                format!(
+                    "failed to inspect ancestor '{}' for --read-only-path '{}': {e}",
+                    prefix.display(),
+                    raw_display.display()
+                )
+            })?;
+            let canon = canonicalize_clean(&prefix).map_err(|e| {
+                format!(
+                    "--read-only-path '{}' traverses broken or unreadable path '{}': {e}",
+                    raw_display.display(),
+                    prefix.display()
+                )
+            })?;
+            if !inside_granted {
+                if is_same_or_under(&canon, granted_roots) {
+                    inside_granted = true;
+                }
+                continue;
+            }
+            if !is_same_or_under(&canon, granted_roots) {
+                let kind = if is_reparse_point_meta(&meta) {
+                    "symlink/reparse point"
+                } else {
+                    "path"
+                };
+                return Err(format!(
+                    "--read-only-path '{}' traverses {kind} '{}' resolving to '{}' outside all granted roots (cwd, --readable-root, --writable-root)",
+                    raw_display.display(),
+                    prefix.display(),
+                    canon.display()
+                ));
+            }
+        }
+        if !inside_granted {
+            return Err(format!(
+                "--read-only-path '{}' resolves outside all granted roots (cwd, --readable-root, --writable-root); refusing to grant external read access",
+                raw_display.display()
+            ));
+        }
+        Ok(())
+    }
+
+    fn resolve_and_validate_read_only_path(
+        raw_path: &Path,
+        resolved_cwd: &Path,
+        granted_roots: &[PathBuf],
+    ) -> Result<PathBuf, String> {
+        let joined = if raw_path.is_absolute() {
+            raw_path.to_path_buf()
+        } else {
+            resolved_cwd.join(raw_path)
+        };
+        let lexical = normalize_lexical_path(&joined);
+
+        match fs::symlink_metadata(&lexical) {
+            Ok(meta) => {
+                let canon = canonicalize_clean(&lexical).map_err(|e| {
+                    if is_reparse_point_meta(&meta) {
+                        format!(
+                            "--read-only-path '{}' is a broken or unreadable symlink/reparse point: {e}",
+                            raw_path.display()
+                        )
+                    } else {
+                        format!(
+                            "failed to resolve --read-only-path '{}': {e}",
+                            raw_path.display()
+                        )
+                    }
+                })?;
+                if !is_same_or_under(&canon, granted_roots) {
+                    return Err(format!(
+                        "--read-only-path '{}' resolves to '{}' which is outside all granted roots (cwd, --readable-root, --writable-root); refusing to grant external read access",
+                        raw_path.display(),
+                        canon.display()
+                    ));
+                }
+                verify_existing_chain_no_reparse_escape(&lexical, granted_roots, raw_path)?;
+                Ok(canon)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // Nonexistent path: locate deepest existing ancestor, verify it is a directory
+                // with no symlink/reparse escape outside granted roots, then reconstruct canonical path.
+                let mut missing_tail: Vec<OsString> = Vec::new();
+                let mut cursor = lexical.clone();
+                let existing_ancestor = loop {
+                    match fs::symlink_metadata(&cursor) {
+                        Ok(meta) => {
+                            if is_reparse_point_meta(&meta) {
+                                let target_canon = canonicalize_clean(&cursor).map_err(|err| {
+                                    format!(
+                                        "--read-only-path '{}' traverses broken or unreadable symlink/reparse point '{}': {err}",
+                                        raw_path.display(),
+                                        cursor.display()
+                                    )
+                                })?;
+                                if !is_same_or_under(&target_canon, granted_roots) {
+                                    return Err(format!(
+                                        "--read-only-path '{}' traverses symlink/reparse point '{}' resolving to '{}' outside all granted roots (cwd, --readable-root, --writable-root); refusing to grant external read access",
+                                        raw_path.display(),
+                                        cursor.display(),
+                                        target_canon.display()
+                                    ));
+                                }
+                                if !target_canon.is_dir() {
+                                    return Err(format!(
+                                        "--read-only-path '{}' has non-directory existing ancestor '{}'",
+                                        raw_path.display(),
+                                        cursor.display()
+                                    ));
+                                }
+                            } else if !meta.is_dir() {
+                                return Err(format!(
+                                    "--read-only-path '{}' has non-directory existing ancestor '{}'",
+                                    raw_path.display(),
+                                    cursor.display()
+                                ));
+                            }
+                            break cursor;
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            let Some(name) = cursor.file_name().map(OsStr::to_os_string) else {
+                                return Err(format!(
+                                    "--read-only-path '{}' has no existing ancestor directory",
+                                    raw_path.display()
+                                ));
+                            };
+                            missing_tail.push(name);
+                            if !cursor.pop() {
+                                return Err(format!(
+                                    "--read-only-path '{}' has no existing ancestor directory",
+                                    raw_path.display()
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            return Err(format!(
+                                "failed to inspect ancestor '{}' for --read-only-path '{}': {err}",
+                                cursor.display(),
+                                raw_path.display()
+                            ));
+                        }
+                    }
+                };
+
+                let canon_anc = canonicalize_clean(&existing_ancestor).map_err(|err| {
+                    format!(
+                        "--read-only-path '{}' has broken or unreadable ancestor '{}': {err}",
+                        raw_path.display(),
+                        existing_ancestor.display()
+                    )
+                })?;
+                if !is_same_or_under(&canon_anc, granted_roots) {
+                    return Err(format!(
+                        "--read-only-path '{}' resolves to '{}' which is outside all granted roots (cwd, --readable-root, --writable-root); refusing to grant external read access",
+                        raw_path.display(),
+                        canon_anc.display()
+                    ));
+                }
+                verify_existing_chain_no_reparse_escape(
+                    &existing_ancestor,
+                    granted_roots,
+                    raw_path,
+                )?;
+
+                let mut resolved = canon_anc;
+                for part in missing_tail.into_iter().rev() {
+                    resolved.push(part);
+                }
+                if !is_same_or_under(&resolved, granted_roots) {
+                    return Err(format!(
+                        "--read-only-path '{}' resolves to '{}' which is outside all granted roots (cwd, --readable-root, --writable-root); refusing to grant external read access",
+                        raw_path.display(),
+                        resolved.display()
+                    ));
+                }
+                Ok(resolved)
+            }
+            Err(e) => Err(format!(
+                "failed to inspect --read-only-path '{}': {e}",
+                raw_path.display()
+            )),
+        }
     }
 
     fn is_same_or_under(candidate: &Path, roots: &[PathBuf]) -> bool {
@@ -3537,6 +4297,7 @@ mod win32 {
         resolved_cwd: PathBuf,
         ro_roots: Vec<PathBuf>,
         rw_roots: Vec<PathBuf>,
+        granted_roots: Vec<PathBuf>,
         read_only_paths: Vec<PathBuf>,
         deny_paths: Vec<PathBuf>,
     }
@@ -3569,18 +4330,14 @@ mod win32 {
         granted_roots.extend(ro_roots.iter().cloned());
         granted_roots.extend(rw_roots.iter().cloned());
 
-        // H2: Reject any --read-only-path outside all granted roots (cwd, --readable-root,
-        // --writable-root) fail-closed so protect_and_restrict_path NEVER grants external read.
+        // H2 + T1: Reject any --read-only-path outside all granted roots (cwd, --readable-root,
+        // --writable-root) or traversing any symlink/reparse point escaping granted roots.
+        // Nonexistent subpaths under granted roots are accepted here and materialized atomically
+        // inside CrossProcessAclLock when inside a writable root.
         let mut read_only_paths = Vec::with_capacity(config.read_only_paths.len());
         for raw_path in &config.read_only_paths {
-            let resolved = resolve_abs_path(raw_path, &resolved_cwd);
-            if !is_same_or_under(&resolved, &granted_roots) {
-                return Err(format!(
-                    "--read-only-path '{}' resolves to '{}' which is outside all granted roots (cwd, --readable-root, --writable-root); refusing to grant external read access",
-                    raw_path.display(),
-                    resolved.display()
-                ));
-            }
+            let resolved =
+                resolve_and_validate_read_only_path(raw_path, &resolved_cwd, &granted_roots)?;
             read_only_paths.push(resolved);
         }
 
@@ -3594,6 +4351,7 @@ mod win32 {
             resolved_cwd,
             ro_roots,
             rw_roots,
+            granted_roots,
             read_only_paths,
             deny_paths,
         })
@@ -3626,23 +4384,43 @@ mod win32 {
         paths
     }
 
+    enum AppContainerError {
+        /// Pre-spawn setup error; eligible for --allow-fallback if explicitly configured.
+        Setup(String),
+        /// Post-spawn cleanup error; child already executed, NEVER eligible for --allow-fallback.
+        Cleanup(String),
+    }
+
+    impl AppContainerError {
+        fn into_message(self) -> String {
+            match self {
+                Self::Setup(msg) | Self::Cleanup(msg) => msg,
+            }
+        }
+    }
+
     fn run_appcontainer_with_stdio(config: &RunConfig, suppress_stdio: bool) -> Result<i32, String> {
         run_appcontainer_with_stdio_and_recover(config, suppress_stdio, false)
+            .map_err(AppContainerError::into_message)
     }
 
     fn run_appcontainer_with_stdio_and_recover(
         config: &RunConfig,
         suppress_stdio: bool,
         recover_stale: bool,
-    ) -> Result<i32, String> {
-        let roots = resolve_and_validate_roots(config)?;
+    ) -> Result<i32, AppContainerError> {
+        let roots = resolve_and_validate_roots(config).map_err(AppContainerError::Setup)?;
         if config.network == NetworkMode::ProxyPipe && config.proxy_pipe.is_none() {
-            return Err("--network proxy-pipe requires --proxy-pipe <pipe_path>".into());
+            return Err(AppContainerError::Setup(
+                "--network proxy-pipe requires --proxy-pipe <pipe_path>".into(),
+            ));
         }
 
         let proxy_exe_path = if config.network == NetworkMode::ProxyPipe {
             let raw_exe = env::current_exe().map_err(|e| {
-                format!("failed to locate current executable for proxy-pipe shim: {e}")
+                AppContainerError::Setup(format!(
+                    "failed to locate current executable for proxy-pipe shim: {e}"
+                ))
             })?;
             let base_dir = env::current_dir().unwrap_or_else(|_| roots.resolved_cwd.clone());
             Some(resolve_abs_path(&raw_exe, &base_dir))
@@ -3652,12 +4430,30 @@ mod win32 {
 
         // Declaration order guarantees:
         // 1. child handles & job drop FIRST (all sandboxed processes terminated),
-        // 2. acl_guard drops SECOND (revokes all ACEs, restores protected paths, deletes newly
-        //    created AppContainer profile, removes/updates journal, removes ac_temp & frees SID),
+        // 2. acl_guard finishes/drops SECOND (revokes all ACEs, restores protected paths,
+        //    removes placeholders created by us, deletes newly created AppContainer profile,
+        //    removes/updates journal, removes ac_temp & frees SID),
         // 3. _acl_lock drops LAST (releases all cross-process Win32 named mutexes in reverse order).
         let lock_paths = collect_lock_paths(&roots, proxy_exe_path.as_deref());
-        let lock_timeout_ms = config.timeout_ms.unwrap_or(DEFAULT_ACL_LOCK_TIMEOUT_MS);
-        let _acl_lock = CrossProcessAclLock::acquire_for_paths(&lock_paths, lock_timeout_ms)?;
+        // T5: Separate cross-process mutex wait budget from child execution timeout.
+        let lock_timeout_ms = effective_lock_timeout_ms(config);
+        let _acl_lock = match CrossProcessAclLock::acquire_for_paths(&lock_paths, lock_timeout_ms) {
+            Ok(lock) => lock,
+            Err(AclLockError::Timeout(msg)) => {
+                eprintln!("{}", format_json_error("sandbox_lock_timeout", &msg));
+                let _ = report_status_file_or_fallback(
+                    config.status_file.as_deref(),
+                    EXIT_CODE_TIMEOUT,
+                    true,
+                    true,
+                    Some(&msg),
+                );
+                return Ok(EXIT_CODE_TIMEOUT);
+            }
+            Err(AclLockError::Other(msg)) => {
+                return Err(AppContainerError::Setup(msg));
+            }
+        };
         if _acl_lock.saw_abandoned() {
             eprintln!(
                 "{}",
@@ -3671,28 +4467,51 @@ mod win32 {
             recover_stale_acl_journals_best_effort();
         }
 
-        let profile = AppContainerProfile::create_or_open(config.profile_name.as_deref())?;
-        let mut acl_guard = AclGuard::new(profile)?;
+        let profile = AppContainerProfile::create_or_open(config.profile_name.as_deref())
+            .map_err(AppContainerError::Setup)?;
+        let mut acl_guard = AclGuard::new(profile).map_err(AppContainerError::Setup)?;
 
-        // Apply ALLOW ACEs first (RO then RW), then explicit DENY ACEs (read-only-path then deny-path).
+        // T1: Create missing --read-only-path placeholder directories inside writable roots
+        // AFTER acquiring CrossProcessAclLock and BEFORE applying DACLs / launching child.
+        let mut resolved_read_only_paths = Vec::with_capacity(roots.read_only_paths.len());
+        for path in &roots.read_only_paths {
+            if is_same_or_under(path, &roots.rw_roots) {
+                let ensured = acl_guard
+                    .ensure_placeholder_dir(path, &roots.granted_roots)
+                    .map_err(AppContainerError::Setup)?;
+                resolved_read_only_paths.push(ensured);
+            } else {
+                resolved_read_only_paths.push(path.clone());
+            }
+        }
+
+        // Apply ALLOW ACEs first (RO then RW), then explicit protected subpaths (read-only-path then deny-path).
         for path in &roots.ro_roots {
             if path.exists() {
-                acl_guard.grant_ro(path)?;
+                acl_guard
+                    .grant_ro(path)
+                    .map_err(AppContainerError::Setup)?;
             }
         }
         for path in &roots.rw_roots {
             if path.exists() {
-                acl_guard.grant_rw(path)?;
+                acl_guard
+                    .grant_rw(path)
+                    .map_err(AppContainerError::Setup)?;
             }
         }
-        for path in &roots.read_only_paths {
+        for path in &resolved_read_only_paths {
             if path.exists() {
-                acl_guard.deny_write_delete(path)?;
+                acl_guard
+                    .deny_write_delete(path)
+                    .map_err(AppContainerError::Setup)?;
             }
         }
         for path in &roots.deny_paths {
             if path.exists() {
-                acl_guard.deny_all(path)?;
+                acl_guard
+                    .deny_all(path)
+                    .map_err(AppContainerError::Setup)?;
             }
         }
 
@@ -3704,16 +4523,21 @@ mod win32 {
         }
 
         let launch = if config.network == NetworkMode::ProxyPipe {
-            let pipe_path = config
-                .proxy_pipe
-                .as_ref()
-                .ok_or_else(|| "--network proxy-pipe requires --proxy-pipe <pipe_path>".to_string())?;
+            let pipe_path = config.proxy_pipe.as_ref().ok_or_else(|| {
+                AppContainerError::Setup(
+                    "--network proxy-pipe requires --proxy-pipe <pipe_path>".to_string(),
+                )
+            })?;
             let exe_path = proxy_exe_path.as_ref().ok_or_else(|| {
-                "missing resolved current executable path for proxy-pipe shim".to_string()
+                AppContainerError::Setup(
+                    "missing resolved current executable path for proxy-pipe shim".to_string(),
+                )
             })?;
             // H6: Grant READ+EXECUTE strictly on the single current_exe() file itself (NOT its
-            // parent directory!), tracked in AclGuard so the ACE is revoked on Drop.
-            acl_guard.grant_ro(exe_path)?;
+            // parent directory!), tracked in AclGuard so the ACE is revoked on Drop/finish.
+            acl_guard
+                .grant_ro(exe_path)
+                .map_err(AppContainerError::Setup)?;
             let exe_str = exe_path.to_string_lossy().into_owned();
             let max_procs = config.max_processes.map(|n| n.saturating_add(1));
 
@@ -3771,7 +4595,8 @@ mod win32 {
             }
         };
 
-        let job = create_configured_job_object(launch.max_processes, config.max_memory_mb)?;
+        let job = create_configured_job_object(launch.max_processes, config.max_memory_mb)
+            .map_err(AppContainerError::Setup)?;
 
         // Always grant ZERO network capabilities in AppContainer (for both --network off and proxy-pipe).
         let mut sec_caps = SecurityCapabilities {
@@ -3780,8 +4605,10 @@ mod win32 {
             capability_count: 0,
             reserved: 0,
         };
-        let mut attr_list = ProcThreadAttributeList::new(1)?;
-        attr_list.update_security_capabilities(&mut sec_caps)?;
+        let mut attr_list = ProcThreadAttributeList::new(1).map_err(AppContainerError::Setup)?;
+        attr_list
+            .update_security_capabilities(&mut sec_caps)
+            .map_err(AppContainerError::Setup)?;
 
         let nul_handle = if suppress_stdio {
             open_inheritable_nul()
@@ -3837,18 +4664,54 @@ mod win32 {
             )
         };
         if created == FALSE {
-            return Err(last_error_msg("CreateProcessW(AppContainer)"));
+            return Err(AppContainerError::Setup(last_error_msg(
+                "CreateProcessW(AppContainer)",
+            )));
         }
 
         let child_process = SafeHandle::from_raw(proc_info.h_process)
-            .ok_or_else(|| "child process handle was null".to_string())?;
+            .ok_or_else(|| AppContainerError::Setup("child process handle was null".to_string()))?;
         let child_thread = SafeHandle::from_raw(proc_info.h_thread)
-            .ok_or_else(|| "child thread handle was null".to_string())?;
+            .ok_or_else(|| AppContainerError::Setup("child thread handle was null".to_string()))?;
 
-        let outcome = wait_for_child_in_job(&job, &child_process, &child_thread, config.timeout_ms)?;
-        if let Some(ref status_path) = config.status_file {
-            write_status_file_atomic(status_path, outcome)?;
+        // T5: Child receives its FULL config.timeout_ms budget AFTER CrossProcessAclLock is acquired.
+        let outcome = wait_for_child_in_job(&job, &child_process, &child_thread, config.timeout_ms)
+            .map_err(AppContainerError::Setup)?;
+
+        // Explicitly close child & job handles BEFORE status reporting and AclGuard::finish()
+        // so no workspace/placeholder/temp handles remain open during cleanup.
+        drop(child_thread);
+        drop(child_process);
+        drop(job);
+
+        // T9 + T8: Persist child status (or emit CODEX_SANDBOX_STATUS stderr fallback) BEFORE
+        // running cleanup so a real timeout is never lost even if cleanup or status-file write fails.
+        let status_write_res = report_status_file_or_fallback(
+            config.status_file.as_deref(),
+            outcome.exit_code,
+            outcome.timed_out,
+            false,
+            None,
+        );
+
+        // T8: Surface DACL restoration, placeholder removal, profile deletion, and journal
+        // finalization failures explicitly while STILL holding `_acl_lock`.
+        if let Err(cleanup_err) = acl_guard.finish() {
+            eprintln!(
+                "{}",
+                format_json_error("sandbox_cleanup_failed", &cleanup_err)
+            );
+            return Err(AppContainerError::Cleanup(cleanup_err));
         }
+
+        if status_write_res.is_err() {
+            return Ok(if outcome.timed_out {
+                EXIT_CODE_TIMEOUT
+            } else {
+                1
+            });
+        }
+
         Ok(outcome.exit_code)
     }
 
@@ -3919,8 +4782,20 @@ mod win32 {
             .ok_or_else(|| "child thread handle was null".to_string())?;
 
         let outcome = wait_for_child_in_job(&job, &child_process, &child_thread, config.timeout_ms)?;
-        if let Some(ref status_path) = config.status_file {
-            write_status_file_atomic(status_path, outcome)?;
+        if report_status_file_or_fallback(
+            config.status_file.as_deref(),
+            outcome.exit_code,
+            outcome.timed_out,
+            false,
+            None,
+        )
+        .is_err()
+        {
+            return Ok(if outcome.timed_out {
+                EXIT_CODE_TIMEOUT
+            } else {
+                1
+            });
         }
         Ok(outcome.exit_code)
     }
@@ -3942,7 +4817,8 @@ mod win32 {
 
         match run_appcontainer_with_stdio_and_recover(config, false, true) {
             Ok(code) => Ok(code),
-            Err(primary_err) => {
+            Err(AppContainerError::Cleanup(cleanup_err)) => Err(cleanup_err),
+            Err(AppContainerError::Setup(primary_err)) => {
                 if !config.allow_fallback {
                     return Err(format!(
                         "{primary_err} (fail-closed; pass --allow-fallback only for explicit diagnostic fallback)"
@@ -4726,6 +5602,61 @@ fn exit_code_from_i32(code: i32) -> ExitCode {
     }
 }
 
+#[cfg(windows)]
+fn execute_cli_command(command: CliCommand) -> ExitCode {
+    match command {
+        CliCommand::Help => {
+            print!("{}", usage_text());
+            ExitCode::SUCCESS
+        }
+        CliCommand::Probe => {
+            let report = win32::probe_capabilities();
+            println!("{}", report.to_json());
+            ExitCode::SUCCESS
+        }
+        CliCommand::DeriveSid(name) => match win32::derive_appcontainer_sid_string(&name) {
+            Ok(sid) => {
+                println!("{sid}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("{}", format_json_error("derive_sid_failed", &err));
+                ExitCode::from(1)
+            }
+        },
+        CliCommand::RecoverAclJournal => {
+            let report = win32::recover_acl_journals();
+            println!("{}", report.to_json());
+            if report.errors.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        CliCommand::InternalNetProbe(addr) => {
+            exit_code_from_i32(win32::run_internal_net_probe(&addr))
+        }
+        CliCommand::InternalPipeProxyShim {
+            pipe_path,
+            program,
+            args,
+        } => match win32::run_internal_pipe_proxy_shim(&pipe_path, &program, &args) {
+            Ok(code) => exit_code_from_i32(code),
+            Err(err) => {
+                eprintln!("{}", format_json_error("proxy_shim_failed", &err));
+                ExitCode::from(1)
+            }
+        },
+        CliCommand::Run(cfg) => match win32::run_sandboxed(&cfg) {
+            Ok(code) => exit_code_from_i32(code),
+            Err(err) => {
+                eprintln!("{}", format_json_error("sandbox_execution_failed", &err));
+                ExitCode::from(1)
+            }
+        },
+    }
+}
+
 fn main() -> ExitCode {
     #[cfg(not(windows))]
     {
@@ -4750,57 +5681,7 @@ fn main() -> ExitCode {
             }
         };
 
-        match command {
-            CliCommand::Help => {
-                print!("{}", usage_text());
-                ExitCode::SUCCESS
-            }
-            CliCommand::Probe => {
-                let report = win32::probe_capabilities();
-                println!("{}", report.to_json());
-                ExitCode::SUCCESS
-            }
-            CliCommand::DeriveSid(name) => match win32::derive_appcontainer_sid_string(&name) {
-                Ok(sid) => {
-                    println!("{sid}");
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("{}", format_json_error("derive_sid_failed", &err));
-                    ExitCode::from(1)
-                }
-            },
-            CliCommand::RecoverAclJournal => {
-                let report = win32::recover_acl_journals();
-                println!("{}", report.to_json());
-                if report.errors.is_empty() {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::from(1)
-                }
-            }
-            CliCommand::InternalNetProbe(addr) => {
-                exit_code_from_i32(win32::run_internal_net_probe(&addr))
-            }
-            CliCommand::InternalPipeProxyShim {
-                pipe_path,
-                program,
-                args,
-            } => match win32::run_internal_pipe_proxy_shim(&pipe_path, &program, &args) {
-                Ok(code) => exit_code_from_i32(code),
-                Err(err) => {
-                    eprintln!("{}", format_json_error("proxy_shim_failed", &err));
-                    ExitCode::from(1)
-                }
-            },
-            CliCommand::Run(cfg) => match win32::run_sandboxed(&cfg) {
-                Ok(code) => exit_code_from_i32(code),
-                Err(err) => {
-                    eprintln!("{}", format_json_error("sandbox_execution_failed", &err));
-                    ExitCode::from(1)
-                }
-            },
-        }
+        execute_cli_command(command)
     }
 }
 
@@ -4867,6 +5748,8 @@ mod tests {
             "codex.py.custom.1",
             "--timeout-ms",
             "2500",
+            "--lock-timeout-ms",
+            "45000",
             "--max-processes",
             "16",
             "--max-memory-mb",
@@ -4887,6 +5770,7 @@ mod tests {
                 cwd: PathBuf::from("C:\\work"),
                 mode: SandboxMode::WorkspaceWrite,
                 timeout_ms: Some(2500),
+                lock_timeout_ms: Some(45_000),
                 allow_fallback: true,
                 readable_roots: vec![PathBuf::from("C:\\tools\\ro1"), PathBuf::from("C:\\tools\\ro2")],
                 writable_roots: vec![PathBuf::from("C:\\work\\out")],
@@ -4909,10 +5793,13 @@ mod tests {
         assert!(parse_args::<[&str; 0], &str>([]).is_err());
         assert!(parse_args(["--probe", "--cwd", "."]).is_err());
         assert!(parse_args(["--probe", "--status-file", "status.json"]).is_err());
+        assert!(parse_args(["--probe", "--lock-timeout-ms", "1000"]).is_err());
         assert!(parse_args(["--derive-sid", "abc", "--probe"]).is_err());
         assert!(parse_args(["--derive-sid", ""]).is_err());
         assert!(parse_args(["--cwd", ".", "--mode", "full-access", "--", "cmd"]).is_err());
         assert!(parse_args(["--cwd", ".", "--mode", "read-only", "--timeout-ms", "0", "--", "cmd"]).is_err());
+        assert!(parse_args(["--cwd", ".", "--mode", "read-only", "--lock-timeout-ms", "0", "--", "cmd"]).is_err());
+        assert!(parse_args(["--cwd", ".", "--mode", "read-only", "--lock-timeout-ms", "abc", "--", "cmd"]).is_err());
         assert!(parse_args(["--cwd", ".", "--mode", "read-only", "--max-processes", "0", "--", "cmd"]).is_err());
         assert!(parse_args(["--cwd", ".", "--mode", "read-only", "--max-memory-mb", "0", "--", "cmd"]).is_err());
         assert!(parse_args(["--cwd", ".", "--mode", "read-only", "--status-file", "", "--", "cmd"]).is_err());
@@ -5855,6 +6742,7 @@ mod tests {
                 was_protected: false,
                 restore_acl_hex: Some(restore_hex),
             }],
+            created_placeholders: vec![],
         };
         let dead_journal_file = journal_dir.join(format!("run-{dead_pid}-1.json"));
         std::fs::write(&dead_journal_file, dead_journal.to_json()).expect("write dead journal");
@@ -5867,6 +6755,7 @@ mod tests {
             created_by_us: false,
             granted_roots: vec![],
             protected_paths: vec![],
+            created_placeholders: vec![],
         };
         let live_journal_file = journal_dir.join(format!("run-{}-2.json", std::process::id()));
         std::fs::write(&live_journal_file, live_journal.to_json()).expect("write live journal");
@@ -6341,6 +7230,7 @@ mod tests {
                 was_protected: false,
                 restore_acl_hex: Some(restore_hex),
             }],
+            created_placeholders: vec![],
         };
         std::fs::write(&journal_file, entry.to_json()).expect("write journal");
 
@@ -6399,6 +7289,7 @@ mod tests {
             created_by_us: true,
             granted_roots: vec![],
             protected_paths: vec![],
+            created_placeholders: vec![],
         };
         std::fs::write(&bad_journal_file, bad_entry.to_json()).expect("write bad-profile journal");
         let real_fail_report = win32::recover_acl_journals_in_dir(&journal_dir);
@@ -6412,8 +7303,8 @@ mod tests {
             "R11: journal must remain on disk after real Win32 profile deletion failure"
         );
 
-        // 4. Normal AclGuard::drop finalizer helper: retains rewritten journal when profile_ok == false,
-        //    deletes journal only when both dacl_ok && profile_ok.
+        // 4. Normal AclGuard finalizer helper: retains rewritten journal when profile_ok == false,
+        //    deletes journal only when dacl_ok && placeholders_ok && profile_ok.
         let guard_journal = journal_dir.join("guard-finalize.json");
         let mut guard_entry = win32::AclJournalEntry {
             pid: std::process::id(),
@@ -6422,9 +7313,17 @@ mod tests {
             created_by_us: true,
             granted_roots: vec![workspace.clone()],
             protected_paths: vec![],
+            created_placeholders: vec![],
         };
         std::fs::write(&guard_journal, guard_entry.to_json()).expect("write guard journal");
-        win32::finalize_journal_after_cleanup(Some(&guard_journal), &mut guard_entry, true, false);
+        win32::finalize_journal_after_cleanup(
+            Some(&guard_journal),
+            &mut guard_entry,
+            true,
+            true,
+            false,
+        )
+        .expect("profile-only journal rewrite should succeed");
         assert!(guard_journal.exists(), "journal must remain when profile_ok == false");
         let rewritten = win32::AclJournalEntry::from_json(
             &std::fs::read_to_string(&guard_journal).expect("read rewritten guard journal"),
@@ -6434,8 +7333,15 @@ mod tests {
         assert_eq!(rewritten.profile_name, "codex.py.r11.guard.test");
         assert!(rewritten.created_by_us);
 
-        win32::finalize_journal_after_cleanup(Some(&guard_journal), &mut guard_entry, true, true);
-        assert!(!guard_journal.exists(), "journal must be deleted once dacl_ok && profile_ok");
+        win32::finalize_journal_after_cleanup(
+            Some(&guard_journal),
+            &mut guard_entry,
+            true,
+            true,
+            true,
+        )
+        .expect("journal deletion should succeed");
+        assert!(!guard_journal.exists(), "journal must be deleted once dacl_ok && placeholders_ok && profile_ok");
 
         let _ = std::fs::remove_dir_all(&workspace);
         let _ = std::fs::remove_dir_all(&journal_dir);
@@ -6474,6 +7380,13 @@ mod tests {
             Some(124),
             "R12: normal `exit 124` must record exit_code=124, got: {normal_json}"
         );
+        assert_eq!(
+            normal_val
+                .get("lock_timed_out")
+                .and_then(mini_json::Value::as_bool),
+            Some(false),
+            "T9: normal status payload must record lock_timed_out=false, got: {normal_json}"
+        );
 
         // 2. Child actually times out and is terminated by Job Object.
         let mut timeout_cfg = RunConfig::minimal(
@@ -6506,8 +7419,786 @@ mod tests {
             Some(124),
             "R12: real timeout must record exit_code=124, got: {timeout_json}"
         );
+        assert_eq!(
+            timeout_val
+                .get("lock_timed_out")
+                .and_then(mini_json::Value::as_bool),
+            Some(false),
+            "T9: child timeout status payload must record lock_timed_out=false, got: {timeout_json}"
+        );
 
         let _ = std::fs::remove_dir_all(&workspace);
         let _ = std::fs::remove_dir_all(&status_dir);
+    }
+
+    #[test]
+    fn t5_effective_lock_timeout_defaults_and_override() {
+        let base = RunConfig {
+            cwd: PathBuf::from("."),
+            mode: SandboxMode::ReadOnly,
+            timeout_ms: Some(2_000),
+            lock_timeout_ms: None,
+            allow_fallback: false,
+            readable_roots: Vec::new(),
+            writable_roots: Vec::new(),
+            read_only_paths: Vec::new(),
+            deny_paths: Vec::new(),
+            network: NetworkMode::Off,
+            proxy_pipe: None,
+            profile_name: None,
+            max_processes: None,
+            max_memory_mb: None,
+            status_file: None,
+            program: "cmd.exe".into(),
+            args: Vec::new(),
+        };
+        assert_eq!(
+            effective_lock_timeout_ms(&base),
+            30_000,
+            "short child timeout_ms (2s) must default lock_timeout_ms to at least 30_000ms"
+        );
+
+        let mut long_child = base.clone();
+        long_child.timeout_ms = Some(20_000);
+        assert_eq!(
+            effective_lock_timeout_ms(&long_child),
+            60_000,
+            "default lock_timeout_ms must scale as timeout_ms * 3 when > 30_000ms"
+        );
+
+        let mut no_timeout = base.clone();
+        no_timeout.timeout_ms = None;
+        assert_eq!(effective_lock_timeout_ms(&no_timeout), 30_000);
+
+        let mut explicit = base;
+        explicit.lock_timeout_ms = Some(1_500);
+        assert_eq!(effective_lock_timeout_ms(&explicit), 1_500);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_t1_missing_read_only_path_placeholder_atomic_concurrent_and_recovery() {
+        use std::process::Command;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        // Concurrent worker trampoline: run on a workspace WITHOUT `.codex` and repeatedly try to
+        // write `.codex/config.toml` while proving normal workspace writes still succeed.
+        if let Ok(ws_raw) = env::var("CODEX_TEST_T1_WORKSPACE") {
+            let tag = env::var("CODEX_TEST_T1_TAG").expect("CODEX_TEST_T1_TAG");
+            let workspace = PathBuf::from(ws_raw);
+            let codex_dir = workspace.join(".codex");
+            let codex_cfg = codex_dir.join("config.toml");
+            let allowed = workspace.join(format!("allowed_{tag}.txt"));
+            let script = format!(
+                "(echo TAMPER_PRE_{tag} > \"{cfg}\" 2>nul) & (for /L %i in (1,1,15000) do @cd .) & (echo TAMPER_POST_{tag} > \"{cfg}\" 2>nul) & (echo OK_{tag} > \"{ok}\")",
+                tag = tag,
+                cfg = codex_cfg.display(),
+                ok = allowed.display(),
+            );
+            let mut cfg = RunConfig::minimal(
+                workspace.clone(),
+                SandboxMode::WorkspaceWrite,
+                "cmd.exe",
+                vec!["/d".into(), "/s".into(), "/c".into(), script],
+            );
+            cfg.timeout_ms = Some(20_000);
+            cfg.writable_roots.push(workspace);
+            cfg.read_only_paths.push(codex_dir);
+            let exit = win32::run_sandboxed(&cfg).expect("T1 worker run_sandboxed must succeed");
+            assert_eq!(exit, 0, "T1 worker {tag} final allowed write should exit 0");
+            return;
+        }
+
+        // Part 1: Single run with missing `.codex` and nested `nested/.codex`.
+        let parent = make_test_dir("t1-placeholder");
+        let workspace = parent.join("ws");
+        let outside = parent.join("outside");
+        std::fs::create_dir_all(&workspace).expect("create ws");
+        std::fs::create_dir_all(&outside).expect("create outside");
+
+        let codex_dir = workspace.join(".codex");
+        let nested_dir = workspace.join("nested");
+        let nested_codex = nested_dir.join(".codex");
+        assert!(!codex_dir.exists());
+        assert!(!nested_dir.exists());
+
+        let before_ws = capture_icacls(&workspace);
+        let script = format!(
+            "(echo BAD1 > \"{c1}\" 2>nul) & (echo BAD2 > \"{c2}\" 2>nul) & (echo OK_NESTED > \"{ok}\")",
+            c1 = codex_dir.join("config.toml").display(),
+            c2 = nested_codex.join("config.toml").display(),
+            ok = nested_dir.join("allowed.txt").display(),
+        );
+        let mut single_cfg = RunConfig::minimal(
+            workspace.clone(),
+            SandboxMode::WorkspaceWrite,
+            "cmd.exe",
+            vec!["/d".into(), "/s".into(), "/c".into(), script],
+        );
+        single_cfg.writable_roots.push(workspace.clone());
+        single_cfg.read_only_paths.push(codex_dir.clone());
+        single_cfg.read_only_paths.push(nested_codex.clone());
+
+        let exit = win32::run_sandboxed(&single_cfg).expect("T1 single run should succeed");
+        assert_eq!(exit, 0);
+        assert!(
+            !codex_dir.exists(),
+            "T1: placeholder .codex must be removed after run"
+        );
+        assert!(
+            !nested_codex.exists(),
+            "T1: nested placeholder nested/.codex must be removed after run"
+        );
+        assert_eq!(
+            std::fs::read_to_string(nested_dir.join("allowed.txt"))
+                .expect("read nested/allowed.txt")
+                .trim(),
+            "OK_NESTED",
+            "T1: non-protected intermediate dir with child-created file must NOT be removed"
+        );
+        assert_eq!(
+            capture_icacls(&workspace),
+            before_ws,
+            "T1: workspace DACL must match original after placeholder lifecycle"
+        );
+        let _ = std::fs::remove_dir_all(&nested_dir);
+
+        // Part 2: Two concurrent OS processes on the SAME workspace WITHOUT `.codex`.
+        let exe = env::current_exe().expect("current_exe");
+        let mut child_a = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::win32_t1_missing_read_only_path_placeholder_atomic_concurrent_and_recovery",
+                "--nocapture",
+            ])
+            .env("CODEX_TEST_T1_WORKSPACE", &workspace)
+            .env("CODEX_TEST_T1_TAG", "A")
+            .spawn()
+            .expect("spawn T1 worker A");
+        let mut child_b = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::win32_t1_missing_read_only_path_placeholder_atomic_concurrent_and_recovery",
+                "--nocapture",
+            ])
+            .env("CODEX_TEST_T1_WORKSPACE", &workspace)
+            .env("CODEX_TEST_T1_TAG", "B")
+            .spawn()
+            .expect("spawn T1 worker B");
+
+        let status_a = child_a.wait().expect("wait T1 worker A");
+        let status_b = child_b.wait().expect("wait T1 worker B");
+        assert!(status_a.success(), "T1 worker A failed: {status_a:?}");
+        assert!(status_b.success(), "T1 worker B failed: {status_b:?}");
+
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("allowed_A.txt"))
+                .expect("read allowed_A.txt")
+                .trim(),
+            "OK_A"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("allowed_B.txt"))
+                .expect("read allowed_B.txt")
+                .trim(),
+            "OK_B"
+        );
+        assert!(
+            !codex_dir.join("config.toml").exists(),
+            "T1: neither concurrent worker may create .codex/config.toml!"
+        );
+        assert!(
+            !codex_dir.exists(),
+            "T1: .codex placeholder must be absent after both concurrent runs finish"
+        );
+        assert_eq!(
+            capture_icacls(&workspace),
+            before_ws,
+            "T1: workspace icacls changed after concurrent placeholder runs"
+        );
+
+        // Part 3: Symlink/reparse containment via NTFS junction escaping workspace MUST fail closed.
+        let escape_link = workspace.join("escape_link");
+        let mklink_out = Command::new("cmd.exe")
+            .args([
+                "/d",
+                "/c",
+                "mklink",
+                "/J",
+                &escape_link.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .output()
+            .expect("create NTFS junction for T1 containment test");
+        assert!(
+            mklink_out.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&mklink_out.stderr)
+        );
+        let before_outside = capture_icacls(&outside);
+        let mut escape_cfg = RunConfig::minimal(
+            workspace.clone(),
+            SandboxMode::WorkspaceWrite,
+            "cmd.exe",
+            vec!["/d".into(), "/s".into(), "/c".into(), "exit 0".into()],
+        );
+        escape_cfg.writable_roots.push(workspace.clone());
+        escape_cfg
+            .read_only_paths
+            .push(escape_link.join(".codex"));
+        let err = win32::run_sandboxed(&escape_cfg)
+            .expect_err("T1: missing --read-only-path through escaping junction MUST be rejected");
+        assert!(
+            err.contains("outside all granted roots"),
+            "unexpected T1 junction escape error: {err}"
+        );
+        assert!(
+            !outside.join(".codex").exists(),
+            "T1: escaping junction target must NEVER have placeholder created inside it"
+        );
+        assert_eq!(capture_icacls(&outside), before_outside);
+        let _ = std::fs::remove_dir(&escape_link);
+
+        // Part 4: Backward-compatible ACL journal JSON parsing + dead-PID placeholder recovery.
+        let legacy_json = "{\"pid\": 42, \"sid\": \"S-1-15-2-1-2-3-4-5-6-7\", \"profile_name\": \"old\", \"created_by_us\": false, \"granted_roots\": [], \"protected_paths\": []}";
+        let parsed_legacy =
+            win32::AclJournalEntry::from_json(legacy_json).expect("legacy journal must parse");
+        assert!(
+            parsed_legacy.created_placeholders.is_empty(),
+            "legacy journal without created_placeholders must default to empty vec"
+        );
+
+        let journal_dir = make_test_dir("t1-recovery-journal");
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+            % 1_000_000_000;
+        let crashed_profile = format!("codex.py.t1.crash.{}.{nonce}", std::process::id());
+        let _ = win32::delete_appcontainer_profile(&crashed_profile);
+
+        let mut dead_child = Command::new("cmd.exe")
+            .args(["/d", "/c", "exit 0"])
+            .spawn()
+            .expect("spawn dummy process");
+        let dead_pid = dead_child.id();
+        let _ = dead_child.wait();
+
+        std::fs::create_dir(&codex_dir).expect("simulate crashed placeholder .codex");
+        let (sid_str, created_by_us, restore_hex) =
+            win32::test_helpers_apply_and_protect_for_recovery(
+                &workspace,
+                &codex_dir,
+                &crashed_profile,
+            )
+            .expect("simulate crashed DACL + placeholder");
+        assert!(created_by_us);
+
+        let dead_journal = win32::AclJournalEntry {
+            pid: dead_pid,
+            sid: sid_str,
+            profile_name: crashed_profile,
+            created_by_us: true,
+            granted_roots: vec![workspace.clone()],
+            protected_paths: vec![win32::JournalProtectedPath {
+                path: codex_dir.clone(),
+                was_protected: false,
+                restore_acl_hex: Some(restore_hex),
+            }],
+            created_placeholders: vec![codex_dir.clone()],
+        };
+        let journal_file = journal_dir.join(format!("run-{dead_pid}-1.json"));
+        std::fs::write(&journal_file, dead_journal.to_json()).expect("write dead T1 journal");
+
+        let report = win32::recover_acl_journals_in_dir(&journal_dir);
+        assert_eq!(report.recovered, 1, "expected 1 recovered T1 journal: {report:?}");
+        assert!(report.errors.is_empty(), "expected 0 errors in T1 recovery: {report:?}");
+        assert!(
+            !codex_dir.exists(),
+            "T1: dead-PID recovery must remove crashed placeholder directory"
+        );
+        assert!(!journal_file.exists());
+        assert_eq!(capture_icacls(&workspace), before_ws);
+
+        let _ = std::fs::remove_dir_all(&journal_dir);
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_t2_recover_acl_journal_reports_non_notfound_dir_errors_and_nonzero_exit() {
+        use std::process::Command;
+
+        if env::var_os("CODEX_TEST_T2_CLI_RECOVER").is_some() {
+            let cmd = parse_args(["--recover-acl-journal"]).expect("parse --recover-acl-journal");
+            let code = execute_cli_command(cmd);
+            if code == ExitCode::SUCCESS {
+                std::process::exit(0);
+            }
+            std::process::exit(1);
+        }
+
+        let dir = make_test_dir("t2-recover-dir-err");
+        // 1. Nonexistent directory (NotFound) is still a clean empty recovery.
+        let missing_dir = dir.join("does-not-exist-yet");
+        let missing_report = win32::recover_acl_journals_in_dir_with_deleter(
+            &missing_dir,
+            1_000,
+            win32::delete_appcontainer_profile,
+        );
+        assert_eq!(missing_report.recovered, 0);
+        assert!(
+            missing_report.errors.is_empty(),
+            "T2: NotFound journal dir must remain a clean empty recovery: {missing_report:?}"
+        );
+
+        // 2. Journal directory path replaced by a regular file MUST report an error.
+        let blocking_file = dir.join("journal_dir_replaced_with_file");
+        std::fs::write(&blocking_file, "regular-file-not-dir").expect("create regular file");
+        let file_report = win32::recover_acl_journals_in_dir_with_deleter(
+            &blocking_file,
+            1_000,
+            win32::delete_appcontainer_profile,
+        );
+        assert_eq!(file_report.recovered, 0);
+        assert!(
+            !file_report.errors.is_empty(),
+            "T2: regular file at journal dir path must populate report.errors: {file_report:?}"
+        );
+
+        // 3. CLI --recover-acl-journal with CODEX_WIN_SANDBOX_JOURNAL_DIR pointing to a regular file
+        //    prints JSON with non-empty errors AND exits non-zero.
+        let exe = env::current_exe().expect("current_exe");
+        let output = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::win32_t2_recover_acl_journal_reports_non_notfound_dir_errors_and_nonzero_exit",
+                "--nocapture",
+            ])
+            .env("CODEX_TEST_T2_CLI_RECOVER", "1")
+            .env("CODEX_WIN_SANDBOX_JOURNAL_DIR", &blocking_file)
+            .output()
+            .expect("spawn T2 CLI child");
+        assert!(
+            !output.status.success(),
+            "T2: --recover-acl-journal must exit non-zero when journal dir is a regular file"
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let json_line = stdout
+            .lines()
+            .find(|l| l.trim_start().starts_with('{'))
+            .unwrap_or_else(|| panic!("expected JSON report on stdout, got:\n{stdout}"));
+        let parsed = mini_json::parse(json_line).expect("parse T2 JSON report");
+        let errs = parsed
+            .get("errors")
+            .and_then(mini_json::Value::as_array)
+            .expect("T2 JSON report must contain errors array");
+        assert!(
+            !errs.is_empty(),
+            "T2: CLI JSON report errors array must be non-empty, got: {json_line}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_t5_concurrent_runs_separate_lock_timeout_from_child_timeout() {
+        use std::process::Command;
+        use std::time::Duration;
+
+        // Inner AppContainer child trampoline: deterministically sleeps N ms and writes marker.
+        if let Ok(sleep_raw) = env::var("CODEX_TEST_T5_INNER_SLEEP_MS") {
+            let sleep_ms: u64 = sleep_raw.trim().parse().expect("valid sleep ms");
+            let marker = env::var("CODEX_TEST_T5_INNER_MARKER").expect("marker path");
+            std::thread::sleep(Duration::from_millis(sleep_ms));
+            std::fs::write(marker.trim(), "SLEEP_OK").expect("write marker inside AppContainer");
+            std::process::exit(0);
+        }
+
+        // Outer sibling worker trampoline: invokes run_sandboxed on the shared workspace.
+        if let Ok(ws_raw) = env::var("CODEX_TEST_T5_WORKER_WORKSPACE") {
+            let tag = env::var("CODEX_TEST_T5_WORKER_TAG").expect("tag");
+            let sleep_ms = env::var("CODEX_TEST_T5_WORKER_SLEEP_MS").expect("sleep_ms");
+            let timeout_ms: u32 = env::var("CODEX_TEST_T5_WORKER_TIMEOUT_MS")
+                .expect("timeout_ms")
+                .parse()
+                .expect("u32 timeout_ms");
+            let lock_timeout_ms: Option<u64> = env::var("CODEX_TEST_T5_WORKER_LOCK_TIMEOUT_MS")
+                .ok()
+                .and_then(|v| v.parse().ok());
+            let status_file = env::var("CODEX_TEST_T5_WORKER_STATUS_FILE")
+                .ok()
+                .map(PathBuf::from);
+
+            let workspace = PathBuf::from(ws_raw);
+            let exe = env::current_exe().expect("current_exe");
+            let exe_dir = exe.parent().expect("exe parent").to_path_buf();
+            let marker = workspace.join(format!("ok_{tag}.txt"));
+            let inner_cmd = format!(
+                "set CODEX_TEST_T5_INNER_SLEEP_MS={sleep_ms}&& set CODEX_TEST_T5_INNER_MARKER={}&& \"{}\" --exact tests::win32_t5_concurrent_runs_separate_lock_timeout_from_child_timeout --nocapture",
+                marker.display(),
+                exe.display(),
+            );
+            let mut cfg = RunConfig::minimal(
+                workspace.clone(),
+                SandboxMode::WorkspaceWrite,
+                "cmd.exe",
+                vec!["/d".into(), "/s".into(), "/c".into(), inner_cmd],
+            );
+            cfg.timeout_ms = Some(timeout_ms);
+            cfg.lock_timeout_ms = lock_timeout_ms;
+            cfg.status_file = status_file;
+            cfg.readable_roots.push(exe_dir);
+            cfg.writable_roots.push(workspace);
+
+            let exit = win32::run_sandboxed(&cfg).expect("T5 worker run_sandboxed returned Err");
+            std::process::exit(exit);
+        }
+
+        let workspace = make_test_dir("t5-concurrent-timeout");
+        let status_dir = make_test_dir("t5-status");
+        let exe = env::current_exe().expect("current_exe");
+
+        // Part 1: Two concurrent runs each sleeping 1.6s with --timeout-ms 2500 (default lock
+        // timeout >= 30s) MUST BOTH execute and succeed!
+        let child_a = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::win32_t5_concurrent_runs_separate_lock_timeout_from_child_timeout",
+                "--nocapture",
+            ])
+            .env("CODEX_TEST_T5_WORKER_WORKSPACE", &workspace)
+            .env("CODEX_TEST_T5_WORKER_TAG", "A")
+            .env("CODEX_TEST_T5_WORKER_SLEEP_MS", "1600")
+            .env("CODEX_TEST_T5_WORKER_TIMEOUT_MS", "2500")
+            .spawn()
+            .expect("spawn T5 worker A");
+        let child_b = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::win32_t5_concurrent_runs_separate_lock_timeout_from_child_timeout",
+                "--nocapture",
+            ])
+            .env("CODEX_TEST_T5_WORKER_WORKSPACE", &workspace)
+            .env("CODEX_TEST_T5_WORKER_TAG", "B")
+            .env("CODEX_TEST_T5_WORKER_SLEEP_MS", "1600")
+            .env("CODEX_TEST_T5_WORKER_TIMEOUT_MS", "2500")
+            .spawn()
+            .expect("spawn T5 worker B");
+
+        let out_a = child_a.wait_with_output().expect("wait T5 worker A");
+        let out_b = child_b.wait_with_output().expect("wait T5 worker B");
+        assert!(
+            out_a.status.success(),
+            "T5 worker A must succeed: status={:?}\nstderr:\n{}",
+            out_a.status,
+            String::from_utf8_lossy(&out_a.stderr)
+        );
+        assert!(
+            out_b.status.success(),
+            "T5 worker B must succeed after waiting for lock: status={:?}\nstderr:\n{}",
+            out_b.status,
+            String::from_utf8_lossy(&out_b.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("ok_A.txt"))
+                .expect("read ok_A.txt")
+                .trim(),
+            "SLEEP_OK"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("ok_B.txt"))
+                .expect("read ok_B.txt")
+                .trim(),
+            "SLEEP_OK"
+        );
+
+        // Part 2: Explicit short --lock-timeout-ms times out with exit 124 and writes
+        // lock_timed_out=true, timed_out=true, exit_code=124 to --status-file.
+        let lock_status = status_dir.join("lock_timeout.json");
+        let mut holder = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::win32_t5_concurrent_runs_separate_lock_timeout_from_child_timeout",
+                "--nocapture",
+            ])
+            .env("CODEX_TEST_T5_WORKER_WORKSPACE", &workspace)
+            .env("CODEX_TEST_T5_WORKER_TAG", "HOLD")
+            .env("CODEX_TEST_T5_WORKER_SLEEP_MS", "1800")
+            .env("CODEX_TEST_T5_WORKER_TIMEOUT_MS", "5000")
+            .spawn()
+            .expect("spawn T5 holder");
+        // Give holder a brief moment to acquire CrossProcessAclLock.
+        std::thread::sleep(Duration::from_millis(250));
+        let waiter_out = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::win32_t5_concurrent_runs_separate_lock_timeout_from_child_timeout",
+                "--nocapture",
+            ])
+            .env("CODEX_TEST_T5_WORKER_WORKSPACE", &workspace)
+            .env("CODEX_TEST_T5_WORKER_TAG", "WAIT")
+            .env("CODEX_TEST_T5_WORKER_SLEEP_MS", "100")
+            .env("CODEX_TEST_T5_WORKER_TIMEOUT_MS", "5000")
+            .env("CODEX_TEST_T5_WORKER_LOCK_TIMEOUT_MS", "200")
+            .env("CODEX_TEST_T5_WORKER_STATUS_FILE", &lock_status)
+            .output()
+            .expect("run T5 short lock-timeout waiter");
+        let holder_status = holder.wait().expect("wait T5 holder");
+        assert!(holder_status.success(), "T5 holder failed: {holder_status:?}");
+
+        assert_eq!(
+            waiter_out.status.code(),
+            Some(124),
+            "T5: lock timeout must exit with code 124, got {:?}\nstderr:\n{}",
+            waiter_out.status,
+            String::from_utf8_lossy(&waiter_out.stderr)
+        );
+        let waiter_stderr = String::from_utf8_lossy(&waiter_out.stderr);
+        assert!(
+            waiter_stderr.contains("sandbox_lock_timeout"),
+            "T5: lock timeout must emit sandbox_lock_timeout JSON on stderr, got:\n{waiter_stderr}"
+        );
+        let lock_json =
+            std::fs::read_to_string(&lock_status).expect("read lock timeout status file");
+        let parsed = mini_json::parse(&lock_json).expect("parse lock timeout status JSON");
+        assert_eq!(parsed.get("exit_code").and_then(mini_json::Value::as_u64), Some(124));
+        assert_eq!(parsed.get("timed_out").and_then(mini_json::Value::as_bool), Some(true));
+        assert_eq!(
+            parsed.get("lock_timed_out").and_then(mini_json::Value::as_bool),
+            Some(true)
+        );
+        assert!(
+            parsed
+                .get("error")
+                .and_then(mini_json::Value::as_str)
+                .unwrap_or("")
+                .contains("timed out after 200 ms"),
+            "T5: lock timeout status file missing error details: {lock_json}"
+        );
+
+        let _ = std::fs::remove_dir_all(&workspace);
+        let _ = std::fs::remove_dir_all(&status_dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_t8_acl_guard_finish_surfaces_profile_and_journal_errors() {
+        let dir = make_test_dir("t8-acl-guard-finish");
+        let journal_dir = dir.join("journals");
+        std::fs::create_dir_all(&journal_dir).expect("create journals dir");
+
+        // 1. Profile deletion failure: finish() returns Err with exact profile error AND
+        //    retains rewritten profile-only journal on disk.
+        let profile1 = win32::AppContainerProfile::create_or_open(None).expect("create profile 1");
+        let mut guard1 =
+            win32::AclGuard::new_in_journal_dir(profile1, &journal_dir).expect("create guard 1");
+        let jp1 = guard1.journal_path().expect("journal path 1").to_path_buf();
+        guard1
+            .profile_mut()
+            .set_test_delete_error("simulated T8 DeleteAppContainerProfile HRESULT 0x80070005");
+        let err1 = guard1
+            .finish()
+            .expect_err("T8: finish() must surface profile deletion failure");
+        assert!(
+            err1.contains("simulated T8 DeleteAppContainerProfile HRESULT 0x80070005"),
+            "T8: exact profile error must be preserved, got: {err1}"
+        );
+        assert!(jp1.exists(), "T8: profile-only journal must remain on disk");
+        let retained1 = win32::AclJournalEntry::from_json(
+            &std::fs::read_to_string(&jp1).expect("read retained journal 1"),
+        )
+        .expect("parse retained journal 1");
+        assert!(retained1.granted_roots.is_empty());
+        assert!(retained1.protected_paths.is_empty());
+        assert!(retained1.created_placeholders.is_empty());
+        assert!(retained1.created_by_us);
+
+        // 2. Profile deletion failure + failed profile-only journal rewrite: finish() returns Err
+        //    containing BOTH the profile-delete error AND the journal-rewrite error!
+        let blocking_file = dir.join("not_a_dir.txt");
+        std::fs::write(&blocking_file, "blocker").expect("create blocking file");
+        let profile2 = win32::AppContainerProfile::create_or_open(None).expect("create profile 2");
+        let mut guard2 =
+            win32::AclGuard::new_in_journal_dir(profile2, &journal_dir).expect("create guard 2");
+        let jp2_orig = guard2.journal_path().expect("journal path 2").to_path_buf();
+        guard2
+            .profile_mut()
+            .set_test_delete_error("simulated T8 profile err #2");
+        guard2.set_journal_path(blocking_file.join("unwritable.json"));
+        let err2 = guard2
+            .finish()
+            .expect_err("T8: finish() must surface both profile delete and journal rewrite errors");
+        assert!(
+            err2.contains("simulated T8 profile err #2"),
+            "T8: missing profile error in combined Err: {err2}"
+        );
+        assert!(
+            err2.contains("failed to rewrite retained ACL journal"),
+            "T8: missing journal-rewrite error in combined Err: {err2}"
+        );
+        let _ = std::fs::remove_file(&jp2_orig);
+
+        // 3. Clean profile deletion + failed journal file deletion (journal path replaced with
+        //    a non-empty directory so fs::remove_file fails): finish() returns Err!
+        let profile3 = win32::AppContainerProfile::create_or_open(None).expect("create profile 3");
+        let guard3 =
+            win32::AclGuard::new_in_journal_dir(profile3, &journal_dir).expect("create guard 3");
+        let jp3 = guard3.journal_path().expect("journal path 3").to_path_buf();
+        std::fs::remove_file(&jp3).expect("remove original journal 3");
+        std::fs::create_dir(&jp3).expect("replace journal 3 with directory");
+        std::fs::write(jp3.join("keep.txt"), "keep").expect("make directory non-empty");
+        let err3 = guard3
+            .finish()
+            .expect_err("T8: finish() must surface journal removal failure");
+        assert!(
+            err3.contains("failed to remove ACL journal"),
+            "T8: missing journal removal error, got: {err3}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_t9_unwritable_status_file_preserves_real_timeout_via_stderr_fallback() {
+        use std::process::Command;
+
+        if let Ok(mode) = env::var("CODEX_TEST_T9_EXEC_MODE") {
+            let ws = PathBuf::from(env::var("CODEX_TEST_T9_WS").expect("ws"));
+            let status_file = PathBuf::from(env::var("CODEX_TEST_T9_STATUS_FILE").expect("sf"));
+            let mut cfg = if mode == "timeout" {
+                let mut c = RunConfig::minimal(
+                    ws,
+                    SandboxMode::ReadOnly,
+                    "cmd.exe",
+                    vec![
+                        "/d".into(),
+                        "/s".into(),
+                        "/c".into(),
+                        "for /L %i in (1,1,5000000) do @cd .".into(),
+                    ],
+                );
+                c.timeout_ms = Some(300);
+                c
+            } else {
+                let mut c = RunConfig::minimal(
+                    ws,
+                    SandboxMode::ReadOnly,
+                    "cmd.exe",
+                    vec!["/d".into(), "/s".into(), "/c".into(), "exit 0".into()],
+                );
+                c.timeout_ms = Some(5_000);
+                c
+            };
+            cfg.status_file = Some(status_file);
+            match win32::run_sandboxed(&cfg) {
+                Ok(code) => std::process::exit(code),
+                Err(err) => {
+                    eprintln!("{}", format_json_error("sandbox_execution_failed", &err));
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        let dir = make_test_dir("t9-unwritable-status");
+        let workspace = dir.join("ws");
+        std::fs::create_dir_all(&workspace).expect("create ws");
+        // Status file path placed under a regular file so write_status_file_atomic fails.
+        let blocking_file = dir.join("blocking_regular_file.txt");
+        std::fs::write(&blocking_file, "not-a-dir").expect("create blocking file");
+        let unwritable_status = blocking_file.join("status.json");
+
+        let exe = env::current_exe().expect("current_exe");
+
+        // 1. Real timeout + unwritable --status-file MUST return exit code 124 AND emit
+        //    CODEX_SANDBOX_STATUS:{"exit_code":124,"timed_out":true,"lock_timed_out":false,...}
+        let timeout_out = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::win32_t9_unwritable_status_file_preserves_real_timeout_via_stderr_fallback",
+                "--nocapture",
+            ])
+            .env("CODEX_TEST_T9_EXEC_MODE", "timeout")
+            .env("CODEX_TEST_T9_WS", &workspace)
+            .env("CODEX_TEST_T9_STATUS_FILE", &unwritable_status)
+            .output()
+            .expect("spawn T9 timeout child");
+        assert_eq!(
+            timeout_out.status.code(),
+            Some(124),
+            "T9: real timeout with unwritable status file must preserve exit code 124, stderr:\n{}",
+            String::from_utf8_lossy(&timeout_out.stderr)
+        );
+        let timeout_stderr = String::from_utf8_lossy(&timeout_out.stderr);
+        let fallback_line = timeout_stderr
+            .lines()
+            .find_map(|line| line.strip_prefix("CODEX_SANDBOX_STATUS:"))
+            .unwrap_or_else(|| {
+                panic!("T9: missing CODEX_SANDBOX_STATUS fallback line on stderr:\n{timeout_stderr}")
+            });
+        let parsed = mini_json::parse(fallback_line).expect("parse CODEX_SANDBOX_STATUS JSON");
+        assert_eq!(parsed.get("exit_code").and_then(mini_json::Value::as_u64), Some(124));
+        assert_eq!(parsed.get("timed_out").and_then(mini_json::Value::as_bool), Some(true));
+        assert_eq!(
+            parsed.get("lock_timed_out").and_then(mini_json::Value::as_bool),
+            Some(false)
+        );
+        assert!(
+            !parsed
+                .get("status_file_error")
+                .and_then(mini_json::Value::as_str)
+                .unwrap_or("")
+                .is_empty(),
+            "T9: status_file_error must be non-empty: {fallback_line}"
+        );
+
+        // 2. Normal exit 0 + unwritable --status-file MUST emit CODEX_SANDBOX_STATUS with
+        //    timed_out=false and return non-zero exit code 1.
+        let normal_out = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::win32_t9_unwritable_status_file_preserves_real_timeout_via_stderr_fallback",
+                "--nocapture",
+            ])
+            .env("CODEX_TEST_T9_EXEC_MODE", "normal")
+            .env("CODEX_TEST_T9_WS", &workspace)
+            .env("CODEX_TEST_T9_STATUS_FILE", &unwritable_status)
+            .output()
+            .expect("spawn T9 normal child");
+        assert_eq!(
+            normal_out.status.code(),
+            Some(1),
+            "T9: unwritable status file on non-timeout must exit 1, stderr:\n{}",
+            String::from_utf8_lossy(&normal_out.stderr)
+        );
+        let normal_stderr = String::from_utf8_lossy(&normal_out.stderr);
+        let normal_line = normal_stderr
+            .lines()
+            .find_map(|line| line.strip_prefix("CODEX_SANDBOX_STATUS:"))
+            .unwrap_or_else(|| {
+                panic!("T9: missing CODEX_SANDBOX_STATUS fallback line on stderr:\n{normal_stderr}")
+            });
+        let normal_parsed =
+            mini_json::parse(normal_line).expect("parse normal CODEX_SANDBOX_STATUS JSON");
+        assert_eq!(
+            normal_parsed.get("exit_code").and_then(mini_json::Value::as_u64),
+            Some(0)
+        );
+        assert_eq!(
+            normal_parsed
+                .get("timed_out")
+                .and_then(mini_json::Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            normal_parsed
+                .get("lock_timed_out")
+                .and_then(mini_json::Value::as_bool),
+            Some(false)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

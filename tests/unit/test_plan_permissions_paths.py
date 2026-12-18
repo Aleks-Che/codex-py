@@ -792,3 +792,236 @@ async def test_r6_inherited_rw_root_downgraded_to_ro_on_child_profile_and_enforc
     assert not any(
         os.path.normcase(w) == os.path.normcase(canon_ext) for w in global_resolved.writable_roots
     )
+
+
+# ---------------------------------------------------------------------------
+# Third review regression tests: T4 (Nested RO overrides over inherited RW)
+# ---------------------------------------------------------------------------
+
+
+async def test_t4_nested_ro_override_over_inherited_rw_enforced_by_tools_and_profile(
+    tmp_path: Path,
+) -> None:
+    """T4: Nested RO grant in child profile overrides inherited RW ancestor across tools."""
+    home = tmp_path / "home"
+    home.mkdir()
+    config_path = home / "config.toml"
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+
+    external = tmp_path / "ExternalRoot"
+    nested = external / "NestedRO"
+    nested.mkdir(parents=True)
+    nested_existing = nested / "existing.txt"
+    nested_existing.write_text("original nested\n", encoding="utf-8")
+
+    canon_ext = str(external.resolve())
+    canon_nested = str(nested.resolve())
+    escaped_ext = canon_ext.replace("\\", "\\\\")
+    config_path.write_text(
+        "\n".join(
+            [
+                "[permissions.parent]",
+                'name = "parent"',
+                'extends = ":workspace"',
+                f'writable_roots = ["{escaped_ext}"]',
+                "",
+                "[permissions.mid]",
+                'name = "mid"',
+                'extends = "parent"',
+                "",
+                "[permissions.child]",
+                'name = "child"',
+                'extends = "mid"',
+                "",
+                "[permissions.grandchild]",
+                'name = "grandchild"',
+                'extends = "child"',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Grant RO on external/nested on child (swapped case on Windows to test case normalization).
+    nested_input = canon_nested.swapcase() if sys.platform == "win32" else canon_nested
+    updated_cfg, _ = grant_permission_path(
+        nested_input,
+        access="ro",
+        profile="child",
+        config_path=config_path,
+    )
+
+    # Resolved child profile keeps external writable, external/nested readable,
+    # AND propagates canonical external/nested into read_only_paths for OS sandboxes + PathGuard.
+    child_resolved = resolve_permission_profile(
+        updated_cfg,
+        workspace_root=workspace,
+        name="child",
+    )
+    assert any(
+        os.path.normcase(w) == os.path.normcase(canon_ext) for w in child_resolved.writable_roots
+    )
+    assert any(
+        os.path.normcase(r) == os.path.normcase(canon_nested) for r in child_resolved.readable_roots
+    )
+    assert any(
+        os.path.normcase(p) == os.path.normcase(canon_nested)
+        for p in child_resolved.read_only_paths
+    )
+
+    # Tool-level checks on child profile:
+    child_cfg = updated_cfg.model_copy(update={"default_permissions": "child"}, deep=True)
+
+    # ReadFileTool succeeds on nested RO file.
+    read_res = await ReadFileTool(config=child_cfg).execute(
+        {"path": str(nested_existing)},
+        cwd=workspace,
+    )
+    assert read_res.is_error is False
+    assert "original nested" in read_res.output
+
+    # WriteFileTool is BLOCKED on external/nested/should_be_blocked.txt (even with swapped case).
+    blocked_path = nested / "should_be_blocked.txt"
+    blocked_input = str(blocked_path).swapcase() if sys.platform == "win32" else str(blocked_path)
+    write_blocked = await WriteFileTool(config=child_cfg).execute(
+        {"path": blocked_input, "content": "forbidden\n"},
+        cwd=workspace,
+    )
+    assert write_blocked.is_error is True
+    assert not blocked_path.exists()
+
+    # ApplyPatchTool is BLOCKED on external/nested/existing.txt.
+    patch_blocked = await ApplyPatchTool(config=child_cfg).execute(
+        {"path": str(nested_existing), "old_text": "original", "new_text": "tampered"},
+        cwd=workspace,
+    )
+    assert patch_blocked.is_error is True
+    assert nested_existing.read_text(encoding="utf-8") == "original nested\n"
+
+    # WriteFileTool STILL SUCCEEDS on external/ok.txt (sibling outside nested RO).
+    ok_path = external / "ok.txt"
+    write_ok = await WriteFileTool(config=child_cfg).execute(
+        {"path": str(ok_path), "content": "allowed\n"},
+        cwd=workspace,
+    )
+    assert write_ok.is_error is False
+    assert ok_path.read_text(encoding="utf-8") == "allowed\n"
+
+    # Direct PathGuard enforcement works BOTH via read_only_paths AND via nested readable_roots.
+    guard_with_ro = PathGuard(
+        workspace,
+        read_only_paths=child_resolved.read_only_paths,
+        writable_roots=child_resolved.writable_roots,
+        readable_roots=child_resolved.readable_roots,
+    )
+    with pytest.raises(PathSecurityError):
+        guard_with_ro.resolve_checked(blocked_path, write=True)
+    assert guard_with_ro.resolve_checked(nested_existing, write=False) == nested_existing.resolve()
+    assert guard_with_ro.resolve_checked(ok_path, write=True) == ok_path.resolve()
+
+    guard_roots_only = PathGuard(
+        workspace,
+        writable_roots=child_resolved.writable_roots,
+        readable_roots=child_resolved.readable_roots,
+    )
+    with pytest.raises(PathSecurityError):
+        guard_roots_only.resolve_checked(blocked_path, write=True)
+
+    # Deeper child explicitly re-granting RW on external/nested overrides child's RO override.
+    reupgraded_cfg, _ = grant_permission_path(
+        nested_input,
+        access="rw",
+        profile="grandchild",
+        config_path=config_path,
+    )
+    grandchild_resolved = resolve_permission_profile(
+        reupgraded_cfg,
+        workspace_root=workspace,
+        name="grandchild",
+    )
+    assert not any(
+        os.path.normcase(p) == os.path.normcase(canon_nested)
+        for p in grandchild_resolved.read_only_paths
+    )
+    grandchild_cfg = reupgraded_cfg.model_copy(
+        update={"default_permissions": "grandchild"},
+        deep=True,
+    )
+    grandchild_write = await WriteFileTool(config=grandchild_cfg).execute(
+        {"path": str(nested / "grandchild_ok.txt"), "content": "re-upgraded\n"},
+        cwd=workspace,
+    )
+    assert grandchild_write.is_error is False
+    assert (nested / "grandchild_ok.txt").read_text(encoding="utf-8") == "re-upgraded\n"
+
+
+async def test_t4_global_extra_ro_nested_under_profile_rw_blocks_writes_and_allows_reads(
+    tmp_path: Path,
+) -> None:
+    """T4: Global sandbox_extra_readable_roots nested inside profile RW root blocks writes."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    external = tmp_path / "SharedRW"
+    nested = external / "LockedSubdir"
+    nested.mkdir(parents=True)
+    nested_doc = nested / "readme.txt"
+    nested_doc.write_text("readonly doc\n", encoding="utf-8")
+
+    canon_ext = str(external.resolve())
+    canon_nested = str(nested.resolve())
+    cfg = CodexConfig(
+        default_permissions="dev",
+        sandbox_extra_readable_roots=[canon_nested],
+        permissions={
+            "dev": PermissionProfile(
+                name="dev",
+                extends=":workspace",
+                writable_roots=[canon_ext],
+            )
+        },
+    )
+
+    resolved = resolve_permission_profile(cfg, workspace_root=workspace)
+    assert any(os.path.normcase(w) == os.path.normcase(canon_ext) for w in resolved.writable_roots)
+    assert any(
+        os.path.normcase(r) == os.path.normcase(canon_nested) for r in resolved.readable_roots
+    )
+    assert any(
+        os.path.normcase(p) == os.path.normcase(canon_nested) for p in resolved.read_only_paths
+    )
+
+    # ReadFileTool succeeds on nested file.
+    read_res = await ReadFileTool(config=cfg).execute({"path": str(nested_doc)}, cwd=workspace)
+    assert read_res.is_error is False
+    assert "readonly doc" in read_res.output
+
+    # WriteFileTool blocked inside nested RO subtree, allowed in parent RW root.
+    blocked_file = nested / "blocked.txt"
+    write_blocked = await WriteFileTool(config=cfg).execute(
+        {"path": str(blocked_file), "content": "nope\n"},
+        cwd=workspace,
+    )
+    assert write_blocked.is_error is True
+    assert not blocked_file.exists()
+
+    allowed_file = external / "allowed.txt"
+    write_allowed = await WriteFileTool(config=cfg).execute(
+        {"path": str(allowed_file), "content": "yes\n"},
+        cwd=workspace,
+    )
+    assert write_allowed.is_error is False
+    assert allowed_file.read_text(encoding="utf-8") == "yes\n"
+
+    # Conversely, granting RO on an ANCESTOR of workspace (e.g. tmp_path) must NOT block
+    # writes inside the more-specific workspace root!
+    ancestor_ro_cfg = CodexConfig(
+        default_permissions=":workspace",
+        sandbox_extra_readable_roots=[str(tmp_path.resolve())],
+    )
+    ws_write = await WriteFileTool(config=ancestor_ro_cfg).execute(
+        {"path": str(workspace / "in_ws.txt"), "content": "ws ok\n"},
+        cwd=workspace,
+    )
+    assert ws_write.is_error is False
+    assert (workspace / "in_ws.txt").read_text(encoding="utf-8") == "ws ok\n"

@@ -34,7 +34,6 @@ from codex_protocol import (
     RpcNotification,
     RpcRequest,
     RpcResponse,
-    SandboxMode,
     ServerCapabilities,
     ServerRequestResolvedEvent,
     ThreadArchiveParams,
@@ -1043,14 +1042,11 @@ class CodexAppServer:
 
     @staticmethod
     def _serialize_config_for_rpc(cfg: CodexConfig) -> dict[str, Any]:
-        from codex_core.permissions import is_sandbox_mode_compatible_with_default_permissions
-
         dumped = cfg.model_dump(mode="json")
         if (
             cfg.default_permissions is not None
             and cfg.default_permissions.strip()
             and "sandbox_mode" not in cfg.model_fields_set
-            and not is_sandbox_mode_compatible_with_default_permissions(cfg)
         ):
             dumped.pop("sandbox_mode", None)
         return dumped
@@ -1059,44 +1055,9 @@ class CodexAppServer:
         return {"config": self._serialize_config_for_rpc(self.engine.config)}
 
     async def _handle_config_update(self, params: dict[str, Any]) -> dict[str, Any]:
-        from codex_core.permissions import (
-            is_sandbox_mode_compatible_with_default_permissions,
-            validate_permission_config,
-        )
+        from codex_core.permissions import validate_permission_config
 
-        raw_input = params.get("config", params)
-        if isinstance(raw_input, dict):
-            raw_cfg: Any = dict(raw_input)
-            default_perms = raw_cfg.get("default_permissions")
-            if (
-                isinstance(default_perms, str)
-                and default_perms.strip()
-                and "sandbox_mode" in raw_cfg
-            ):
-                incoming_mode = raw_cfg["sandbox_mode"]
-                incoming_mode_val = (
-                    incoming_mode.value
-                    if isinstance(incoming_mode, SandboxMode)
-                    else str(incoming_mode)
-                )
-                current_cfg = self.engine.config
-                if incoming_mode_val == SandboxMode.WORKSPACE_WRITE.value:
-                    should_strip = "sandbox_mode" not in current_cfg.model_fields_set
-                    if not should_strip and incoming_mode_val == current_cfg.sandbox_mode.value:
-                        try:
-                            probe_cfg = CodexConfig.model_validate(raw_cfg)
-                        except ValidationError:
-                            probe_cfg = None
-                        if (
-                            probe_cfg is not None
-                            and not is_sandbox_mode_compatible_with_default_permissions(probe_cfg)
-                        ):
-                            should_strip = True
-                    if should_strip:
-                        raw_cfg.pop("sandbox_mode", None)
-        else:
-            raw_cfg = raw_input
-
+        raw_cfg = params.get("config", params)
         new_cfg = CodexConfig.model_validate(raw_cfg)
         try:
             validate_permission_config(new_cfg)

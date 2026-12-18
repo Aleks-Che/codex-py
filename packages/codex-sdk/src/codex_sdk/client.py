@@ -522,10 +522,17 @@ class AsyncCodex:
         *,
         persist: bool = False,
     ) -> CodexConfig:
+        dumped = config.model_dump(mode="json")
+        if (
+            config.default_permissions is not None
+            and config.default_permissions.strip()
+            and "sandbox_mode" not in config.model_fields_set
+        ):
+            dumped.pop("sandbox_mode", None)
         raw = await self.request(
             "config/update",
             {
-                "config": config.model_dump(mode="json"),
+                "config": dumped,
                 "persist": persist,
             },
         )

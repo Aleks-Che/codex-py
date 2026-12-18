@@ -102,6 +102,24 @@ class PathGuard:
         self._workspace_root = Path(os.path.realpath(workspace_root))
         self._root_norm = _norm_for_containment(self._workspace_root)
         self._read_only_paths = tuple(read_only_paths)
+        relative_ro: list[str] = []
+        absolute_ro: list[tuple[str, str]] = []
+        seen_abs_ro: set[str] = set()
+        for raw_ro in read_only_paths:
+            cleaned = str(raw_ro).strip()
+            if not cleaned or _is_unc_path(cleaned):
+                continue
+            ro_path = Path(cleaned).expanduser()
+            if ro_path.is_absolute():
+                canonical_ro = Path(os.path.realpath(ro_path))
+                ro_norm = _norm_for_containment(canonical_ro)
+                if ro_norm not in seen_abs_ro:
+                    seen_abs_ro.add(ro_norm)
+                    absolute_ro.append((cleaned, ro_norm))
+            else:
+                relative_ro.append(cleaned)
+        self._relative_read_only_paths = tuple(relative_ro)
+        self._absolute_read_only_paths = tuple(absolute_ro)
         self._denied_globs = tuple(denied_globs)
 
         allow_all_writes = False
@@ -206,20 +224,28 @@ class PathGuard:
         in_workspace = _is_within_root(self._root_norm, target_norm)
 
         matched_writable_root: Path | None = None
+        matched_writable_norm: str | None = None
         for root_path, root_norm in zip(
             self._writable_roots, self._writable_root_norms, strict=True
         ):
-            if _is_within_root(root_norm, target_norm):
+            if _is_within_root(root_norm, target_norm) and (
+                matched_writable_root is None
+                or len(root_path.parts) > len(matched_writable_root.parts)
+            ):
                 matched_writable_root = root_path
-                break
+                matched_writable_norm = root_norm
 
         matched_readable_root: Path | None = None
+        matched_readable_norm: str | None = None
         for root_path, root_norm in zip(
             self._readable_roots, self._readable_root_norms, strict=True
         ):
-            if _is_within_root(root_norm, target_norm):
+            if _is_within_root(root_norm, target_norm) and (
+                matched_readable_root is None
+                or len(root_path.parts) > len(matched_readable_root.parts)
+            ):
                 matched_readable_root = root_path
-                break
+                matched_readable_norm = root_norm
 
         base_root: Path | None
         if write:
@@ -232,6 +258,21 @@ class PathGuard:
                 if matched_writable_root is None:
                     raise PathSecurityError(
                         f"Writing to '{raw_str}' is not permitted outside allowed writable roots."
+                    )
+            if matched_readable_norm is not None:
+                is_narrower_ro = matched_writable_norm is None or (
+                    matched_readable_norm != matched_writable_norm
+                    and _is_within_root(matched_writable_norm, matched_readable_norm)
+                )
+                if is_narrower_ro:
+                    raise PathSecurityError(
+                        f"Writing to '{raw_str}' is not permitted inside read-only root "
+                        f"'{matched_readable_root}'."
+                    )
+            for protected_raw, protected_norm in self._absolute_read_only_paths:
+                if _is_within_root(protected_norm, target_norm):
+                    raise PathSecurityError(
+                        f"Writing to protected path '{raw_str}' ({protected_raw}) is not permitted."
                     )
             base_root = (
                 self._workspace_root
@@ -276,7 +317,7 @@ class PathGuard:
                 )
 
             if write:
-                for protected in self._read_only_paths:
+                for protected in self._relative_read_only_paths:
                     if _matches_protected_prefix(relative, protected):
                         raise PathSecurityError(
                             f"Writing to protected path '{raw_str}' ({protected}) is not permitted."
