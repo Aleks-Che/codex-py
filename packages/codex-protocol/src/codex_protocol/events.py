@@ -29,6 +29,13 @@ class ThreadStartedEvent(BaseEvent):
     thread: Thread
 
 
+class ThreadMetadataUpdatedEvent(BaseEvent):
+    """Durable snapshot of updated thread metadata."""
+
+    type: Literal["thread.metadataUpdated"] = "thread.metadataUpdated"
+    thread: Thread
+
+
 class TurnStartedEvent(BaseEvent):
     type: Literal["turn.started"] = "turn.started"
     thread_id: str
@@ -140,6 +147,7 @@ class ErrorEvent(BaseEvent):
 
 ProtocolEvent = Annotated[
     ThreadStartedEvent
+    | ThreadMetadataUpdatedEvent
     | TurnStartedEvent
     | TurnCompletedEvent
     | TurnFailedEvent

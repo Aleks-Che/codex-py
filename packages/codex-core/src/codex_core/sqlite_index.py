@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import os
+import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import aiosqlite
 
+from codex_core.memories import redact_text
 from codex_core.paths import get_state_db_path
-from codex_core.rollout import JsonlRolloutStore
+from codex_core.rollout import JsonlRolloutStore, reconstruct_thread_from_events
 from codex_protocol import (
     AgentMessageItem,
     CollabToolCallItem,
@@ -27,15 +31,29 @@ from codex_protocol import (
     MentionInput,
     PlanItem,
     ProtocolEvent,
+    ReasoningEffort,
     ReasoningItem,
     SkillInput,
     TextInput,
     Thread,
-    ThreadStartedEvent,
     TurnCompletedEvent,
     UserMessageItem,
     WebSearchItem,
 )
+
+_THREAD_SELECT_COLUMNS = (
+    "id, title, cwd, model, provider, parent_thread_id, "
+    "last_seq, archived, created_at, updated_at, subagent_role, "
+    "reasoning_effort, worktree_path"
+)
+
+
+def _chmod_restrictive(path: Path, mode: int) -> None:
+    """Apply restrictive POSIX permissions to ``path`` (best-effort; no-op on Windows)."""
+    if sys.platform == "win32":
+        return
+    with contextlib.suppress(OSError):
+        os.chmod(path, mode)
 
 
 def _render_input_items(inputs: list[InputItem]) -> str:
@@ -94,11 +112,11 @@ def extract_event_text(event: ProtocolEvent) -> str:
 
 
 def extract_body_text(events: list[ProtocolEvent]) -> str:
-    """Extract concatenated searchable body text from a thread's rollout events."""
+    """Extract concatenated redacted searchable body text from a thread's rollout events."""
     parts: list[str] = []
     seen_last: str | None = None
     for event in events:
-        chunk = extract_event_text(event).strip()
+        chunk = redact_text(extract_event_text(event).strip())
         if chunk and chunk != seen_last:
             parts.append(chunk)
             seen_last = chunk
@@ -114,14 +132,30 @@ def _build_fts5_match(query: str) -> str:
     return " ".join(quoted)
 
 
+def _parse_reasoning_effort(raw: Any) -> ReasoningEffort | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        return ReasoningEffort(text)
+    except ValueError:
+        return None
+
+
 def _row_to_thread(row: Any) -> Thread:
     subagent_role = str(row[10]) if len(row) > 10 and row[10] is not None else None
+    reasoning_effort = _parse_reasoning_effort(row[11]) if len(row) > 11 else None
+    worktree_path = str(row[12]) if len(row) > 12 and row[12] is not None else None
     return Thread(
         id=str(row[0]),
         title=str(row[1]),
         cwd=str(row[2]),
         model=str(row[3]),
         provider=str(row[4]),
+        reasoning_effort=reasoning_effort,
+        worktree_path=worktree_path,
         parent_thread_id=str(row[5]) if row[5] is not None else None,
         subagent_role=subagent_role,
         last_seq=int(row[6]),
@@ -155,6 +189,10 @@ class SqliteThreadIndex:
     def fts5_enabled(self) -> bool:
         return self._fts5_enabled
 
+    def _prepare_db_dir(self) -> None:
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        _chmod_restrictive(self._db_path.parent, 0o700)
+
     async def _ensure_schema(self, db: aiosqlite.Connection) -> None:
         await db.execute(
             """
@@ -164,6 +202,8 @@ class SqliteThreadIndex:
                 cwd TEXT NOT NULL,
                 model TEXT NOT NULL,
                 provider TEXT NOT NULL,
+                reasoning_effort TEXT,
+                worktree_path TEXT,
                 parent_thread_id TEXT,
                 subagent_role TEXT,
                 last_seq INTEGER NOT NULL,
@@ -179,6 +219,10 @@ class SqliteThreadIndex:
         await cursor.close()
         if "subagent_role" not in columns:
             await db.execute("ALTER TABLE threads ADD COLUMN subagent_role TEXT")
+        if "reasoning_effort" not in columns:
+            await db.execute("ALTER TABLE threads ADD COLUMN reasoning_effort TEXT")
+        if "worktree_path" not in columns:
+            await db.execute("ALTER TABLE threads ADD COLUMN worktree_path TEXT")
         try:
             await db.execute(
                 """
@@ -196,10 +240,11 @@ class SqliteThreadIndex:
     async def init(self) -> None:
         """Create the SQLite database directory and initialize tables (idempotent)."""
         async with self._lock:
-            self._db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._prepare_db_dir()
             async with aiosqlite.connect(self._db_path) as db:
                 await self._ensure_schema(db)
                 await db.commit()
+            _chmod_restrictive(self._db_path, 0o600)
 
     async def _upsert_row(
         self,
@@ -207,18 +252,26 @@ class SqliteThreadIndex:
         thread: Thread,
         body_text: str,
     ) -> None:
+        safe_title = redact_text(thread.title)
+        safe_body = redact_text(body_text)
+        reasoning_effort_val = (
+            thread.reasoning_effort.value if thread.reasoning_effort is not None else None
+        )
         await db.execute(
             """
             INSERT INTO threads (
-                id, title, cwd, model, provider, parent_thread_id,
-                subagent_role, last_seq, archived, created_at, updated_at, body_text
+                id, title, cwd, model, provider, reasoning_effort, worktree_path,
+                parent_thread_id, subagent_role, last_seq, archived,
+                created_at, updated_at, body_text
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 cwd = excluded.cwd,
                 model = excluded.model,
                 provider = excluded.provider,
+                reasoning_effort = excluded.reasoning_effort,
+                worktree_path = excluded.worktree_path,
                 parent_thread_id = excluded.parent_thread_id,
                 subagent_role = excluded.subagent_role,
                 last_seq = excluded.last_seq,
@@ -229,34 +282,37 @@ class SqliteThreadIndex:
             """,
             (
                 thread.id,
-                thread.title,
+                safe_title,
                 thread.cwd,
                 thread.model,
                 thread.provider,
+                reasoning_effort_val,
+                thread.worktree_path,
                 thread.parent_thread_id,
                 thread.subagent_role,
                 thread.last_seq,
                 1 if thread.archived else 0,
                 thread.created_at.isoformat(),
                 thread.updated_at.isoformat(),
-                body_text,
+                safe_body,
             ),
         )
         if self._fts5_enabled:
             await db.execute("DELETE FROM threads_fts WHERE thread_id = ?", (thread.id,))
             await db.execute(
                 "INSERT INTO threads_fts (thread_id, title, body_text) VALUES (?, ?, ?)",
-                (thread.id, thread.title, body_text),
+                (thread.id, safe_title, safe_body),
             )
 
     async def upsert_thread(self, thread: Thread, *, body_text: str = "") -> None:
-        """Insert or update thread metadata and full-text search entry."""
+        """Insert or update thread metadata and redacted full-text search entry."""
         async with self._lock:
-            self._db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._prepare_db_dir()
             async with aiosqlite.connect(self._db_path) as db:
                 await self._ensure_schema(db)
                 await self._upsert_row(db, thread, body_text)
                 await db.commit()
+            _chmod_restrictive(self._db_path, 0o600)
 
     async def get_thread(self, thread_id: str) -> Thread | None:
         """Fetch a single indexed ``Thread`` by ID, or ``None`` if absent."""
@@ -266,9 +322,8 @@ class SqliteThreadIndex:
             async with aiosqlite.connect(self._db_path) as db:
                 await self._ensure_schema(db)
                 cursor = await db.execute(
-                    """
-                    SELECT id, title, cwd, model, provider, parent_thread_id,
-                           last_seq, archived, created_at, updated_at, subagent_role
+                    f"""
+                    SELECT {_THREAD_SELECT_COLUMNS}
                     FROM threads
                     WHERE id = ?
                     """,
@@ -290,9 +345,8 @@ class SqliteThreadIndex:
     ) -> list[Thread]:
         pattern = f"%{query}%"
         if include_archived:
-            sql = """
-                SELECT id, title, cwd, model, provider, parent_thread_id,
-                       last_seq, archived, created_at, updated_at, subagent_role
+            sql = f"""
+                SELECT {_THREAD_SELECT_COLUMNS}
                 FROM threads
                 WHERE title LIKE ? OR body_text LIKE ? OR cwd LIKE ?
                 ORDER BY updated_at DESC
@@ -300,9 +354,8 @@ class SqliteThreadIndex:
             """
             params: tuple[Any, ...] = (pattern, pattern, pattern, limit)
         else:
-            sql = """
-                SELECT id, title, cwd, model, provider, parent_thread_id,
-                       last_seq, archived, created_at, updated_at, subagent_role
+            sql = f"""
+                SELECT {_THREAD_SELECT_COLUMNS}
                 FROM threads
                 WHERE archived = 0 AND (title LIKE ? OR body_text LIKE ? OR cwd LIKE ?)
                 ORDER BY updated_at DESC
@@ -325,23 +378,21 @@ class SqliteThreadIndex:
         cleaned_query = query.strip() if query is not None else ""
         resolved_limit = max(1, limit)
         async with self._lock:
-            self._db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._prepare_db_dir()
             async with aiosqlite.connect(self._db_path) as db:
                 await self._ensure_schema(db)
                 if not cleaned_query:
                     if include_archived:
-                        sql = """
-                            SELECT id, title, cwd, model, provider, parent_thread_id,
-                                   last_seq, archived, created_at, updated_at, subagent_role
+                        sql = f"""
+                            SELECT {_THREAD_SELECT_COLUMNS}
                             FROM threads
                             ORDER BY updated_at DESC
                             LIMIT ?
                         """
                         params: tuple[Any, ...] = (resolved_limit,)
                     else:
-                        sql = """
-                            SELECT id, title, cwd, model, provider, parent_thread_id,
-                                   last_seq, archived, created_at, updated_at, subagent_role
+                        sql = f"""
+                            SELECT {_THREAD_SELECT_COLUMNS}
                             FROM threads
                             WHERE archived = 0
                             ORDER BY updated_at DESC
@@ -358,9 +409,8 @@ class SqliteThreadIndex:
                     if fts_expr:
                         try:
                             if include_archived:
-                                sql = """
-                                    SELECT id, title, cwd, model, provider, parent_thread_id,
-                                           last_seq, archived, created_at, updated_at, subagent_role
+                                sql = f"""
+                                    SELECT {_THREAD_SELECT_COLUMNS}
                                     FROM threads
                                     WHERE id IN (
                                         SELECT thread_id FROM threads_fts WHERE threads_fts MATCH ?
@@ -370,9 +420,8 @@ class SqliteThreadIndex:
                                 """
                                 params = (fts_expr, resolved_limit)
                             else:
-                                sql = """
-                                    SELECT id, title, cwd, model, provider, parent_thread_id,
-                                           last_seq, archived, created_at, updated_at, subagent_role
+                                sql = f"""
+                                    SELECT {_THREAD_SELECT_COLUMNS}
                                     FROM threads
                                     WHERE archived = 0 AND id IN (
                                         SELECT thread_id FROM threads_fts WHERE threads_fts MATCH ?
@@ -428,22 +477,14 @@ class SqliteThreadIndex:
             events = await store.read_events(thread_id, after_seq=0)
             if not events:
                 continue
-            thread: Thread | None = None
-            max_seq = 0
-            for ev in events:
-                if ev.seq > max_seq:
-                    max_seq = ev.seq
-                if isinstance(ev, ThreadStartedEvent) and thread is None:
-                    thread = ev.thread.model_copy(deep=True)
+            thread = reconstruct_thread_from_events(events)
             if thread is None:
                 continue
-            thread.last_seq = max(thread.last_seq, max_seq)
-            thread.updated_at = events[-1].timestamp
             body_text = extract_body_text(events)
             reconstructed_entries.append((thread, body_text))
 
         async with self._lock:
-            self._db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._prepare_db_dir()
             async with aiosqlite.connect(self._db_path) as db:
                 await db.execute("DROP TABLE IF EXISTS threads_fts")
                 await db.execute("DROP TABLE IF EXISTS threads")
@@ -451,5 +492,6 @@ class SqliteThreadIndex:
                 for thread, body_text in reconstructed_entries:
                     await self._upsert_row(db, thread, body_text)
                 await db.commit()
+            _chmod_restrictive(self._db_path, 0o600)
 
         return len(reconstructed_entries)

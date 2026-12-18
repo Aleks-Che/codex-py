@@ -20,14 +20,17 @@ from codex_core.config_loader import (
     find_project_root,
     is_project_trusted,
 )
-from codex_core.engine import CodexEngine
+from codex_core.engine import _CURRENT_THREAD_ID, CodexEngine
 from codex_core.interfaces import ToolResult
 from codex_core.paths import get_codex_home
+from codex_core.permissions import resolve_permission_profile
 from codex_protocol import (
     AgentMessageItem,
     ApprovalPolicy,
     CodexConfig,
     ExecutionTrustMode,
+    NetworkPolicy,
+    PermissionProfile,
     PlanItem,
     ReasoningEffort,
     SandboxMode,
@@ -107,6 +110,40 @@ _TRUST_MODE_RANK: dict[ExecutionTrustMode, int] = {
     ExecutionTrustMode.OS_SANDBOXED: 0,
     ExecutionTrustMode.TRUSTED_LOCAL_DEV: 1,
 }
+
+_READ_ONLY_WORK_MODES: frozenset[WorkMode] = frozenset({WorkMode.PLAN, WorkMode.REVIEW})
+_SUBAGENT_READONLY_PROFILE_NAME = "__codex_subagent_readonly__"
+
+
+def _config_is_read_only(cfg: CodexConfig, workspace_root: Path) -> bool:
+    """Return True when ``cfg`` is effectively read-only (sandbox_mode or empty writable_roots)."""
+    if cfg.sandbox_mode == SandboxMode.READ_ONLY:
+        return True
+    try:
+        profile = resolve_permission_profile(cfg, workspace_root=workspace_root)
+    except ValueError:
+        return True
+    return len(profile.writable_roots) == 0
+
+
+def _enforce_readonly_config(cfg: CodexConfig, workspace_root: Path) -> None:
+    """Forcibly narrow ``cfg`` to strictly read-only while preserving parent path restrictions."""
+    if cfg.default_permissions is not None and cfg.default_permissions != ":read-only":
+        try:
+            prev_profile = resolve_permission_profile(cfg, workspace_root=workspace_root)
+            cfg.permissions[_SUBAGENT_READONLY_PROFILE_NAME] = PermissionProfile(
+                name=_SUBAGENT_READONLY_PROFILE_NAME,
+                extends=":read-only",
+                description="Enforced read-only subagent permission profile.",
+                writable_roots=[],
+                read_only_paths=list(prev_profile.read_only_paths),
+                denied_globs=list(prev_profile.denied_globs),
+                network=NetworkPolicy(enabled=False),
+            )
+            cfg.default_permissions = _SUBAGENT_READONLY_PROFILE_NAME
+        except ValueError:
+            cfg.default_permissions = ":read-only"
+    cfg.sandbox_mode = SandboxMode.READ_ONLY
 
 
 def _utcnow() -> datetime:
@@ -424,6 +461,10 @@ def validate_child_security_inheritance(
     parent_cfg: CodexConfig,
     parent_policy: ApprovalPolicy,
     requested_overrides: dict[str, Any] | None = None,
+    *,
+    parent_provider: str | None = None,
+    parent_work_mode: WorkMode | None = None,
+    parent_read_only: bool = False,
 ) -> tuple[CodexConfig, ApprovalPolicy]:
     """Validate and apply non-escalating child overrides against parent security bounds.
 
@@ -433,11 +474,26 @@ def validate_child_security_inheritance(
       - widen ``approval_policy`` (``on-request`` -> ``never``)
       - widen ``execution_trust_mode`` (``os_sandboxed`` -> ``trusted_local_dev``)
       - switch ``model_provider``
+      - disable read-only under a read-only parent (including Plan/Review work modes)
       - override forbidden permission/provider/MCP security keys
     """
     child_cfg = parent_cfg.model_copy(deep=True)
     child_policy = parent_policy
     child_cfg.approval_policy = child_policy
+
+    effective_parent_ro = (
+        parent_read_only
+        or parent_cfg.sandbox_mode == SandboxMode.READ_ONLY
+        or parent_work_mode in _READ_ONLY_WORK_MODES
+    )
+    effective_parent_sandbox = (
+        SandboxMode.READ_ONLY if effective_parent_ro else parent_cfg.sandbox_mode
+    )
+    effective_parent_provider = (
+        parent_provider if parent_provider is not None else parent_cfg.model_provider
+    )
+    if effective_parent_ro:
+        child_cfg.sandbox_mode = SandboxMode.READ_ONLY
 
     if not requested_overrides:
         return child_cfg, child_policy
@@ -454,9 +510,9 @@ def validate_child_security_inheritance(
 
     if "sandbox_mode" in requested_overrides:
         requested_sandbox = _coerce_sandbox_mode(requested_overrides["sandbox_mode"])
-        if _SANDBOX_RANK[requested_sandbox] > _SANDBOX_RANK[parent_cfg.sandbox_mode]:
+        if _SANDBOX_RANK[requested_sandbox] > _SANDBOX_RANK[effective_parent_sandbox]:
             raise SubagentSecurityError(
-                f"Subagent cannot widen sandbox_mode from '{parent_cfg.sandbox_mode.value}' "
+                f"Subagent cannot widen sandbox_mode from '{effective_parent_sandbox.value}' "
                 f"to '{requested_sandbox.value}'"
             )
         child_cfg.sandbox_mode = requested_sandbox
@@ -484,10 +540,10 @@ def validate_child_security_inheritance(
         requested_provider = requested_overrides["model_provider"]
         if (
             not isinstance(requested_provider, str)
-            or requested_provider != parent_cfg.model_provider
+            or requested_provider.strip() != effective_parent_provider
         ):
             raise SubagentSecurityError(
-                f"Subagent cannot switch model_provider from '{parent_cfg.model_provider}' "
+                f"Subagent cannot switch model_provider from '{effective_parent_provider}' "
                 f"to '{requested_provider}'"
             )
 
@@ -497,7 +553,7 @@ def validate_child_security_inheritance(
             raise SubagentSecurityError("Invalid 'read_only' override: expected boolean")
         if raw_ro:
             child_cfg.sandbox_mode = SandboxMode.READ_ONLY
-        elif parent_cfg.sandbox_mode == SandboxMode.READ_ONLY:
+        elif effective_parent_ro:
             raise SubagentSecurityError(
                 "Subagent cannot disable read_only under a read-only parent thread"
             )
@@ -628,6 +684,72 @@ class SubagentManager:
             logger.debug("Failed to load dynamic subagent roles for %s", cwd, exc_info=True)
             return self.roles
 
+    def _resolve_active_work_mode(
+        self,
+        thread_id: str,
+        explicit_mode: WorkMode | None = None,
+    ) -> WorkMode | None:
+        """Resolve the effective ``WorkMode`` for ``thread_id`` (fail-closed on read-only)."""
+        if explicit_mode is not None:
+            return explicit_mode
+        active_meta = getattr(self._engine, "_active_turn_meta", None)
+        if not isinstance(active_meta, dict):
+            return None
+        fallback_mode: WorkMode | None = None
+        for key, meta in active_meta.items():
+            if not isinstance(key, tuple) or not key or key[0] != thread_id:
+                continue
+            if not isinstance(meta, tuple) or len(meta) < 2:
+                continue
+            mode = getattr(meta[1], "mode", None)
+            if isinstance(mode, WorkMode):
+                if mode in _READ_ONLY_WORK_MODES:
+                    return mode
+                fallback_mode = mode
+        return fallback_mode
+
+    def _get_owned_agent(
+        self,
+        child_thread_id: str,
+        *,
+        caller_thread_id: str | None = None,
+    ) -> _ManagedSubagent:
+        """Return managed subagent iff it exists and belongs to ``caller_thread_id``.
+
+        Unauthorized lookups raise the exact same generic ``KeyError`` as missing IDs so
+        callers cannot probe or control subagents owned by other threads.
+        """
+        entry = self._agents.get(child_thread_id)
+        if entry is None:
+            raise KeyError(f"Subagent thread not found: {child_thread_id}")
+        if caller_thread_id is not None and entry.parent_thread_id != caller_thread_id:
+            raise KeyError(f"Subagent thread not found: {child_thread_id}")
+        return entry
+
+    @staticmethod
+    def _serialize_agent_status(entry: _ManagedSubagent) -> dict[str, Any]:
+        active = not entry.task.done()
+        if active:
+            status_str = TurnStatus.RUNNING.value
+        elif entry.task.cancelled():
+            status_str = TurnStatus.INTERRUPTED.value
+        elif entry.task.exception() is not None:
+            status_str = TurnStatus.FAILED.value
+        else:
+            status_str = entry.task.result().status.value
+
+        return {
+            "child_thread_id": entry.child_thread_id,
+            "parent_thread_id": entry.parent_thread_id,
+            "role": entry.role,
+            "turn_id": entry.turn_id,
+            "title": entry.title,
+            "read_only": entry.read_only,
+            "active": active,
+            "status": status_str,
+            "worktree_path": entry.worktree_path,
+        }
+
     async def spawn_agent(
         self,
         parent_thread_id: str,
@@ -641,6 +763,7 @@ class SubagentManager:
         provider: str | None = None,
         model: str | None = None,
         reasoning_effort: ReasoningEffort | None = None,
+        parent_work_mode: WorkMode | None = None,
     ) -> str:
         """Spawn an isolated child thread and start its turn in the background."""
         parent_thread = await self._engine.get_thread(parent_thread_id)
@@ -674,11 +797,25 @@ class SubagentManager:
                 f"for parent thread '{parent_thread_id}'"
             )
 
+        parent_cwd_path = Path(parent_thread.cwd)
+        effective_parent_work_mode = self._resolve_active_work_mode(
+            parent_thread_id,
+            parent_work_mode,
+        )
+        parent_is_read_only = (
+            effective_parent_work_mode in _READ_ONLY_WORK_MODES
+            or _config_is_read_only(parent_cfg, parent_cwd_path)
+        )
+        effective_parent_provider = parent_thread.provider
+
         parent_policy = self._engine._resolve_thread_approval_policy(parent_thread, parent_cfg)
         child_cfg, child_policy = validate_child_security_inheritance(
             parent_cfg,
             parent_policy,
             requested_overrides,
+            parent_provider=effective_parent_provider,
+            parent_work_mode=effective_parent_work_mode,
+            parent_read_only=parent_is_read_only,
         )
 
         # Resolve provider, model, and reasoning effort without widening security boundaries.
@@ -686,10 +823,16 @@ class SubagentManager:
         if provider is not None:
             if not isinstance(provider, str) or not provider.strip():
                 raise ValueError("Invalid 'provider' override: expected a non-empty string")
-            child_provider = provider.strip()
-            child_cfg.model_provider = child_provider
+            stripped_provider = provider.strip()
+            if stripped_provider != effective_parent_provider:
+                raise SubagentSecurityError(
+                    f"Subagent cannot switch model_provider from '{effective_parent_provider}' "
+                    f"to '{stripped_provider}'"
+                )
+            child_provider = stripped_provider
         else:
-            child_provider = parent_thread.provider
+            child_provider = effective_parent_provider
+        child_cfg.model_provider = child_provider
 
         if model is not None:
             if not isinstance(model, str) or not model.strip():
@@ -717,12 +860,17 @@ class SubagentManager:
 
         effective_read_only = (
             role_spec.read_only
-            or parent_cfg.sandbox_mode == SandboxMode.READ_ONLY
+            or parent_is_read_only
             or child_cfg.sandbox_mode == SandboxMode.READ_ONLY
+            or _config_is_read_only(child_cfg, parent_cwd_path)
         )
         if effective_read_only:
-            child_cfg.sandbox_mode = SandboxMode.READ_ONLY
-            turn_mode = WorkMode.PLAN
+            _enforce_readonly_config(child_cfg, parent_cwd_path)
+            turn_mode = (
+                WorkMode.REVIEW
+                if effective_parent_work_mode == WorkMode.REVIEW
+                else WorkMode.PLAN
+            )
         else:
             turn_mode = WorkMode.DEFAULT
 
@@ -846,15 +994,14 @@ class SubagentManager:
         child_thread_id: str,
         *,
         timeout_seconds: float = DEFAULT_WAIT_TIMEOUT_SECONDS,
+        caller_thread_id: str | None = None,
     ) -> SubagentResult:
         """Await a spawned subagent's turn completion up to ``timeout_seconds`` (max 600s)."""
         if timeout_seconds <= 0 or timeout_seconds > MAX_WAIT_TIMEOUT_SECONDS:
             raise ValueError(
                 f"timeout_seconds must be in (0, {MAX_WAIT_TIMEOUT_SECONDS}]"
             )
-        entry = self._agents.get(child_thread_id)
-        if entry is None:
-            raise KeyError(f"Subagent thread not found: {child_thread_id}")
+        entry = self._get_owned_agent(child_thread_id, caller_thread_id=caller_thread_id)
 
         try:
             turn = await asyncio.wait_for(asyncio.shield(entry.task), timeout=timeout_seconds)
@@ -890,14 +1037,21 @@ class SubagentManager:
         child_thread_ids: Sequence[str],
         *,
         timeout_seconds: float = DEFAULT_WAIT_TIMEOUT_SECONDS,
+        caller_thread_id: str | None = None,
     ) -> list[SubagentResult]:
         """Await multiple spawned subagents concurrently up to ``timeout_seconds``."""
         if not child_thread_ids:
             raise ValueError("child_thread_ids must be non-empty")
+        for cid in child_thread_ids:
+            self._get_owned_agent(cid, caller_thread_id=caller_thread_id)
         return list(
             await asyncio.gather(
                 *(
-                    self.wait_agent(cid, timeout_seconds=timeout_seconds)
+                    self.wait_agent(
+                        cid,
+                        timeout_seconds=timeout_seconds,
+                        caller_thread_id=caller_thread_id,
+                    )
                     for cid in child_thread_ids
                 )
             )
@@ -909,13 +1063,37 @@ class SubagentManager:
         message: str,
         *,
         interrupt: bool = False,
+        caller_thread_id: str | None = None,
+        parent_work_mode: WorkMode | None = None,
     ) -> str:
         """Send follow-up instructions to a running or completed subagent."""
-        entry = self._agents.get(child_thread_id)
-        if entry is None:
-            raise KeyError(f"Subagent thread not found: {child_thread_id}")
+        entry = self._get_owned_agent(child_thread_id, caller_thread_id=caller_thread_id)
 
-        turn_mode = WorkMode.PLAN if entry.read_only else WorkMode.DEFAULT
+        effective_parent_work_mode = self._resolve_active_work_mode(
+            entry.parent_thread_id,
+            parent_work_mode,
+        )
+        parent_now_read_only = effective_parent_work_mode in _READ_ONLY_WORK_MODES
+        if parent_now_read_only and not entry.read_only:
+            if not entry.task.done() and not interrupt:
+                raise SubagentSecurityError(
+                    "Cannot steer a mutating subagent while parent thread is in read-only mode."
+                )
+            entry.read_only = True
+            child_cfg = self._engine._thread_configs.get(child_thread_id)
+            child_thread = await self._engine.get_thread(child_thread_id)
+            if child_cfg is not None and child_thread is not None:
+                _enforce_readonly_config(child_cfg, Path(child_thread.cwd))
+
+        if entry.read_only:
+            turn_mode = (
+                WorkMode.REVIEW
+                if effective_parent_work_mode == WorkMode.REVIEW
+                else WorkMode.PLAN
+            )
+        else:
+            turn_mode = WorkMode.DEFAULT
+
         if not entry.task.done():
             if interrupt:
                 await self._engine.interrupt_turn(child_thread_id, entry.turn_id)
@@ -946,11 +1124,44 @@ class SubagentManager:
         entry.task = task
         return "started"
 
-    async def close_agent(self, child_thread_id: str) -> bool:
-        """Interrupt an active subagent turn and remove it from the managed agent map."""
-        entry = self._agents.pop(child_thread_id, None)
+    async def interrupt_agent(
+        self,
+        child_thread_id: str,
+        *,
+        caller_thread_id: str | None = None,
+    ) -> bool:
+        """Interrupt a running owned subagent turn without removing it from the pool."""
+        entry = self._get_owned_agent(child_thread_id, caller_thread_id=caller_thread_id)
+        if entry.task.done():
+            return False
+        await self._engine.interrupt_turn(child_thread_id, entry.turn_id)
+        with contextlib.suppress(asyncio.CancelledError):
+            await entry.task
+        return True
+
+    def get_status(
+        self,
+        child_thread_id: str,
+        *,
+        caller_thread_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Return status metadata for one owned subagent (not-found on unauthorized access)."""
+        entry = self._get_owned_agent(child_thread_id, caller_thread_id=caller_thread_id)
+        return self._serialize_agent_status(entry)
+
+    async def close_agent(
+        self,
+        child_thread_id: str,
+        *,
+        caller_thread_id: str | None = None,
+    ) -> bool:
+        """Interrupt an active owned subagent turn and remove it from the managed agent map."""
+        entry = self._agents.get(child_thread_id)
         if entry is None:
             return False
+        if caller_thread_id is not None and entry.parent_thread_id != caller_thread_id:
+            return False
+        self._agents.pop(child_thread_id, None)
 
         if not entry.task.done():
             await self._engine.interrupt_turn(child_thread_id, entry.turn_id)
@@ -965,29 +1176,7 @@ class SubagentManager:
         for entry in self._agents.values():
             if parent_thread_id is not None and entry.parent_thread_id != parent_thread_id:
                 continue
-            active = not entry.task.done()
-            if active:
-                status_str = TurnStatus.RUNNING.value
-            elif entry.task.cancelled():
-                status_str = TurnStatus.INTERRUPTED.value
-            elif entry.task.exception() is not None:
-                status_str = TurnStatus.FAILED.value
-            else:
-                status_str = entry.task.result().status.value
-
-            result.append(
-                {
-                    "child_thread_id": entry.child_thread_id,
-                    "parent_thread_id": entry.parent_thread_id,
-                    "role": entry.role,
-                    "turn_id": entry.turn_id,
-                    "title": entry.title,
-                    "read_only": entry.read_only,
-                    "active": active,
-                    "status": status_str,
-                    "worktree_path": entry.worktree_path,
-                }
-            )
+            result.append(self._serialize_agent_status(entry))
         return result
 
 
@@ -1005,9 +1194,12 @@ class SpawnAgentTool:
         self,
         manager: SubagentManager,
         parent_thread_id_getter: Callable[[], str | None],
+        *,
+        parent_work_mode_getter: Callable[[], WorkMode | None] | None = None,
     ) -> None:
         self._manager = manager
         self._parent_thread_id_getter = parent_thread_id_getter
+        self._parent_work_mode_getter = parent_work_mode_getter
 
     def json_schema(self) -> dict[str, Any]:
         role_names = sorted(self._manager.roles.keys())
@@ -1153,6 +1345,9 @@ class SpawnAgentTool:
                     is_error=True,
                 )
 
+        parent_work_mode = (
+            self._parent_work_mode_getter() if self._parent_work_mode_getter is not None else None
+        )
         try:
             child_thread_id = await self._manager.spawn_agent(
                 parent_thread_id,
@@ -1165,6 +1360,7 @@ class SpawnAgentTool:
                 provider=raw_provider.strip() if isinstance(raw_provider, str) else None,
                 model=raw_model.strip() if isinstance(raw_model, str) else None,
                 reasoning_effort=parsed_effort,
+                parent_work_mode=parent_work_mode,
             )
         except (SubagentSecurityError, KeyError, RuntimeError, ValueError) as exc:
             return ToolResult(output=str(exc), is_error=True)
@@ -1193,8 +1389,23 @@ class WaitAgentTool:
     )
     is_mutating: bool = False
 
-    def __init__(self, manager: SubagentManager) -> None:
+    def __init__(
+        self,
+        manager: SubagentManager,
+        caller_thread_id_getter: Callable[[], str | None] | None = None,
+    ) -> None:
         self._manager = manager
+        self._caller_thread_id_getter = caller_thread_id_getter
+
+    def _resolve_caller_thread_id(self) -> str | None:
+        raw = (
+            self._caller_thread_id_getter()
+            if self._caller_thread_id_getter is not None
+            else _CURRENT_THREAD_ID.get()
+        )
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+        return None
 
     def json_schema(self) -> dict[str, Any]:
         return {
@@ -1225,6 +1436,13 @@ class WaitAgentTool:
 
     async def execute(self, arguments: dict[str, Any], *, cwd: Path) -> ToolResult:
         del cwd
+        caller_thread_id = self._resolve_caller_thread_id()
+        if self._caller_thread_id_getter is not None and caller_thread_id is None:
+            return ToolResult(
+                output="Cannot wait for subagent: no active caller thread ID.",
+                is_error=True,
+            )
+
         raw_timeout = arguments.get("timeout_seconds", DEFAULT_WAIT_TIMEOUT_SECONDS)
         if (
             isinstance(raw_timeout, bool)
@@ -1256,6 +1474,7 @@ class WaitAgentTool:
                 results = await self._manager.wait_agents(
                     [t.strip() for t in raw_targets],
                     timeout_seconds=timeout,
+                    caller_thread_id=caller_thread_id,
                 )
             except (KeyError, TimeoutError, ValueError) as exc:
                 return ToolResult(output=str(exc), is_error=True)
@@ -1290,6 +1509,7 @@ class WaitAgentTool:
             result = await self._manager.wait_agent(
                 child_thread_id.strip(),
                 timeout_seconds=timeout,
+                caller_thread_id=caller_thread_id,
             )
         except (KeyError, TimeoutError, ValueError) as exc:
             return ToolResult(output=str(exc), is_error=True)
@@ -1319,8 +1539,26 @@ class SendInputTool:
     )
     is_mutating: bool = False
 
-    def __init__(self, manager: SubagentManager) -> None:
+    def __init__(
+        self,
+        manager: SubagentManager,
+        caller_thread_id_getter: Callable[[], str | None] | None = None,
+        *,
+        parent_work_mode_getter: Callable[[], WorkMode | None] | None = None,
+    ) -> None:
         self._manager = manager
+        self._caller_thread_id_getter = caller_thread_id_getter
+        self._parent_work_mode_getter = parent_work_mode_getter
+
+    def _resolve_caller_thread_id(self) -> str | None:
+        raw = (
+            self._caller_thread_id_getter()
+            if self._caller_thread_id_getter is not None
+            else _CURRENT_THREAD_ID.get()
+        )
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+        return None
 
     def json_schema(self) -> dict[str, Any]:
         return {
@@ -1346,6 +1584,13 @@ class SendInputTool:
 
     async def execute(self, arguments: dict[str, Any], *, cwd: Path) -> ToolResult:
         del cwd
+        caller_thread_id = self._resolve_caller_thread_id()
+        if self._caller_thread_id_getter is not None and caller_thread_id is None:
+            return ToolResult(
+                output="Cannot send input to subagent: no active caller thread ID.",
+                is_error=True,
+            )
+
         child_thread_id = arguments.get("child_thread_id")
         if not isinstance(child_thread_id, str) or not child_thread_id.strip():
             return ToolResult(
@@ -1365,13 +1610,18 @@ class SendInputTool:
                 is_error=True,
             )
 
+        parent_work_mode = (
+            self._parent_work_mode_getter() if self._parent_work_mode_getter is not None else None
+        )
         try:
             action = await self._manager.send_input(
                 child_thread_id.strip(),
                 message,
                 interrupt=raw_interrupt,
+                caller_thread_id=caller_thread_id,
+                parent_work_mode=parent_work_mode,
             )
-        except (KeyError, RuntimeError, ValueError) as exc:
+        except (SubagentSecurityError, KeyError, RuntimeError, ValueError) as exc:
             return ToolResult(output=str(exc), is_error=True)
 
         payload = {
@@ -1412,17 +1662,22 @@ class ListAgentsTool:
     async def execute(self, arguments: dict[str, Any], *, cwd: Path) -> ToolResult:
         del arguments, cwd
         parent_thread_id = self._parent_thread_id_getter()
-        agents = self._manager.list_agents(parent_thread_id)
+        if not isinstance(parent_thread_id, str) or not parent_thread_id.strip():
+            return ToolResult(
+                output="Cannot list subagents: no active parent thread ID.",
+                is_error=True,
+            )
+        cleaned_parent_id = parent_thread_id.strip()
+        agents = self._manager.list_agents(cleaned_parent_id)
         active = sum(1 for item in agents if item.get("active"))
         max_subagents: int | None = None
-        if isinstance(parent_thread_id, str) and parent_thread_id.strip():
-            parent_thread = await self._manager._engine.get_thread(parent_thread_id)
-            if parent_thread is not None:
-                parent_cfg = self._manager._engine._resolve_thread_config(parent_thread)
-                max_subagents = self._manager.effective_max_subagents(
-                    parent_thread.provider,
-                    parent_cfg,
-                )
+        parent_thread = await self._manager._engine.get_thread(cleaned_parent_id)
+        if parent_thread is not None:
+            parent_cfg = self._manager._engine._resolve_thread_config(parent_thread)
+            max_subagents = self._manager.effective_max_subagents(
+                parent_thread.provider,
+                parent_cfg,
+            )
 
         payload: dict[str, Any] = {
             "active_subagents": active,
@@ -1446,8 +1701,23 @@ class CloseAgentTool:
     description: str = "Interrupt an active subagent turn and remove it from the active pool."
     is_mutating: bool = False
 
-    def __init__(self, manager: SubagentManager) -> None:
+    def __init__(
+        self,
+        manager: SubagentManager,
+        caller_thread_id_getter: Callable[[], str | None] | None = None,
+    ) -> None:
         self._manager = manager
+        self._caller_thread_id_getter = caller_thread_id_getter
+
+    def _resolve_caller_thread_id(self) -> str | None:
+        raw = (
+            self._caller_thread_id_getter()
+            if self._caller_thread_id_getter is not None
+            else _CURRENT_THREAD_ID.get()
+        )
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+        return None
 
     def json_schema(self) -> dict[str, Any]:
         return {
@@ -1464,6 +1734,13 @@ class CloseAgentTool:
 
     async def execute(self, arguments: dict[str, Any], *, cwd: Path) -> ToolResult:
         del cwd
+        caller_thread_id = self._resolve_caller_thread_id()
+        if self._caller_thread_id_getter is not None and caller_thread_id is None:
+            return ToolResult(
+                output="Cannot close subagent: no active caller thread ID.",
+                is_error=True,
+            )
+
         child_thread_id = arguments.get("child_thread_id")
         if not isinstance(child_thread_id, str) or not child_thread_id.strip():
             return ToolResult(
@@ -1471,7 +1748,10 @@ class CloseAgentTool:
                 is_error=True,
             )
 
-        closed = await self._manager.close_agent(child_thread_id.strip())
+        closed = await self._manager.close_agent(
+            child_thread_id.strip(),
+            caller_thread_id=caller_thread_id,
+        )
         payload = {
             "child_thread_id": child_thread_id.strip(),
             "closed": closed,

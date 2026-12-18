@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from types import TracebackType
 from typing import Any
@@ -11,6 +12,7 @@ from typing import Any
 from pydantic import TypeAdapter, ValidationError
 
 from codex_protocol import (
+    AgentMessageItem,
     ApprovalDecision,
     ApprovalPolicy,
     ApprovalRequestedEvent,
@@ -53,6 +55,7 @@ from codex_protocol import (
     TurnInterruptResult,
     TurnStartParams,
     TurnStartResult,
+    TurnStatus,
     TurnSteerParams,
     TurnSteerResult,
     WorkflowApprovePlanParams,
@@ -74,11 +77,15 @@ from codex_protocol import (
 )
 from codex_sdk.transport import Transport
 
+logger = logging.getLogger(__name__)
+
 EventCallback = Callable[[ProtocolEvent], Awaitable[None]]
 ApprovalHandler = Callable[[ApprovalRequestedEvent], Awaitable[ApprovalDecision]]
 
 _PROTOCOL_EVENT_ADAPTER: TypeAdapter[ProtocolEvent] = TypeAdapter(ProtocolEvent)
 _TURN_QUEUE_MAXSIZE = 1024
+_TERMINAL_EVENT_CACHE_MAXSIZE = 256
+_EVENT_DISPATCH_DRAIN_TIMEOUT = 2.0
 
 
 class RpcCallError(RuntimeError):
@@ -109,6 +116,7 @@ class TurnHandle:
         self._closed = False
         self._stream_exhausted = False
         self._terminal_event: TurnCompletedEvent | TurnFailedEvent | None = None
+        self._failure: BaseException | None = None
 
         for event in initial:
             self._enqueue_nowait(event)
@@ -177,14 +185,25 @@ class TurnHandle:
         self._closed = True
         self._put_nonblocking(None)
 
+    def _fail(self, exc: BaseException) -> None:
+        if self._closed:
+            return
+        self._failure = exc
+        self._closed = True
+        self._put_nonblocking(None)
+
     async def stream(self) -> AsyncIterator[ProtocolEvent]:
         """Yield protocol events for this turn until a terminal event arrives."""
         if self._stream_exhausted:
+            if self._failure is not None:
+                raise self._failure
             return
         while True:
             item = await self._queue.get()
             if item is None:
                 self._stream_exhausted = True
+                if self._failure is not None:
+                    raise self._failure
                 break
             yield item
 
@@ -195,8 +214,13 @@ class TurnHandle:
             if isinstance(event, (TurnCompletedEvent, TurnFailedEvent)):
                 terminal = event
 
+        if self._failure is not None:
+            raise self._failure
+
         if terminal is None:
             terminal = self._terminal_event
+
+        await self._client._flush_event_callbacks()
 
         if isinstance(terminal, TurnFailedEvent):
             raise RuntimeError(terminal.error)
@@ -211,6 +235,41 @@ class TurnHandle:
     async def interrupt(self) -> bool:
         """Request interruption of this turn."""
         return await self._client.turn_interrupt(self.thread_id, self.turn_id)
+
+
+def _synthesize_terminal_event(turn: Turn) -> TurnCompletedEvent | TurnFailedEvent:
+    """Synthesize a terminal protocol event from an already-terminal Turn snapshot."""
+    if turn.status == TurnStatus.FAILED:
+        return TurnFailedEvent(
+            thread_id=turn.thread_id,
+            turn_id=turn.id,
+            error=turn.error or "Turn failed",
+        )
+
+    final_response = ""
+    raw_final = getattr(turn, "final_response", None)
+    if isinstance(raw_final, str) and raw_final:
+        final_response = raw_final
+    else:
+        for item in reversed(turn.items):
+            if isinstance(item, AgentMessageItem) and item.phase == "final_answer" and item.text:
+                final_response = item.text
+                break
+        if not final_response:
+            for item in reversed(turn.items):
+                if isinstance(item, AgentMessageItem) and item.text:
+                    final_response = item.text
+                    break
+
+    return TurnCompletedEvent(
+        thread_id=turn.thread_id,
+        turn_id=turn.id,
+        status=turn.status,
+        final_response=final_response,
+        usage=turn.usage,
+        duration_seconds=turn.duration_seconds,
+        tokens_per_second=turn.tokens_per_second,
+    )
 
 
 class AsyncCodex:
@@ -231,19 +290,148 @@ class AsyncCodex:
         self._approval_handler: ApprovalHandler | None = approval_handler
         self._next_id = 0
         self._server_info: InitializeResult | None = None
-        self._turn_handles: dict[str, TurnHandle] = {}
+        self._turn_handles: dict[str, list[TurnHandle]] = {}
         self._pending_turn_starts: dict[str, int] = {}
         self._early_events: dict[str, list[ProtocolEvent]] = {}
         self._early_event_threads: dict[str, str] = {}
         self._early_thread_events: dict[str, list[ProtocolEvent]] = {}
+        self._terminal_events: dict[str, TurnCompletedEvent | TurnFailedEvent] = {}
+        self._event_dispatch_queue: asyncio.Queue[ProtocolEvent | asyncio.Event | None] | None = (
+            None
+        )
+        self._event_dispatch_task: asyncio.Task[None] | None = None
 
     def set_approval_handler(self, handler: ApprovalHandler | None) -> None:
         """Attach or detach the async handler for server-initiated approval requests."""
         self._approval_handler = handler
 
     def _detach_turn_handle(self, turn_id: str, handle: TurnHandle) -> None:
-        if self._turn_handles.get(turn_id) is handle:
-            self._turn_handles.pop(turn_id, None)
+        handles = self._turn_handles.get(turn_id)
+        if handles is not None:
+            with contextlib.suppress(ValueError):
+                handles.remove(handle)
+            if not handles:
+                self._turn_handles.pop(turn_id, None)
+
+    def _record_terminal_event(
+        self,
+        turn_id: str,
+        event: TurnCompletedEvent | TurnFailedEvent,
+    ) -> None:
+        self._terminal_events[turn_id] = event
+        while len(self._terminal_events) > _TERMINAL_EVENT_CACHE_MAXSIZE:
+            oldest_key = next(iter(self._terminal_events))
+            self._terminal_events.pop(oldest_key, None)
+
+    def _ensure_event_dispatcher(self) -> None:
+        if self._event_dispatch_task is not None and not self._event_dispatch_task.done():
+            return
+        self._event_dispatch_queue = asyncio.Queue()
+        self._event_dispatch_task = asyncio.create_task(self._event_dispatch_loop())
+
+    async def _event_dispatch_loop(self) -> None:
+        queue = self._event_dispatch_queue
+        if queue is None:
+            return
+        try:
+            while True:
+                event = await queue.get()
+                if event is None:
+                    queue.task_done()
+                    break
+                if isinstance(event, asyncio.Event):
+                    event.set()
+                    queue.task_done()
+                    continue
+                callback = self._on_event
+                if callback is not None:
+                    try:
+                        await callback(event)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception(
+                            "User on_event callback failed for event type=%s",
+                            getattr(event, "type", type(event).__name__),
+                        )
+                queue.task_done()
+        except asyncio.CancelledError:
+            raise
+        finally:
+            while True:
+                try:
+                    pending = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                if isinstance(pending, asyncio.Event):
+                    pending.set()
+                queue.task_done()
+
+    async def _flush_event_callbacks(self) -> None:
+        """Wait for previously queued ``on_event`` callbacks to complete (no-op inside callback)."""
+        queue = self._event_dispatch_queue
+        task = self._event_dispatch_task
+        if queue is None or task is None or task.done():
+            return
+        if task is asyncio.current_task():
+            return
+        barrier = asyncio.Event()
+        queue.put_nowait(barrier)
+        barrier_waiter = asyncio.create_task(barrier.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {barrier_waiter, task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if barrier_waiter not in done:
+                barrier_waiter.cancel()
+        finally:
+            if not barrier_waiter.done():
+                barrier_waiter.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await barrier_waiter
+
+    async def _stop_event_dispatcher(self) -> None:
+        queue = self._event_dispatch_queue
+        task = self._event_dispatch_task
+        self._event_dispatch_queue = None
+        self._event_dispatch_task = None
+        if task is None:
+            return
+        if task is asyncio.current_task():
+            return
+        if not task.done():
+            if queue is not None:
+                queue.put_nowait(None)
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=_EVENT_DISPATCH_DRAIN_TIMEOUT)
+            except TimeoutError:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+            except (asyncio.CancelledError, Exception):
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+        else:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+
+    def _handle_disconnect(self, exc: BaseException | None) -> None:
+        if isinstance(exc, ConnectionError):
+            err = exc
+        elif exc is not None:
+            err = ConnectionError(f"Transport disconnected while turn was active: {exc}")
+        else:
+            err = ConnectionError("Transport disconnected while turn was active")
+
+        active_handles = [
+            handle
+            for handles in list(self._turn_handles.values())
+            for handle in handles
+        ]
+        self._turn_handles.clear()
+        for handle in active_handles:
+            handle._fail(err)
 
     @property
     def server_info(self) -> InitializeResult | None:
@@ -264,26 +452,42 @@ class AsyncCodex:
     async def connect(self) -> InitializeResult:
         self._transport.set_notification_handler(self._handle_notification)
         self._transport.set_request_handler(self._handle_server_request)
-        await self._transport.connect()
-        params = InitializeParams(
-            client_info=self._client_info,
-            capabilities=ClientCapabilities(),
-        )
-        raw = await self.request("initialize", params.model_dump(mode="json"))
-        self._server_info = InitializeResult.model_validate(raw)
-        await self._transport.send_notification(RpcNotification(method="initialized"))
-        return self._server_info
+        if hasattr(self._transport, "set_disconnect_handler"):
+            self._transport.set_disconnect_handler(self._handle_disconnect)
+        try:
+            await self._transport.connect()
+            if self._on_event is not None:
+                self._ensure_event_dispatcher()
+            params = InitializeParams(
+                client_info=self._client_info,
+                capabilities=ClientCapabilities(),
+            )
+            raw = await self.request("initialize", params.model_dump(mode="json"))
+            self._server_info = InitializeResult.model_validate(raw)
+            await self._transport.send_notification(RpcNotification(method="initialized"))
+            return self._server_info
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await self.close()
+            raise
 
     async def close(self) -> None:
-        for handle in list(self._turn_handles.values()):
-            handle._close()
+        self._transport.set_notification_handler(None)
+        if hasattr(self._transport, "set_disconnect_handler"):
+            self._transport.set_disconnect_handler(None)
+        await self._stop_event_dispatcher()
+
+        for handles in list(self._turn_handles.values()):
+            for handle in handles:
+                handle._close()
         self._turn_handles.clear()
         self._pending_turn_starts.clear()
         self._early_events.clear()
         self._early_event_threads.clear()
         self._early_thread_events.clear()
+        self._terminal_events.clear()
+        self._server_info = None
         self._transport.set_request_handler(None)
-        self._transport.set_notification_handler(None)
         await self._transport.close()
 
     async def request(self, method: str, params: dict[str, Any] | None = None) -> Any:
@@ -443,6 +647,7 @@ class AsyncCodex:
         provider: str | None = None,
         model: str | None = None,
         reasoning_effort: ReasoningEffort | None = None,
+        approval_policy: ApprovalPolicy | None = None,
         idempotency_key: str | None = None,
         output_schema: dict[str, Any] | None = None,
         goal_verify_command: str | None = None,
@@ -459,6 +664,7 @@ class AsyncCodex:
             provider=provider,
             model=model,
             reasoning_effort=reasoning_effort,
+            approval_policy=approval_policy,
             idempotency_key=idempotency_key,
             output_schema=output_schema,
             goal_verify_command=goal_verify_command,
@@ -467,34 +673,43 @@ class AsyncCodex:
         )
 
         self._pending_turn_starts[thread_id] = self._pending_turn_starts.get(thread_id, 0) + 1
-        succeeded = False
         try:
             raw = await self.request("turn/start", params.model_dump(mode="json"))
             turn = TurnStartResult.model_validate(raw).turn
-            early = self._early_events.pop(turn.id, [])
-            self._early_event_threads.pop(turn.id, None)
-            early_thread = self._early_thread_events.pop(thread_id, [])
+            early = list(self._early_events.get(turn.id, ()))
+            early_thread = list(self._early_thread_events.get(thread_id, ()))
             if early_thread:
                 early = sorted([*early, *early_thread], key=lambda ev: ev.seq)
+
+            has_terminal = any(
+                isinstance(ev, (TurnCompletedEvent, TurnFailedEvent)) for ev in early
+            )
+            if not has_terminal:
+                cached_terminal = self._terminal_events.get(turn.id)
+                if cached_terminal is not None:
+                    early.append(cached_terminal)
+                elif turn.status.is_terminal:
+                    synthesized = _synthesize_terminal_event(turn)
+                    self._record_terminal_event(turn.id, synthesized)
+                    early.append(synthesized)
+
             handle = TurnHandle(self, turn, initial_events=early)
             if not handle._is_closed:
-                self._turn_handles[turn.id] = handle
-            succeeded = True
+                self._turn_handles.setdefault(turn.id, []).append(handle)
             return handle
         finally:
             remaining = self._pending_turn_starts.get(thread_id, 1) - 1
             if remaining <= 0:
                 self._pending_turn_starts.pop(thread_id, None)
-                if not succeeded:
-                    stale_turn_ids = [
-                        tid
-                        for tid, thr in self._early_event_threads.items()
-                        if thr == thread_id
-                    ]
-                    for tid in stale_turn_ids:
-                        self._early_events.pop(tid, None)
-                        self._early_event_threads.pop(tid, None)
-                    self._early_thread_events.pop(thread_id, None)
+                stale_turn_ids = [
+                    tid
+                    for tid, thr in self._early_event_threads.items()
+                    if thr == thread_id
+                ]
+                for tid in stale_turn_ids:
+                    self._early_events.pop(tid, None)
+                    self._early_event_threads.pop(tid, None)
+                self._early_thread_events.pop(thread_id, None)
             else:
                 self._pending_turn_starts[thread_id] = remaining
 
@@ -507,6 +722,7 @@ class AsyncCodex:
         provider: str | None = None,
         model: str | None = None,
         reasoning_effort: ReasoningEffort | None = None,
+        approval_policy: ApprovalPolicy | None = None,
         idempotency_key: str | None = None,
         output_schema: dict[str, Any] | None = None,
         goal_verify_command: str | None = None,
@@ -520,6 +736,7 @@ class AsyncCodex:
             provider=provider,
             model=model,
             reasoning_effort=reasoning_effort,
+            approval_policy=approval_policy,
             idempotency_key=idempotency_key,
             output_schema=output_schema,
             goal_verify_command=goal_verify_command,
@@ -646,28 +863,37 @@ class AsyncCodex:
         if notification.method != "event":
             return
 
-        event = _PROTOCOL_EVENT_ADAPTER.validate_python(notification.params)
-        if self._on_event is not None:
-            await self._on_event(event)
+        try:
+            event = _PROTOCOL_EVENT_ADAPTER.validate_python(notification.params)
+        except ValidationError as exc:
+            logger.warning("Ignoring invalid protocol event payload: %s", exc)
+            return
 
+        # 1. Route to internal TurnHandles and early-event buffers FIRST,
+        # completely independent of user on_event callbacks.
         turn_id = getattr(event, "turn_id", None)
         thread_id = getattr(event, "thread_id", None)
         if not isinstance(turn_id, str):
             if isinstance(event, WorkflowStateChangedEvent):
-                matched_handle = False
-                for active_handle in list(self._turn_handles.values()):
-                    if active_handle.thread_id == event.thread_id:
-                        await active_handle._push(event)
-                        matched_handle = True
-                if not matched_handle and self._pending_turn_starts.get(event.thread_id, 0) > 0:
+                for handles in list(self._turn_handles.values()):
+                    for active_handle in list(handles):
+                        if active_handle.thread_id == event.thread_id:
+                            await active_handle._push(event)
+                if self._pending_turn_starts.get(event.thread_id, 0) > 0:
                     self._early_thread_events.setdefault(event.thread_id, []).append(event)
-            return
-
-        handle = self._turn_handles.get(turn_id)
-        if handle is not None:
-            await handle._push(event)
+        else:
+            handles = list(self._turn_handles.get(turn_id, ()))
+            for handle in handles:
+                await handle._push(event)
+            if isinstance(thread_id, str) and self._pending_turn_starts.get(thread_id, 0) > 0:
+                self._early_events.setdefault(turn_id, []).append(event)
+                self._early_event_threads[turn_id] = thread_id
             if isinstance(event, (TurnCompletedEvent, TurnFailedEvent)):
+                self._record_terminal_event(turn_id, event)
                 self._turn_handles.pop(turn_id, None)
-        elif isinstance(thread_id, str) and self._pending_turn_starts.get(thread_id, 0) > 0:
-            self._early_events.setdefault(turn_id, []).append(event)
-            self._early_event_threads[turn_id] = thread_id
+
+        # 2. Enqueue for ordered background user callback dispatch without blocking reader.
+        if self._on_event is not None:
+            self._ensure_event_dispatcher()
+            if self._event_dispatch_queue is not None:
+                self._event_dispatch_queue.put_nowait(event)

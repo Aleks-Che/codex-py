@@ -4,18 +4,24 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import secrets
 from http import HTTPStatus
 from types import TracebackType
 from urllib.parse import parse_qs, urlsplit
 
-from pydantic import ValidationError
 from websockets.asyncio.server import Server, ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
 
-from codex_protocol import RequestId, RpcError, RpcNotification, RpcRequest, RpcResponse
+from codex_protocol import (
+    RequestId,
+    RpcEnvelopeError,
+    RpcError,
+    RpcNotification,
+    RpcRequest,
+    RpcResponse,
+    parse_rpc_envelope,
+)
 from codex_server.server import BoundedEventQueue, CodexAppServer
 
 _WS_MAX_MESSAGE_SIZE = 16 * 1024 * 1024  # 16 MiB per frame
@@ -41,7 +47,6 @@ class WebSocketAppServer:
         self._max_queue_size = max_queue_size
         self._ws_server: Server | None = None
         self._conn_counter = 0
-        self._active_conn_id = 0
 
     @property
     def server(self) -> CodexAppServer:
@@ -144,7 +149,7 @@ class WebSocketAppServer:
     async def _handle_connection(self, ws: ServerConnection) -> None:
         self._conn_counter += 1
         conn_id = self._conn_counter
-        self._active_conn_id = conn_id
+        client_id = f"ws_{conn_id}"
 
         send_queue = BoundedEventQueue(max_size=self._max_queue_size)
         request_tasks: set[asyncio.Task[None]] = set()
@@ -168,8 +173,10 @@ class WebSocketAppServer:
                     item = await send_queue.get()
                     if item is None:
                         break
-                    if isinstance(item, RpcResponse):
-                        payload = item.model_dump_json(exclude_none=True)
+                    if isinstance(item, str):
+                        payload = item
+                    elif isinstance(item, RpcResponse):
+                        payload = item.model_dump_rpc_json()
                     else:
                         payload = item.model_dump_json()
                     await ws.send(payload)
@@ -203,7 +210,7 @@ class WebSocketAppServer:
                 pending_client_responses.pop(request.id, None)
 
         async def dispatch_request(request: RpcRequest) -> None:
-            response = await self._server.handle_request(request)
+            response = await self._server.handle_request(request, client_id=client_id)
             if not closing:
                 await send_queue.put(response)
 
@@ -212,71 +219,47 @@ class WebSocketAppServer:
             if not task.cancelled():
                 _ = task.exception()
 
-        self._server.set_notification_sink(send_notification)
-        self._server.set_request_sink(send_server_request)
+        self._server.register_client(
+            client_id,
+            notification_sink=send_notification,
+            request_sink=send_server_request,
+        )
         writer_task = asyncio.create_task(writer_loop())
 
         try:
             async for raw_message in ws:
                 if isinstance(raw_message, bytes):
-                    text = raw_message.decode("utf-8", errors="replace")
+                    if not raw_message.strip():
+                        continue
+                    wire_raw: str | bytes = raw_message
                 else:
-                    text = raw_message
-
-                stripped = text.strip()
-                if not stripped:
-                    continue
+                    stripped = raw_message.strip()
+                    if not stripped:
+                        continue
+                    wire_raw = stripped
 
                 try:
-                    payload = json.loads(stripped)
-                except json.JSONDecodeError:
+                    envelope = parse_rpc_envelope(wire_raw)
+                except RpcEnvelopeError as exc:
+                    await send_queue.put(exc.to_error_json())
                     continue
 
-                if not isinstance(payload, dict):
-                    continue
-
-                has_id = "id" in payload and payload["id"] is not None
-                has_method = "method" in payload and payload["method"] is not None
-
-                if has_id and has_method:
-                    try:
-                        request = RpcRequest.model_validate(payload)
-                    except ValidationError as exc:
-                        raw_id = payload["id"]
-                        if isinstance(raw_id, (int, str)):
-                            err_resp = RpcResponse(
-                                id=raw_id,
-                                error=RpcError(code=-32600, message=f"Invalid Request: {exc}"),
-                            )
-                            await send_queue.put(err_resp)
-                        continue
-
-                    task = asyncio.create_task(dispatch_request(request))
+                if isinstance(envelope, RpcRequest):
+                    task = asyncio.create_task(dispatch_request(envelope))
                     request_tasks.add(task)
                     task.add_done_callback(on_request_done)
-                elif has_id and not has_method:
-                    try:
-                        response = RpcResponse.model_validate(payload)
-                    except ValidationError:
-                        continue
-                    fut = pending_client_responses.pop(response.id, None)
+                elif isinstance(envelope, RpcResponse):
+                    fut = pending_client_responses.pop(envelope.id, None)
                     if fut is not None and not fut.done():
-                        fut.set_result(response)
-                elif has_method and not has_id:
-                    try:
-                        notification = RpcNotification.model_validate(payload)
-                    except ValidationError:
-                        continue
-                    await self._server.handle_notification(notification)
+                        fut.set_result(envelope)
+                elif isinstance(envelope, RpcNotification):
+                    await self._server.handle_notification(envelope, client_id=client_id)
         except ConnectionClosed:
             pass
         finally:
             closing = True
             fail_pending_client_responses("Client disconnected")
-            if self._active_conn_id == conn_id:
-                self._server.cancel_pending_approvals()
-                self._server.set_request_sink(None)
-                self._server.set_notification_sink(None)
+            self._server.unregister_client(client_id)
 
             await send_queue.close()
             if not writer_task.done():

@@ -224,3 +224,10 @@ __marimo__/
 .streamlit/secrets.toml
 
 docs/source-info/official-docs/
+
+codex-main/
+
+git-py/
+long_horizon_agent_workflow/
+
+.context-scout/

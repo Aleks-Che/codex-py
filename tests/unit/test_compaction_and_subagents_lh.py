@@ -17,6 +17,7 @@ from codex_core.subagents import (
     BUILTIN_SUBAGENT_ROLES,
     SpawnAgentTool,
     SubagentManager,
+    SubagentSecurityError,
     WaitAgentTool,
 )
 from codex_core.worktrees import WorktreeManager
@@ -207,7 +208,7 @@ async def test_spawn_agent_pins_provider_model_and_reasoning_effort(tmp_path: Pa
         parent.id,
         role="worker",
         prompt="Implement helper module",
-        provider="fake",
+        provider="openai",
         model="worker-fast",
         reasoning_effort=ReasoningEffort.HIGH,
         worktree=False,
@@ -218,11 +219,22 @@ async def test_spawn_agent_pins_provider_model_and_reasoning_effort(tmp_path: Pa
 
     child_thread = await engine.get_thread(child_id)
     assert child_thread is not None
-    assert child_thread.provider == "fake"
+    assert child_thread.provider == "openai"
     assert child_thread.model == "worker-fast"
     assert child_thread.reasoning_effort == ReasoningEffort.HIGH
     assert provider.calls[0]["model"] == "worker-fast"
     assert provider.calls[0]["reasoning_effort"] == "high"
+
+    # Cross-provider switching from parent ("openai") to a different provider ("fake") is forbidden.
+    with pytest.raises(SubagentSecurityError):
+        await manager.spawn_agent(
+            parent.id,
+            role="worker",
+            prompt="Attempt cross-provider switch",
+            provider="fake",
+            model="worker-fast",
+            worktree=False,
+        )
 
     # Verify SpawnAgentTool & WaitAgentTool support the new parameters and 600s max timeout.
     spawn_tool = SpawnAgentTool(manager, lambda: parent.id)
@@ -237,7 +249,7 @@ async def test_spawn_agent_pins_provider_model_and_reasoning_effort(tmp_path: Pa
         {
             "role": "evaluator",
             "prompt": "Verify changes",
-            "provider": "fake",
+            "provider": "openai",
             "model": "eval-strict",
             "reasoning_effort": "medium",
             "worktree": False,
@@ -249,7 +261,7 @@ async def test_spawn_agent_pins_provider_model_and_reasoning_effort(tmp_path: Pa
     eval_child_id = spawn_data["child_thread_id"]
     eval_thread = await engine.get_thread(eval_child_id)
     assert eval_thread is not None
-    assert eval_thread.provider == "fake"
+    assert eval_thread.provider == "openai"
     assert eval_thread.model == "eval-strict"
 
     bad_wait = await wait_tool.execute(

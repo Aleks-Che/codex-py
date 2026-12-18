@@ -17,6 +17,8 @@ from codex_core import (
 )
 from codex_protocol import (
     ApprovalDecision,
+    ApprovalPolicy,
+    CodexConfig,
     CommandExecutionItem,
     FileChangeItem,
     FunctionCallOutputItem,
@@ -295,6 +297,7 @@ async def test_goal_mode_retries_after_verification_failure_and_passes_on_round_
         provider=provider,
         store=store,
         tools=ToolRegistry.default(),
+        config=CodexConfig(approval_policy=ApprovalPolicy.NEVER),
     )
 
     thread = await engine.start_thread(cwd=str(workspace), provider="scripted", title="Goal Mode")

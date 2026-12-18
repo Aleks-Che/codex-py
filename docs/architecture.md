@@ -99,7 +99,7 @@ flowchart TD
 - **Handshake**: `initialize` (`client_info`, `capabilities`) → `InitializeResult` (`protocol_version`, `server_info`, `capabilities`) → уведомление `initialized`.
 - **Порядок и догрузка событий**: каждое событие `ProtocolEvent` имеет монотонный `seq: int` (в рамках `thread_id`) и `schema_version: int`. При переподключении (Этап 2, WebSocket) клиент запрашивает `thread/subscribe(thread_id, after_seq=...)`.
 - **Идемпотентность**: `turn/start` принимает `idempotency_key`; каждый tool call имеет стабильный `tool_call_id`, каждый approval — стабильный `approval_id`.
-- **Отмена и таймауты**: клиент может отменить RPC-запрос или прервать `turn` (`turn/interrupt`), что гарантированно завершает дерево дочерних процессов.
+- **Отмена и таймауты**: клиент может отменить RPC-запрос или прервать `turn` (`turn/interrupt`), что завершает дочерние процессы (гарантированно на Windows через Win32 Job Objects и внутри Linux PID namespace; best-effort через process group на POSIX без sandbox).
 - **Политика approval при обрыве клиента**: строго **fail-closed (`cancel`)** — при разрыве соединения с клиентом незавершённый approval отменяется, а `turn` прерывается.
 
 ### Жизненный цикл Tool Call и Crash Recovery
@@ -125,7 +125,7 @@ flowchart TD
   - `schema_version` на каждой записи для миграций;
   - atomic line append + `flush/fsync` на границах (`turn.started`, `tool running/completed`, `turn.completed`);
   - advisory file lock на файл треда (защита от одновременной записи из двух процессов);
-  - redaction известных секретов перед записью и политика retention.
+  - redaction известных секретов перед записью (в JSONL rollout и производный SQLite FTS) и ограничительные права файлов (`0o700`/`0o600` на POSIX); политика retention (автоматическая очистка старых сессий) — *planned*.
 - **SQLite (`~/.codex-py/state.sqlite`, Этап 2)** — исключительно производный индекс (списки тредов, FTS5-поиск, теги), который можно удалить и полностью перестроить из JSONL.
 
 ### Семантика `fork`, `revert` и Checkpoints
@@ -141,7 +141,9 @@ flowchart TD
 ### Параллельность tools, отмена и `steer`
 - **Read-only tools** (`read_file`, `list_dir`, `grep_search`) — могут выполняться параллельно.
 - **Мутирующие tools** (`write_file`, `apply_patch`, `run_command`) — выполняются **строго последовательно** под блокировкой workspace.
-- **Отмена команды** убивает всё дерево процессов: на Windows — через **Win32 Job Objects** (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` / `TerminateJobObject`), на POSIX — через process groups (`start_new_session=True`, `SIGTERM` → `SIGKILL` на `-pgid`).
+- **Отмена команды** завершает дочерние процессы:
+  - на **Windows** — гарантированно всё дерево процессов через **Win32 Job Objects** (`CREATE_SUSPENDED` → проверенный `AssignProcessToJobObject` → `NtResumeProcess`, `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` / `TerminateJobObject`);
+  - на **POSIX без sandbox** — **best-effort** через process groups (`start_new_session=True`, `SIGTERM` → `SIGKILL` на `-pgid`); дочерний процесс, вызвавший `setsid()`, может покинуть PGID, поэтому гарантированное завершение дерева на Linux обеспечивается только PID namespace (`bwrap --unshare-pid`) или cgroups.
 - **`steer`** (Этап 2) применяется **строго на границе итерации цикла** (после завершения текущего шага), не вмешиваясь в выполняющийся tool call.
 
 ### Provider Capability Matrix
@@ -165,13 +167,13 @@ flowchart TD
 - hardlinks и регистронезависимости ФС (Windows / macOS APFS);
 - защищённых путей (`.git`, `.codex`, `.agents`, `.aws`, `**/*.env`).
 
-### Матрица кроссплатформенной песочницы (сквозной трек с Этапа 1 → релиз в Этапе 4)
+### Матрица кроссплатформенной песочницы (сквозной трек с Этапа 1 → целевой Этап 4)
 
-| ОС | Жизненный цикл процессов (Этап 1) | Целевая OS-изоляция (Spike Этап 1–2 → Релиз Этап 4) |
+| ОС | Жизненный цикл процессов (Этап 1) | OS-изоляция (текущий статус и целевая архитектура) |
 |---|---|---|
-| **Windows** | Win32 Job Objects (гарантированный kill дерева процессов) | **Нативный Rust/Win32 sandbox helper** (Restricted Token / AppContainer + ACL/FS policy + Job Objects; fail-closed при недоступности) |
-| **Linux** | POSIX process groups (`setsid` + `-pgid`) | `bubblewrap` (`bwrap`) + `seccomp` + опциональный локальный HTTP/SOCKS5 network proxy |
-| **macOS** | POSIX process groups (`setsid` + `-pgid`) | Технический spike `sandbox-exec` (с проверкой ограничений современных версий macOS) и альтернативных механизмов изоляции |
+| **Windows** | Win32 Job Objects (`CREATE_SUSPENDED` → проверенный assign → `NtResumeProcess`, гарантированный kill дерева) | **Прототип (`prototype`, fail-closed для `OS_SANDBOXED`)**: нативный Rust/Win32 helper (`RestrictedToken + JobObject`). Целевой этап: AppContainer + Workspace DACLs + блокировка сети (`docs/sandbox-spike.md`). |
+| **Linux** | POSIX process groups (`start_new_session=True` + `-pgid`, **best-effort**; гарантированный kill — через PID namespace / cgroups) | `bubblewrap` (`bwrap` с `--unshare-pid`, `--tmpfs $HOME`, `--unshare-net` + live probe); **fail-closed** на неподдерживаемые `denied_globs` и domain-фильтрованную сеть до интеграции `LocalNetworkProxy` в netns. |
+| **macOS** | POSIX process groups (`start_new_session=True` + `-pgid`, **best-effort**) | `sandbox-exec` (Seatbelt SBPL с запретом чтения `$HOME` вне workspace + live probe); **fail-closed** на неподдерживаемые `denied_globs` и domain-фильтрованную сеть до интеграции `LocalNetworkProxy`. |
 
 ### Изоляция Preview Browser (Этап 6)
 Если встроенный Preview Browser (`QWebEngineView`) открывает `localhost` или внешние страницы, он запускается в **отдельном `QWebEngineProfile` с полным запретом `QWebChannel`** — ни одна просматриваемая веб-страница не может получить доступ к Python/SDK API.
@@ -181,6 +183,6 @@ flowchart TD
 ## 7. Упаковка и дистрибуция (Windows / macOS / Linux)
 
 - **Python**: зафиксирован `3.12` в `.python-version`.
-- **CI (с Этапа 0)**: `.github/workflows/ci.yml` прогоняет `ruff`, `mypy --strict`, `pytest` и `codex-py doctor` на `ubuntu-latest`, `macos-latest`, `windows-latest`.
-- **CLI / SDK**: чистые Python wheels (`uv tool install` / `pipx`), smoke-сборка уже в Этапе 2.
-- **Desktop App**: ранний **PySide6 packaging spike** (`PyInstaller` / `Nuitka`) в Этапе 3 до наращивания сложных UI-фич; финальные подписанные инсталляторы (`.exe`/MSIX, `.app`/`.dmg`, AppImage/`.deb`) — в Этапе 6.
+- **CI (`.github/workflows/ci.yml`)**: на `ubuntu-latest`, `macos-latest` и `windows-latest` прогоняет строгий `uv sync --python 3.12 --frozen --extra desktop`, `ruff`, `mypy --strict` по всем 6 пакетам **включая `codex-desktop`**, `pytest --cov` (с порогом покрытия `70%` и `QT_QPA_PLATFORM=offscreen`), `codex-py doctor`, сборку всех wheels с проверкой установки в чистом изолированном venv, а на `windows-latest` дополнительно — `cargo clippy --all-targets -- -D warnings` и `cargo test` для `native/codex-win-sandbox`.
+- **CLI / SDK**: Python wheels (`uv tool install` / `pipx`); в `.github/workflows/release.yml` дополнительно собирается Windows-wheel `codex-core` (`py3-none-win_amd64.whl`) с вложенным `_bin/codex-win-sandbox.exe`.
+- **Desktop App (`.github/workflows/release.yml`)**: сборка PyInstaller-бандлов на Windows/macOS/Linux в **неподписанные архивы** (`.zip` для Windows с соседним `codex-win-sandbox.exe`, `.tar.gz` для macOS/Linux) с SHA-256 контрольными суммами и smoke-проверкой после копирования helper из постороннего `cwd` с очищенным `PATH`. Шаги подписи кода и нативных инсталляторов (Authenticode/MSIX, Apple codesign/notarization, Linux AppImage/GPG) подготовлены в `release.yml` как опциональные закомментированные hooks и требуют подключения сертификатов/секретов.

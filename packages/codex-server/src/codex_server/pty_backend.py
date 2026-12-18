@@ -297,7 +297,11 @@ class PtySession:
         self._rows = rows
         self._buffer = _BoundedRingBuffer(max_bytes=max_buffer_bytes)
         self._on_output = on_output
-        self._env_policy = env_policy or ShellEnvironmentPolicy()
+        self._env_policy = (
+            env_policy.model_copy(deep=True)
+            if env_policy is not None
+            else ShellEnvironmentPolicy()
+        )
 
         self._proc: asyncio.subprocess.Process | None = None
         self._winpty_proc: Any = None
@@ -732,8 +736,21 @@ class PtyManager:
         if max_buffer_bytes < 1:
             raise ValueError("max_buffer_bytes must be >= 1")
         self._max_buffer_bytes = max_buffer_bytes
-        self._env_policy = env_policy or ShellEnvironmentPolicy()
+        self._env_policy = (
+            env_policy.model_copy(deep=True)
+            if env_policy is not None
+            else ShellEnvironmentPolicy()
+        )
         self._sessions: dict[str, PtySession] = {}
+
+    @property
+    def environment_policy(self) -> ShellEnvironmentPolicy:
+        """Return a copy of the active ``ShellEnvironmentPolicy`` for new PTY sessions."""
+        return self._env_policy.model_copy(deep=True)
+
+    def update_environment_policy(self, policy: ShellEnvironmentPolicy) -> None:
+        """Update the ``ShellEnvironmentPolicy`` applied to all newly spawned PTY sessions."""
+        self._env_policy = policy.model_copy(deep=True)
 
     def _get_session(self, session_id: str) -> PtySession:
         session = self._sessions.get(session_id)

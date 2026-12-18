@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from collections.abc import Callable, Coroutine
 from functools import partial
@@ -140,6 +141,13 @@ _SUPERVISOR_FIX_POLICY_OPTIONS: tuple[tuple[str, SupervisorFixPolicy], ...] = (
 )
 
 
+logger = logging.getLogger(__name__)
+
+
+def _is_loop_stopped_error(exc: BaseException | None) -> bool:
+    return isinstance(exc, RuntimeError) and "no running event loop" in str(exc)
+
+
 def _reasoning_label(effort: ReasoningEffort) -> str:
     key = _REASONING_LABEL_KEYS.get(effort)
     return tr(key) if key is not None else effort.value
@@ -225,6 +233,9 @@ class CodexMainWindow(QMainWindow):
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._git_refresh_task: asyncio.Task[Any] | None = None
         self._shutting_down: bool = False
+        self._shutdown_task: asyncio.Task[None] | None = None
+        self._shutdown_completed: bool = False
+        self._shutdown_waiters: set[asyncio.Task[Any]] = set()
         self._available_models: list[str] = []
         self._last_workflow_phase_by_thread: dict[str, WorkflowPhase | None] = {}
 
@@ -1672,22 +1683,97 @@ class CodexMainWindow(QMainWindow):
             )
         )
 
-    async def shutdown_backend(self) -> None:
-        """Cancel pending UI background tasks and close the backend controller safely."""
-        if self._shutting_down:
-            return
+    @property
+    def shutdown_task(self) -> asyncio.Task[None] | None:
+        """Return the single shared backend shutdown task once started."""
+        return self._shutdown_task
+
+    @property
+    def is_shutdown_complete(self) -> bool:
+        """Return ``True`` once backend shutdown has finished cleanly."""
+        return self._shutdown_completed
+
+    def needs_shutdown(self) -> bool:
+        """Return ``True`` if backend shutdown has not yet completed cleanly."""
+        if self._shutdown_completed:
+            return False
+        if self._shutdown_task is None or not self._shutdown_task.done():
+            return True
+        if self._shutdown_task.cancelled():
+            return True
+        return _is_loop_stopped_error(self._shutdown_task.exception())
+
+    def ensure_shutdown_started(self) -> asyncio.Task[None] | None:
+        """Start the single shared backend shutdown task on the running loop if needed."""
+        if self._shutdown_completed:
+            return self._shutdown_task
+        if self._shutdown_task is not None:
+            if not self._shutdown_task.done():
+                return self._shutdown_task
+            if self._shutdown_task.cancelled() or _is_loop_stopped_error(
+                self._shutdown_task.exception()
+            ):
+                self._shutdown_task = None
+            else:
+                return self._shutdown_task
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+
         self._shutting_down = True
+        task = loop.create_task(self._perform_shutdown(), name="codex-desktop-shutdown")
+        task.add_done_callback(self._on_shutdown_task_done)
+        self._shutdown_task = task
+        return task
+
+    def _on_shutdown_task_done(self, task: asyncio.Task[None]) -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None and not _is_loop_stopped_error(exc):
+            logger.error("Desktop backend shutdown failed", exc_info=exc)
+
+    async def _perform_shutdown(self) -> None:
+        # Guard against qasync stepping a freshly scheduled task during post-exec
+        # processEvents after the running loop has already been cleared.
+        asyncio.get_running_loop()
         current = asyncio.current_task()
         tasks = [
             task
             for task in list(self._background_tasks)
-            if task is not current and not task.done()
+            if task is not current
+            and task not in self._shutdown_waiters
+            and not task.done()
         ]
         for task in tasks:
             task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        await self._controller.close()
+        try:
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            await self._controller.close()
+            self._shutdown_completed = True
+
+    async def shutdown_backend(self) -> None:
+        """Cancel pending UI background tasks and close the backend controller safely.
+
+        All callers share and await the same underlying shutdown task so cleanup executes
+        strictly once and never returns early while shutdown is still in flight.
+        """
+        asyncio.get_running_loop()
+        current = asyncio.current_task()
+        if current is not None:
+            self._shutdown_waiters.add(current)
+        try:
+            task = self.ensure_shutdown_started()
+            if task is None:
+                return
+            await asyncio.shield(task)
+        finally:
+            if current is not None:
+                self._shutdown_waiters.discard(current)
 
     def _parent_title_for(self, model: ThreadUiModel) -> str | None:
         parent_id = model.thread.parent_thread_id
@@ -1716,6 +1802,9 @@ class CodexMainWindow(QMainWindow):
 
     def _schedule_task(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any] | None:
         """Schedule an async task safely inside qasync or close cleanly if no loop is active."""
+        if self._shutting_down:
+            coro.close()
+            return None
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -2761,6 +2850,6 @@ class CodexMainWindow(QMainWindow):
         self._context_progress.setToolTip(tooltip)
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        if self._controller.is_started and not self._shutting_down:
-            self._schedule_task(self.shutdown_backend())
+        if self._controller.is_started or self._background_tasks:
+            self.ensure_shutdown_started()
         super().closeEvent(event)

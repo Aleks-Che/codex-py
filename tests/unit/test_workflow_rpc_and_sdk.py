@@ -11,6 +11,7 @@ from typing import Any
 
 from codex_core import CodexEngine, JsonlRolloutStore, ModelChunk, ToolRegistry
 from codex_protocol import (
+    ApprovalPolicy,
     CodexConfig,
     ItemCompletedEvent,
     ProtocolEvent,
@@ -126,7 +127,11 @@ def _build_engine_and_server(
     workspace = tmp_path / "workspace"
     workspace.mkdir(parents=True, exist_ok=True)
     store = JsonlRolloutStore(sessions_dir=tmp_path / "sessions")
-    cfg = CodexConfig(model_provider="fake", model="fake-codex")
+    cfg = CodexConfig(
+        model_provider="fake",
+        model="fake-codex",
+        approval_policy=ApprovalPolicy.NEVER,
+    )
     engine = CodexEngine(
         store=store,
         tools=ToolRegistry.default(),

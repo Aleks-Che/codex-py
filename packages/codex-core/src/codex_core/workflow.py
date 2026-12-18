@@ -23,13 +23,14 @@ from codex_core.compaction import (
 from codex_core.failover import FailoverEvent, FailoverModelProvider
 from codex_core.fake_provider import FakeModelProvider
 from codex_core.interfaces import ModelProvider, ToolResult
-from codex_core.process import run_command_bounded
+from codex_core.sandbox import SandboxUnavailableError, execute_sandboxed_command
 from codex_core.security import build_sanitized_env
 from codex_core.workflow_store import WorkflowStore
 from codex_core.worktrees import WorktreeError, WorktreeInfo, WorktreeManager
 from codex_protocol import (
     AgentMessageItem,
     ApprovalDecision,
+    ApprovalPolicy,
     CodexConfig,
     CommandExecutionItem,
     ContextCompactionItem,
@@ -1027,6 +1028,7 @@ class LongHorizonRunner:
                 f"Mutating tool '{tool_name}' is forbidden in read-only workflow phase."
             )
 
+        execpolicy_prompt_reason: str | None = None
         if (
             parse_error is None
             and tool_name == "run_command"
@@ -1038,14 +1040,36 @@ class LongHorizonRunner:
             if verdict.decision == ExecDecision.FORBIDDEN:
                 reason = verdict.reason or "command matches a forbidden execpolicy rule"
                 return await _decline(f"Command blocked by execpolicy: {reason}")
+            if verdict.decision == ExecDecision.PROMPT:
+                execpolicy_prompt_reason = (
+                    verdict.reason or "command requires explicit approval by execpolicy"
+                )
 
-        if (
+        approval_policy = self._engine._resolve_thread_approval_policy(thread, cfg)
+        requires_approval = (
             parse_error is None
             and tool is not None
-            and is_mutating
-            and self._engine.approval_gate is not None
-        ):
-            approval_policy = self._engine._resolve_thread_approval_policy(thread, cfg)
+            and (
+                (is_mutating and approval_policy != ApprovalPolicy.NEVER)
+                or execpolicy_prompt_reason is not None
+            )
+        )
+
+        if requires_approval:
+            if self._engine.approval_gate is None:
+                if execpolicy_prompt_reason is not None:
+                    missing_gate_msg = (
+                        f"Command requires approval by execpolicy ({execpolicy_prompt_reason}), "
+                        "but no approval gate is configured (fail-closed)."
+                    )
+                else:
+                    missing_gate_msg = (
+                        f"Mutating tool '{tool_name}' requires approval under policy "
+                        f"'{approval_policy.value}', but no approval gate is configured "
+                        "(fail-closed)."
+                    )
+                return await _decline(missing_gate_msg)
+
             _set_execution_status(item, ToolExecutionStatus.AWAITING_APPROVAL)
             await self._engine._emit(
                 thread,
@@ -1059,23 +1083,38 @@ class LongHorizonRunner:
                 fsync=True,
                 on_event=on_event,
             )
+            effective_gate_policy = (
+                ApprovalPolicy.ON_REQUEST
+                if execpolicy_prompt_reason is not None
+                else approval_policy
+            )
+            gate_details: dict[str, Any] = {
+                "tool": tool_name,
+                "arguments": arguments,
+                "tool_call_id": tool_call_id,
+                "approval_policy": effective_gate_policy.value,
+            }
+            if execpolicy_prompt_reason is not None:
+                gate_details["execpolicy_prompt"] = True
+                gate_details["execpolicy_reason"] = execpolicy_prompt_reason
+
             decision = await self._engine.approval_gate.request_approval(
                 thread_id=thread.id,
                 turn_id=turn_id,
                 item_id=item.id,
                 kind=approval_kind,
                 summary=summary,
-                details={
-                    "tool": tool_name,
-                    "arguments": arguments,
-                    "tool_call_id": tool_call_id,
-                    "approval_policy": approval_policy.value,
-                },
+                details=gate_details,
             )
             if decision == ApprovalDecision.CANCEL:
                 await _decline("Tool execution cancelled by approval gate.")
                 raise asyncio.CancelledError("Tool execution cancelled by approval gate")
-            if decision == ApprovalDecision.DECLINE:
+            if decision == ApprovalDecision.REDIRECT:
+                return await _decline(
+                    "Tool execution redirected by approval gate; the original operation "
+                    "was not executed. Adjust your approach based on user guidance."
+                )
+            if decision not in (ApprovalDecision.ACCEPT, ApprovalDecision.ACCEPT_FOR_SESSION):
                 return await _decline(_DECLINED_TOOL_OUTPUT)
 
         _set_execution_status(item, ToolExecutionStatus.RUNNING)
@@ -1910,6 +1949,43 @@ class LongHorizonRunner:
         task.add_done_callback(_cleanup)
         return task
 
+    async def shutdown(self, *, timeout: float = 5.0) -> None:
+        """Cancel all active background workflow tasks and await their completion."""
+        active_items = [
+            (tid, task) for tid, task in list(self._tasks.items()) if not task.done()
+        ]
+        if not active_items:
+            self._tasks.clear()
+            return
+
+        for tid, task in active_items:
+            self._cancel_requested.add(tid)
+            task.cancel()
+
+        tasks = [task for _, task in active_items]
+        try:
+            if timeout > 0:
+                await asyncio.wait_for(
+                    asyncio.gather(*tasks, return_exceptions=True),
+                    timeout=timeout,
+                )
+            else:
+                await asyncio.gather(*tasks, return_exceptions=True)
+        except TimeoutError:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(
+                    asyncio.gather(*tasks, return_exceptions=True),
+                    timeout=1.0,
+                )
+        finally:
+            for tid, task in list(self._tasks.items()):
+                if task.done():
+                    self._tasks.pop(tid, None)
+                    self._cancel_requested.discard(tid)
+
     # --- Workspace, Checkpoint, Verify & Evaluator Helpers ---
 
     async def _prepare_effective_cwd(
@@ -2060,27 +2136,50 @@ class LongHorizonRunner:
             )
 
             ws_lock = self._engine._get_workspace_lock(str(effective_cwd))
+            sandbox_error: str | None = None
+            res = None
             async with ws_lock:
                 env = build_sanitized_env(cfg.shell_environment_policy)
-                res = await run_command_bounded(
-                    cmd,
-                    cwd=effective_cwd,
-                    env=env,
-                    max_output_bytes=cfg.max_command_output_bytes,
-                )
+                try:
+                    res = await execute_sandboxed_command(
+                        cmd,
+                        cwd=effective_cwd,
+                        config=cfg,
+                        workspace_root=effective_cwd,
+                        env=env,
+                        max_output_bytes=cfg.max_command_output_bytes,
+                    )
+                except SandboxUnavailableError as exc:
+                    sandbox_error = f"Sandbox unavailable (fail-closed): {exc}"
 
-            passed = (not res.timed_out) and (res.exit_code == 0)
-            if not passed:
+            if sandbox_error is not None or res is None:
+                passed = False
                 all_passed = False
+                exit_code = None
+                timed_out = False
+                stdout = ""
+                stderr = sandbox_error or "Sandbox unavailable (fail-closed)."
+                stdout_truncated = False
+                stderr_truncated = False
+            else:
+                passed = (not res.timed_out) and (res.exit_code == 0)
+                if not passed:
+                    all_passed = False
+                exit_code = res.exit_code
+                timed_out = res.timed_out
+                stdout = res.stdout
+                stderr = res.stderr
+                stdout_truncated = res.stdout_truncated
+                stderr_truncated = res.stderr_truncated
 
             outcomes.append(
                 CommandVerifyOutcome(
                     command=cmd,
-                    exit_code=res.exit_code,
+                    exit_code=exit_code,
                     passed=passed,
-                    timed_out=res.timed_out,
-                    stdout=res.stdout,
-                    stderr=res.stderr,
+                    timed_out=timed_out,
+                    stdout=stdout,
+                    stderr=stderr,
                 )
             )
             await asyncio.to_thread(
@@ -2088,17 +2187,21 @@ class LongHorizonRunner:
                 thread.id,
                 {
                     "kind": "command",
-                    "summary": f"{cmd} (exit_code={res.exit_code})",
+                    "summary": (
+                        f"{cmd} ({stderr})"
+                        if sandbox_error is not None
+                        else f"{cmd} (exit_code={exit_code})"
+                    ),
                     "passed": passed,
                     "milestone_id": target_milestone.id if target_milestone else None,
                 },
             )
 
-            cmd_item.stdout = res.stdout
-            cmd_item.stderr = res.stderr
-            cmd_item.exit_code = res.exit_code
-            cmd_item.stdout_truncated = res.stdout_truncated
-            cmd_item.stderr_truncated = res.stderr_truncated
+            cmd_item.stdout = stdout
+            cmd_item.stderr = stderr
+            cmd_item.exit_code = exit_code
+            cmd_item.stdout_truncated = stdout_truncated
+            cmd_item.stderr_truncated = stderr_truncated
             cmd_item.status = ItemStatus.COMPLETED if passed else ItemStatus.FAILED
             cmd_item.execution_status = (
                 ToolExecutionStatus.COMPLETED if passed else ToolExecutionStatus.FAILED
@@ -2136,16 +2239,24 @@ class LongHorizonRunner:
             return "(workspace directory unavailable)"
         if not await self._worktree_manager.is_git_repo(effective_cwd):
             return "(not a git repository)"
-        status_res = await run_command_bounded(
-            "git status --short",
-            cwd=effective_cwd,
-            timeout_seconds=15.0,
-        )
-        diff_res = await run_command_bounded(
-            "git diff --stat",
-            cwd=effective_cwd,
-            timeout_seconds=15.0,
-        )
+        cfg = self._engine._current_effective_config()
+        try:
+            status_res = await execute_sandboxed_command(
+                "git status --short",
+                cwd=effective_cwd,
+                config=cfg,
+                workspace_root=effective_cwd,
+                timeout_seconds=15.0,
+            )
+            diff_res = await execute_sandboxed_command(
+                "git diff --stat",
+                cwd=effective_cwd,
+                config=cfg,
+                workspace_root=effective_cwd,
+                timeout_seconds=15.0,
+            )
+        except SandboxUnavailableError as exc:
+            return f"(git diff unavailable: {exc})"
         parts: list[str] = []
         if status_res.stdout.strip():
             parts.append(f"git status --short:\n{status_res.stdout.strip()}")

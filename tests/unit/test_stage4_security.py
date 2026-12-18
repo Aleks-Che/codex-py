@@ -549,13 +549,18 @@ def test_linux_bwrap_argv_builder(tmp_path: Path) -> None:
         CodexConfig(sandbox_mode=SandboxMode.WORKSPACE_WRITE),
         workspace_root=tmp_path,
     )
-    spec = SandboxCommandSpec(command="echo hi", cwd=tmp_path, profile=profile)
+    enforceable_profile = profile.model_copy(
+        update={"denied_globs": [], "network": NetworkPolicy(enabled=False)}
+    )
+    spec = SandboxCommandSpec(command="echo hi", cwd=tmp_path, profile=enforceable_profile)
     backend = LinuxBwrapSandboxBackend(bwrap_path="/usr/bin/bwrap")
     argv = backend.build_argv(spec)
 
     assert argv[0] == "/usr/bin/bwrap"
     assert "--die-with-parent" in argv
+    assert "--unshare-pid" in argv
     assert "--unshare-net" in argv
+    assert "--tmpfs" in argv
     ro_idx = argv.index("--ro-bind")
     assert argv[ro_idx : ro_idx + 3] == ["--ro-bind", "/", "/"]
 
@@ -569,12 +574,37 @@ def test_linux_bwrap_argv_builder(tmp_path: Path) -> None:
 
     assert argv[-4:] == ["--", "/bin/sh", "-c", "echo hi"]
 
-    # When network is enabled, --unshare-net is omitted.
-    net_profile = profile.model_copy(update={"network": NetworkPolicy(enabled=True)})
+    # When unfiltered network is enabled, --unshare-net is omitted.
+    net_profile = enforceable_profile.model_copy(
+        update={
+            "network": NetworkPolicy(
+                enabled=True,
+                allow_domains=[],
+                deny_domains=[],
+                block_private_ips=False,
+            )
+        }
+    )
     net_argv = backend.build_argv(
         SandboxCommandSpec(command="curl https://pypi.org", cwd=tmp_path, profile=net_profile)
     )
     assert "--unshare-net" not in net_argv
+
+    # Fail closed when denied_globs or domain-filtered network rules are requested.
+    with pytest.raises(SandboxUnavailableError, match="denied_globs"):
+        backend.build_argv(SandboxCommandSpec(command="echo hi", cwd=tmp_path, profile=profile))
+
+    filtered_net_profile = enforceable_profile.model_copy(
+        update={"network": NetworkPolicy(enabled=True, allow_domains=["pypi.org"])}
+    )
+    with pytest.raises(SandboxUnavailableError, match="network"):
+        backend.build_argv(
+            SandboxCommandSpec(
+                command="curl https://pypi.org",
+                cwd=tmp_path,
+                profile=filtered_net_profile,
+            )
+        )
 
 
 def test_macos_seatbelt_argv_and_sbpl_builder(tmp_path: Path) -> None:
@@ -582,7 +612,10 @@ def test_macos_seatbelt_argv_and_sbpl_builder(tmp_path: Path) -> None:
         CodexConfig(sandbox_mode=SandboxMode.WORKSPACE_WRITE),
         workspace_root=tmp_path,
     )
-    spec = SandboxCommandSpec(command="ls -la", cwd=tmp_path, profile=profile)
+    enforceable_profile = profile.model_copy(
+        update={"denied_globs": [], "network": NetworkPolicy(enabled=False)}
+    )
+    spec = SandboxCommandSpec(command="ls -la", cwd=tmp_path, profile=enforceable_profile)
     backend = MacOSSeatbeltSandboxBackend(sandbox_exec_path="/usr/bin/sandbox-exec")
     argv = backend.build_argv(spec)
 
@@ -596,12 +629,33 @@ def test_macos_seatbelt_argv_and_sbpl_builder(tmp_path: Path) -> None:
     assert ".git" in sbpl
     assert argv[-4:] == ["--", "/bin/sh", "-c", "ls -la"]
 
-    net_profile = profile.model_copy(update={"network": NetworkPolicy(enabled=True)})
+    net_profile = enforceable_profile.model_copy(
+        update={
+            "network": NetworkPolicy(
+                enabled=True,
+                allow_domains=[],
+                deny_domains=[],
+                block_private_ips=False,
+            )
+        }
+    )
     net_sbpl = backend.build_profile(
         SandboxCommandSpec(command="ls", cwd=tmp_path, profile=net_profile)
     )
     assert "(allow network*)" in net_sbpl
     assert "(deny network*)" not in net_sbpl
+
+    # Fail closed when denied_globs or domain-filtered network rules are requested.
+    with pytest.raises(SandboxUnavailableError, match="denied_globs"):
+        backend.build_argv(SandboxCommandSpec(command="ls -la", cwd=tmp_path, profile=profile))
+
+    filtered_net_profile = enforceable_profile.model_copy(
+        update={"network": NetworkPolicy(enabled=True, allow_domains=["pypi.org"])}
+    )
+    with pytest.raises(SandboxUnavailableError, match="network"):
+        backend.build_profile(
+            SandboxCommandSpec(command="ls", cwd=tmp_path, profile=filtered_net_profile)
+        )
 
 
 def test_select_sandbox_backend_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -636,7 +690,8 @@ def test_windows_rust_sandbox_argv_builder(tmp_path: Path) -> None:
         timeout_seconds=12.5,
     )
     backend = WindowsRustSandboxBackend(binary_path=fake_exe)
-    assert backend.is_available() is True
+    assert backend.is_binary_present() is True
+    assert backend.is_available() is False
     argv = backend.build_argv(spec)
 
     assert argv == [

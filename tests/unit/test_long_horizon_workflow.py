@@ -20,6 +20,7 @@ from codex_core import (
 from codex_core.workflow import parse_evaluation_verdict, parse_planner_output
 from codex_protocol import (
     AgentMessageItem,
+    ApprovalPolicy,
     CodexConfig,
     ItemCompletedEvent,
     MilestoneStatus,
@@ -212,7 +213,11 @@ async def test_phase0_planner_human_gate_revision_and_approval(tmp_path: Path) -
     engine = CodexEngine(
         store=store,
         tools=ToolRegistry.default(),
-        config=CodexConfig(model_provider="lead", model="lead-model"),
+        config=CodexConfig(
+            model_provider="lead",
+            model="lead-model",
+            approval_policy=ApprovalPolicy.NEVER,
+        ),
         provider_factory=_factory,
     )
     assert isinstance(engine.workflow_runner, LongHorizonRunner)
@@ -385,7 +390,11 @@ async def test_strategy1_continuous_verify_needs_work_then_pass(tmp_path: Path) 
     engine = CodexEngine(
         store=JsonlRolloutStore(sessions_dir=tmp_path / "sessions"),
         tools=ToolRegistry.default(),
-        config=CodexConfig(model_provider="lead", model="lead-m"),
+        config=CodexConfig(
+            model_provider="lead",
+            model="lead-m",
+            approval_policy=ApprovalPolicy.NEVER,
+        ),
         provider_factory=_factory,
     )
     thread = await engine.start_thread(cwd=str(workspace), provider="lead", model="lead-m")
@@ -490,7 +499,11 @@ async def test_strategy2_ralph_loop_uses_fresh_isolated_worker_contexts(tmp_path
     engine = CodexEngine(
         store=JsonlRolloutStore(sessions_dir=tmp_path / "sessions"),
         tools=ToolRegistry.default(),
-        config=CodexConfig(model_provider="lead", model="lead-m"),
+        config=CodexConfig(
+            model_provider="lead",
+            model="lead-m",
+            approval_policy=ApprovalPolicy.NEVER,
+        ),
         provider_factory=_factory,
     )
     thread = await engine.start_thread(cwd=str(workspace), provider="lead", model="lead-m")
@@ -578,7 +591,11 @@ async def test_strategy3_hierarchical_supervisor_delegate_fresh_worker(tmp_path:
     engine = CodexEngine(
         store=JsonlRolloutStore(sessions_dir=tmp_path / "sessions"),
         tools=ToolRegistry.default(),
-        config=CodexConfig(model_provider="lead", model="lead-m"),
+        config=CodexConfig(
+            model_provider="lead",
+            model="lead-m",
+            approval_policy=ApprovalPolicy.NEVER,
+        ),
         provider_factory=_factory,
     )
     thread = await engine.start_thread(cwd=str(workspace), provider="lead", model="lead-m")
@@ -659,7 +676,11 @@ async def test_strategy3_hierarchical_supervisor_supervisor_fixes_directly(
     engine = CodexEngine(
         store=JsonlRolloutStore(sessions_dir=tmp_path / "sessions"),
         tools=ToolRegistry.default(),
-        config=CodexConfig(model_provider="lead", model="lead-m"),
+        config=CodexConfig(
+            model_provider="lead",
+            model="lead-m",
+            approval_policy=ApprovalPolicy.NEVER,
+        ),
         provider_factory=_factory,
     )
     thread = await engine.start_thread(cwd=str(workspace), provider="lead", model="lead-m")
@@ -757,7 +778,11 @@ async def test_strategy3_hierarchical_supervisor_hybrid_escalates_after_worker_r
     engine = CodexEngine(
         store=JsonlRolloutStore(sessions_dir=tmp_path / "sessions"),
         tools=ToolRegistry.default(),
-        config=CodexConfig(model_provider="lead", model="lead-m"),
+        config=CodexConfig(
+            model_provider="lead",
+            model="lead-m",
+            approval_policy=ApprovalPolicy.NEVER,
+        ),
         provider_factory=_factory,
     )
     thread = await engine.start_thread(cwd=str(workspace), provider="lead", model="lead-m")
@@ -831,7 +856,11 @@ async def test_cross_role_worker_failover_on_http_402_records_notice(tmp_path: P
     engine = CodexEngine(
         store=JsonlRolloutStore(sessions_dir=tmp_path / "sessions"),
         tools=ToolRegistry.default(),
-        config=CodexConfig(model_provider="lead", model="lead-m"),
+        config=CodexConfig(
+            model_provider="lead",
+            model="lead-m",
+            approval_policy=ApprovalPolicy.NEVER,
+        ),
         provider_factory=_factory,
     )
     thread = await engine.start_thread(cwd=str(workspace), provider="lead", model="lead-m")
@@ -913,7 +942,11 @@ async def test_terminal_stagnated_after_stall_limit(tmp_path: Path) -> None:
     engine = CodexEngine(
         store=JsonlRolloutStore(sessions_dir=tmp_path / "sessions"),
         tools=ToolRegistry.default(),
-        config=CodexConfig(model_provider="lead", model="lead-m"),
+        config=CodexConfig(
+            model_provider="lead",
+            model="lead-m",
+            approval_policy=ApprovalPolicy.NEVER,
+        ),
         provider_factory=_factory,
     )
     thread = await engine.start_thread(cwd=str(workspace), provider="lead", model="lead-m")
@@ -996,7 +1029,11 @@ async def test_terminal_budget_exceeded_and_best_of_n_rollback(tmp_path: Path) -
     engine = CodexEngine(
         store=JsonlRolloutStore(sessions_dir=tmp_path / "sessions"),
         tools=ToolRegistry.default(),
-        config=CodexConfig(model_provider="lead", model="lead-m"),
+        config=CodexConfig(
+            model_provider="lead",
+            model="lead-m",
+            approval_policy=ApprovalPolicy.NEVER,
+        ),
         provider_factory=_factory,
     )
     thread = await engine.start_thread(cwd=str(workspace), provider="lead", model="lead-m")

@@ -73,6 +73,8 @@ def _build_catalog(config: CodexConfig) -> dict[str, PermissionProfile]:
         for key, profile in BUILTIN_PERMISSION_PROFILES.items()
     }
     for key, profile in config.permissions.items():
+        if key in BUILTIN_PERMISSION_PROFILES:
+            raise ValueError(f"Cannot override built-in permission profile '{key}'.")
         catalog[key] = profile
     return catalog
 
@@ -132,6 +134,15 @@ def validate_permission_config(config: CodexConfig) -> None:
             f"Conflicting permission configuration: explicit legacy sandbox_mode="
             f"'{config.sandbox_mode.value}' (implies '{expected_builtin}') is incompatible "
             f"with default_permissions='{config.default_permissions}'."
+        )
+
+    if config.sandbox_mode == SandboxMode.READ_ONLY and any(
+        entry.writable_roots for _name, entry in chain
+    ):
+        raise ValueError(
+            f"Conflicting permission configuration: explicit legacy sandbox_mode="
+            f"'{config.sandbox_mode.value}' cannot be combined with "
+            f"default_permissions='{config.default_permissions}' that declares writable_roots."
         )
 
 

@@ -27,6 +27,7 @@ from codex_core.compaction import (
     DEFAULT_MAX_TOOL_OUTPUT_TOKENS,
     ContextCompactor,
     is_context_overflow_error,
+    restore_messages_from_compaction,
     truncate_middle_out,
 )
 from codex_core.config_loader import load_config
@@ -39,8 +40,8 @@ from codex_core.failover import (
 from codex_core.fake_provider import FakeModelProvider
 from codex_core.instructions import load_agents_instructions
 from codex_core.interfaces import ApprovalGate, ModelChunk, ModelProvider, ToolResult
+from codex_core.memories import redact_text
 from codex_core.paths import resolve_chat_storage_root
-from codex_core.process import run_command_bounded
 from codex_core.providers import (
     ProviderError,
     StreamIdleTimeoutError,
@@ -48,6 +49,7 @@ from codex_core.providers import (
     is_retryable_stream_error,
 )
 from codex_core.rollout import JsonlRolloutStore
+from codex_core.sandbox import SandboxUnavailableError, execute_sandboxed_command
 from codex_core.security import build_sanitized_env
 from codex_core.skills import (
     build_skills_index_prompt,
@@ -132,6 +134,10 @@ ToolThreadItem = (
 
 _CURRENT_THREAD_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "codex_current_thread_id",
+    default=None,
+)
+_CURRENT_WORK_MODE: contextvars.ContextVar[WorkMode | None] = contextvars.ContextVar(
+    "codex_current_work_mode",
     default=None,
 )
 _SUBAGENT_COLLAB_TOOLS: frozenset[str] = frozenset(
@@ -729,7 +735,12 @@ class CodexEngine:
         )
         self._compactor: ContextCompactor = ContextCompactor()
         self._tools: ToolRegistry = (
-            tools if tools is not None else ToolRegistry.default(config=self._config)
+            tools
+            if tools is not None
+            else ToolRegistry.default(
+                config=self._config,
+                config_provider=self._current_effective_config,
+            )
         )
         self._approval_gate: ApprovalGate | None = approval_gate
         self._execpolicy: ExecPolicyEngine | None = execpolicy
@@ -754,7 +765,8 @@ class CodexEngine:
             if visual_qa is not None
             else VisualQARunner(
                 self._workflow_store.root_dir,
-                shell_environment_policy=self._config.shell_environment_policy,
+                config=self._config,
+                config_provider=self._current_effective_config,
             )
         )
 
@@ -763,8 +775,11 @@ class CodexEngine:
         self._active_turn_meta: dict[
             tuple[str, str], tuple[Thread, Turn, EventCallback | None]
         ] = {}
+        self._interrupt_pending_turns: set[tuple[str, str]] = set()
+        self._turn_event_subscribers: dict[tuple[str, str], list[EventCallback]] = {}
         self._pending_steers: dict[tuple[str, str], list[list[InputItem]]] = {}
         self._idempotency: dict[tuple[str, str], Turn] = {}
+        self._thread_turn_start_locks: dict[str, asyncio.Lock] = {}
         self._thread_messages: dict[str, list[dict[str, Any]]] = {}
         self._thread_last_usage: dict[str, tuple[int, int]] = {}
         self._thread_body_parts: dict[str, list[str]] = {}
@@ -808,10 +823,18 @@ class CodexEngine:
 
             self._subagents = SubagentManager(self, max_concurrent=None)
             for subagent_tool in (
-                SpawnAgentTool(self._subagents, _CURRENT_THREAD_ID.get),
-                WaitAgentTool(self._subagents),
-                SendInputTool(self._subagents),
-                CloseAgentTool(self._subagents),
+                SpawnAgentTool(
+                    self._subagents,
+                    _CURRENT_THREAD_ID.get,
+                    parent_work_mode_getter=self._get_current_work_mode,
+                ),
+                WaitAgentTool(self._subagents, _CURRENT_THREAD_ID.get),
+                SendInputTool(
+                    self._subagents,
+                    _CURRENT_THREAD_ID.get,
+                    parent_work_mode_getter=self._get_current_work_mode,
+                ),
+                CloseAgentTool(self._subagents, _CURRENT_THREAD_ID.get),
                 ListAgentsTool(self._subagents, _CURRENT_THREAD_ID.get),
             ):
                 if self._tools.get(subagent_tool.name) is None:
@@ -869,7 +892,7 @@ class CodexEngine:
         return load_config().config
 
     def update_config(self, config: CodexConfig) -> None:
-        """Update active configuration, invalidate cached providers, and sync storage root."""
+        """Update active configuration, sync tools/visual QA, and invalidate cached providers."""
         prev_policy = self._config.approval_policy
         copied = config.model_copy(deep=True)
         self._explicit_config = copied
@@ -881,6 +904,8 @@ class CodexEngine:
                 if cur_policy == prev_policy:
                     self._thread_approval_policies[thread_id] = copied.approval_policy
         self._thread_providers.clear()
+        self._tools.update_config(copied)
+        self._visual_qa.update_config(copied)
 
         if not self._explicit_store:
             new_root = resolve_chat_storage_root(copied)
@@ -900,9 +925,50 @@ class CodexEngine:
                 self._thread_last_task_id.clear()
                 self._thread_open_task_prompt.clear()
 
+    def _current_effective_config(self) -> CodexConfig:
+        """Resolve the active thread config if inside a turn, otherwise the engine config."""
+        current_tid = _CURRENT_THREAD_ID.get()
+        if current_tid is not None:
+            thread_cfg = self._thread_configs.get(current_tid)
+            if thread_cfg is not None:
+                return thread_cfg
+        return self._config
+
+    def _get_current_work_mode(self) -> WorkMode | None:
+        """Resolve the active ``WorkMode`` for the currently executing thread."""
+        mode = _CURRENT_WORK_MODE.get()
+        if mode is not None:
+            return mode
+        current_tid = _CURRENT_THREAD_ID.get()
+        if current_tid is None:
+            return None
+        fallback_mode: WorkMode | None = None
+        for key, meta in self._active_turn_meta.items():
+            if key[0] != current_tid:
+                continue
+            turn_mode = meta[1].mode
+            if turn_mode in _READ_ONLY_WORK_MODES:
+                return turn_mode
+            fallback_mode = turn_mode
+        return fallback_mode
+
     @property
     def approval_gate(self) -> ApprovalGate | None:
         return self._approval_gate
+
+    def set_approval_gate(self, approval_gate: ApprovalGate | None) -> None:
+        """Attach or replace the engine's ``ApprovalGate``."""
+        self._approval_gate = approval_gate
+
+    async def shutdown_workflows(self, *, timeout: float = 5.0) -> None:
+        """Cancel and await any active background workflow tasks without creating a runner."""
+        if self._workflow_runner is not None:
+            await self._workflow_runner.shutdown(timeout=timeout)
+
+    async def _save_thread_and_sync_seq(self, thread: Thread) -> None:
+        """Persist thread metadata and sync ``_seq`` with any durable metadata event."""
+        await self._store.save_thread(thread)
+        self._seq[thread.id] = max(self._seq.get(thread.id, 0), thread.last_seq)
 
     @property
     def execpolicy(self) -> ExecPolicyEngine | None:
@@ -1123,7 +1189,7 @@ class CodexEngine:
             )
 
     def _record_event_body_text(self, thread_id: str, event: ProtocolEvent) -> None:
-        chunk = extract_event_text(event).strip()
+        chunk = redact_text(extract_event_text(event).strip())
         if not chunk:
             return
         parts = self._thread_body_parts.setdefault(thread_id, [])
@@ -1134,12 +1200,12 @@ class CodexEngine:
         if self._index is None or thread.ephemeral:
             return
         if body_text is not None:
-            resolved_body = body_text
+            resolved_body = redact_text(body_text)
         elif thread.id in self._thread_body_parts:
-            resolved_body = "\n".join(self._thread_body_parts[thread.id])
+            resolved_body = redact_text("\n".join(self._thread_body_parts[thread.id]))
         else:
             events = await self._store.read_events(thread.id, after_seq=0)
-            resolved_body = extract_body_text(events)
+            resolved_body = redact_text(extract_body_text(events))
             self._thread_body_parts[thread.id] = [resolved_body] if resolved_body else []
         await self._index.upsert_thread(thread, body_text=resolved_body)
 
@@ -1160,7 +1226,7 @@ class CodexEngine:
             self._record_event_body_text(thread.id, stamped)
             if not thread.ephemeral:
                 await self._store.append_event(thread.id, stamped, fsync=fsync)
-            await self._store.save_thread(thread)
+            await self._save_thread_and_sync_seq(thread)
             if (
                 not thread.ephemeral
                 and self._index is not None
@@ -1261,7 +1327,7 @@ class CodexEngine:
         event = ThreadStartedEvent(seq=1, thread=thread.model_copy(deep=True))
         if not ephemeral:
             await self._store.append_event(thread.id, event, fsync=True)
-        await self._store.save_thread(thread)
+        await self._save_thread_and_sync_seq(thread)
         if not ephemeral:
             await self._sync_index(thread, body_text="")
         if on_event is not None:
@@ -1333,6 +1399,7 @@ class CodexEngine:
 
         # Track tool_call_id -> (item_id, turn_id, last_execution_status)
         tool_states: dict[str, tuple[str, str, ToolExecutionStatus]] = {}
+        completed_item_tool_call_ids: set[str] = set()
         for ev in events:
             if isinstance(ev, ItemStartedEvent):
                 tc_id = _extract_item_tool_call_id(ev.item)
@@ -1354,6 +1421,7 @@ class CodexEngine:
             elif isinstance(ev, ItemCompletedEvent):
                 tc_id = _extract_item_tool_call_id(ev.item)
                 if tc_id is not None:
+                    completed_item_tool_call_ids.add(tc_id)
                     if isinstance(
                         ev.item,
                         CommandExecutionItem
@@ -1371,7 +1439,13 @@ class CodexEngine:
 
         unknown_tool_call_ids: list[str] = []
         for tool_call_id, (item_id, turn_id, last_status) in tool_states.items():
-            if last_status in _RECOVERABLE_CRASH_STATUSES:
+            has_completed_item = tool_call_id in completed_item_tool_call_ids
+            if last_status == ToolExecutionStatus.UNKNOWN:
+                unknown_tool_call_ids.append(tool_call_id)
+            elif not has_completed_item and (
+                last_status in _RECOVERABLE_CRASH_STATUSES
+                or last_status in {ToolExecutionStatus.COMPLETED, ToolExecutionStatus.FAILED}
+            ):
                 await self._emit(
                     thread,
                     ItemStatusChangedEvent(
@@ -1384,8 +1458,6 @@ class CodexEngine:
                     fsync=True,
                     on_event=on_event,
                 )
-                unknown_tool_call_ids.append(tool_call_id)
-            elif last_status == ToolExecutionStatus.UNKNOWN:
                 unknown_tool_call_ids.append(tool_call_id)
 
         # Rebuild in-memory message history so UNKNOWN tool notices are immediately injected.
@@ -1581,7 +1653,7 @@ class CodexEngine:
 
         if not forked.ephemeral:
             await self._store.replace_events(forked.id, forked_events)
-        await self._store.save_thread(forked)
+        await self._save_thread_and_sync_seq(forked)
 
         body_text = extract_body_text(forked_events)
         self._thread_body_parts[forked.id] = [body_text] if body_text else []
@@ -1618,7 +1690,7 @@ class CodexEngine:
         thread.last_seq = kept[-1].seq
         thread.updated_at = _utcnow()
         self._seq[thread_id] = thread.last_seq
-        await self._store.save_thread(thread)
+        await self._save_thread_and_sync_seq(thread)
         await self._sync_index(thread, body_text=body_text)
         return thread
 
@@ -1679,7 +1751,7 @@ class CodexEngine:
             raise KeyError(f"Thread not found: {thread_id}")
         thread.archived = archived
         thread.updated_at = _utcnow()
-        await self._store.save_thread(thread)
+        await self._save_thread_and_sync_seq(thread)
         await self._sync_index(thread)
         return thread
 
@@ -1704,7 +1776,10 @@ class CodexEngine:
         self._thread_providers.pop(thread_id, None)
         self._thread_approval_policies.pop(thread_id, None)
         self._thread_emit_locks.pop(thread_id, None)
+        self._thread_turn_start_locks.pop(thread_id, None)
         self._subagent_depths.pop(thread_id, None)
+        for idem_key in [k for k in self._idempotency if k[0] == thread_id]:
+            self._idempotency.pop(idem_key, None)
         return deleted_store or deleted_index
 
     async def rebuild_index(self) -> int:
@@ -1751,6 +1826,7 @@ class CodexEngine:
             ]
             prior_events = await self._store.read_events(thread.id, after_seq=0)
             tool_names: dict[str, str] = {}
+            tool_last_statuses: dict[str, ToolExecutionStatus] = {}
             completed_tool_call_ids: set[str] = set()
             for ev in prior_events:
                 if ev.seq > self._seq[thread.id]:
@@ -1759,11 +1835,25 @@ class CodexEngine:
                     tc_id = _extract_item_tool_call_id(ev.item)
                     if tc_id is not None:
                         tool_names[tc_id] = _extract_item_tool_name(ev.item)
+                        if isinstance(
+                            ev.item,
+                            CommandExecutionItem
+                            | FileChangeItem
+                            | McpToolCallItem
+                            | CollabToolCallItem
+                            | WebSearchItem,
+                        ):
+                            tool_last_statuses[tc_id] = ev.item.execution_status
+                        else:
+                            tool_last_statuses[tc_id] = ToolExecutionStatus.PLANNED
+                elif isinstance(ev, ItemStatusChangedEvent):
+                    tool_last_statuses[ev.tool_call_id] = ev.execution_status
                 elif isinstance(ev, ItemCompletedEvent):
                     tc_id = _extract_item_tool_call_id(ev.item)
                     if tc_id is not None:
                         tool_names[tc_id] = _extract_item_tool_name(ev.item)
                         completed_tool_call_ids.add(tc_id)
+                        tool_last_statuses[tc_id] = _map_item_status_to_exec_status(ev.item.status)
 
             def _append_replayed_tool(
                 target: list[dict[str, Any]],
@@ -1802,13 +1892,10 @@ class CodexEngine:
                     elif isinstance(item, AgentMessageItem):
                         messages.append({"role": "assistant", "content": item.text})
                     elif isinstance(item, ContextCompactionItem):
-                        system_msg = messages[0]
-                        recent = messages[1:][-4:] if len(messages) > 5 else []
-                        messages = [
-                            system_msg,
-                            {"role": "system", "content": item.summary},
-                            *recent,
-                        ]
+                        messages = restore_messages_from_compaction(
+                            item,
+                            prior_messages=messages,
+                        )
                     elif isinstance(item, FunctionCallOutputItem):
                         _append_replayed_tool(
                             messages,
@@ -1881,6 +1968,41 @@ class CodexEngine:
                         {},
                         _unknown_tool_notice(ev.tool_call_id, tool_name),
                     )
+            for tc_id, last_status in tool_last_statuses.items():
+                if (
+                    tc_id not in completed_tool_call_ids
+                    and tc_id not in injected_unknown_ids
+                    and last_status
+                    in (
+                        _RECOVERABLE_CRASH_STATUSES
+                        | {
+                            ToolExecutionStatus.COMPLETED,
+                            ToolExecutionStatus.FAILED,
+                            ToolExecutionStatus.UNKNOWN,
+                        }
+                    )
+                ):
+                    injected_unknown_ids.add(tc_id)
+                    tool_name = tool_names.get(tc_id, "unknown_tool")
+                    _append_replayed_tool(
+                        messages,
+                        tc_id,
+                        tool_name,
+                        {},
+                        _unknown_tool_notice(tc_id, tool_name),
+                    )
+            if not messages or messages[0].get("role") != "system":
+                messages.insert(
+                    0,
+                    {
+                        "role": "system",
+                        "content": _build_system_prompt(
+                            thread.cwd,
+                            instructions,
+                            system_prompt=cfg.effective_system_prompt(),
+                        ),
+                    },
+                )
             self._thread_messages[thread.id] = messages
         elif not messages or messages[0].get("role") != "system":
             messages.insert(
@@ -1972,7 +2094,21 @@ class CodexEngine:
         for stale_key in stale_keys:
             self._active_turns.pop(stale_key, None)
             self._active_turn_meta.pop(stale_key, None)
+            self._turn_event_subscribers.pop(stale_key, None)
+            self._interrupt_pending_turns.discard(stale_key)
         return active
+
+    def is_interrupt_pending(self, thread_id: str, turn_id: str = "") -> bool:
+        """Return True if an active turn on ``thread_id`` has a pending interruption."""
+        for key in list(self._interrupt_pending_turns):
+            tid, existing_turn_id = key
+            task = self._active_turns.get(key)
+            if task is None or task.done():
+                self._interrupt_pending_turns.discard(key)
+                continue
+            if tid == thread_id and (not turn_id or existing_turn_id == turn_id):
+                return True
+        return False
 
     async def start_turn_task(
         self,
@@ -1983,6 +2119,7 @@ class CodexEngine:
         provider: str | None = None,
         model: str | None = None,
         reasoning_effort: ReasoningEffort | None = None,
+        approval_policy: ApprovalPolicy | None = None,
         idempotency_key: str | None = None,
         output_schema: dict[str, Any] | None = None,
         goal_verify_command: str | None = None,
@@ -1993,98 +2130,134 @@ class CodexEngine:
         on_event: EventCallback | None = None,
     ) -> tuple[Turn, asyncio.Task[Turn]]:
         """Start a turn in a background ``asyncio.Task`` and immediately return ``(turn, task)``."""
-        if idempotency_key is not None:
-            existing = self._idempotency.get((thread_id, idempotency_key))
-            if existing is not None:
-                active_task = self._active_turns.get((thread_id, existing.id))
-                if active_task is not None and not active_task.done():
-                    return existing, active_task
-                return existing, asyncio.create_task(
-                    _return_existing_turn(existing),
-                    name=f"codex-turn-idempotent-{existing.id}",
-                )
+        start_lock = self._thread_turn_start_locks.setdefault(thread_id, asyncio.Lock())
+        async with start_lock:
+            if idempotency_key is not None:
+                existing = self._idempotency.get((thread_id, idempotency_key))
+                if existing is None:
+                    reconstruct_fn = getattr(self._store, "reconstruct_idempotency_map", None)
+                    if callable(reconstruct_fn):
+                        recovered_map = await reconstruct_fn(thread_id)
+                        for rec_key, rec in recovered_map.items():
+                            cached_key = (thread_id, rec_key)
+                            if cached_key not in self._idempotency:
+                                self._idempotency[cached_key] = rec.to_turn()
+                        existing = self._idempotency.get((thread_id, idempotency_key))
+                if existing is not None:
+                    existing_key = (thread_id, existing.id)
+                    active_task = self._active_turns.get(existing_key)
+                    if active_task is not None and not active_task.done():
+                        if on_event is not None:
+                            subscribers = self._turn_event_subscribers.setdefault(existing_key, [])
+                            if on_event not in subscribers:
+                                subscribers.append(on_event)
+                        return existing, active_task
+                    return existing, asyncio.create_task(
+                        _return_existing_turn(existing),
+                        name=f"codex-turn-idempotent-{existing.id}",
+                    )
 
-        thread = await self._store.get_thread(thread_id)
-        if thread is None:
-            raise KeyError(f"Thread not found: {thread_id}")
+            thread = await self._store.get_thread(thread_id)
+            if thread is None:
+                raise KeyError(f"Thread not found: {thread_id}")
 
-        if self._has_active_turn_for_thread(thread_id):
-            raise RuntimeError(f"Thread '{thread_id}' already has an active turn")
+            if self._has_active_turn_for_thread(thread_id):
+                if self.is_interrupt_pending(thread_id):
+                    raise RuntimeError(
+                        f"Thread '{thread_id}' already has an active turn (interruption pending)"
+                    )
+                raise RuntimeError(f"Thread '{thread_id}' already has an active turn")
 
-        thread_updated = False
-        if provider is not None and provider != thread.provider:
-            thread.provider = provider
-            self._thread_providers.pop(thread_id, None)
-            thread_updated = True
-        if model is not None and model != thread.model:
-            thread.model = model
-            thread_updated = True
-        if reasoning_effort is not None and reasoning_effort != thread.reasoning_effort:
-            thread.reasoning_effort = reasoning_effort
-            thread_updated = True
-        if thread_updated:
-            await self._store.save_thread(thread)
-            if not thread.ephemeral:
-                await self._sync_index(thread)
+            thread_updated = False
+            if provider is not None and provider != thread.provider:
+                thread.provider = provider
+                self._thread_providers.pop(thread_id, None)
+                thread_updated = True
+            if model is not None and model != thread.model:
+                thread.model = model
+                thread_updated = True
+            if reasoning_effort is not None and reasoning_effort != thread.reasoning_effort:
+                thread.reasoning_effort = reasoning_effort
+                thread_updated = True
+            if thread_updated:
+                await self._save_thread_and_sync_seq(thread)
+                if not thread.ephemeral:
+                    await self._sync_index(thread)
 
-        await self._ensure_open_task_state(thread_id)
-        rendered_input = _render_inputs(inputs)
-        is_empty_resume = _is_empty_resume_inputs(inputs, rendered_input)
-        norm_input = _normalize_prompt_key(rendered_input)
-        open_task_id = self._thread_open_task_id.get(thread_id)
-        last_task_id = self._thread_last_task_id.get(thread_id)
-        open_prompt = self._thread_open_task_prompt.get(thread_id)
+            if approval_policy is not None:
+                self._thread_approval_policies[thread_id] = approval_policy
 
-        turn = Turn(
-            thread_id=thread_id,
-            workflow_id=workflow_id,
-            phase=phase,
-            idempotency_key=idempotency_key,
-            mode=mode,
-            status=TurnStatus.RUNNING,
-        )
-        if is_empty_resume and (open_task_id or last_task_id):
-            turn.task_id = open_task_id or last_task_id
-            turn.is_continuation = True
-        elif open_task_id is not None and (
-            _is_continuation_text(rendered_input)
-            or (open_prompt is not None and norm_input == open_prompt)
-        ):
-            turn.task_id = open_task_id
-            turn.is_continuation = True
-        else:
-            turn.task_id = turn.id
-            turn.is_continuation = False
-            if norm_input:
-                self._thread_open_task_prompt[thread_id] = norm_input
+            await self._ensure_open_task_state(thread_id)
+            rendered_input = _render_inputs(inputs)
+            is_empty_resume = _is_empty_resume_inputs(inputs, rendered_input)
+            norm_input = _normalize_prompt_key(rendered_input)
+            open_task_id = self._thread_open_task_id.get(thread_id)
+            last_task_id = self._thread_last_task_id.get(thread_id)
+            open_prompt = self._thread_open_task_prompt.get(thread_id)
+
+            turn = Turn(
+                thread_id=thread_id,
+                workflow_id=workflow_id,
+                phase=phase,
+                idempotency_key=idempotency_key,
+                mode=mode,
+                status=TurnStatus.RUNNING,
+            )
+            if is_empty_resume and (open_task_id or last_task_id):
+                turn.task_id = open_task_id or last_task_id
+                turn.is_continuation = True
+            elif open_task_id is not None and (
+                _is_continuation_text(rendered_input)
+                or (open_prompt is not None and norm_input == open_prompt)
+            ):
+                turn.task_id = open_task_id
+                turn.is_continuation = True
             else:
-                self._thread_open_task_prompt.pop(thread_id, None)
+                turn.task_id = turn.id
+                turn.is_continuation = False
+                if norm_input:
+                    self._thread_open_task_prompt[thread_id] = norm_input
+                else:
+                    self._thread_open_task_prompt.pop(thread_id, None)
 
-        self._thread_open_task_id[thread_id] = turn.task_id or turn.id
-        self._thread_last_task_id[thread_id] = turn.task_id or turn.id
+            self._thread_open_task_id[thread_id] = turn.task_id or turn.id
+            self._thread_last_task_id[thread_id] = turn.task_id or turn.id
 
-        if idempotency_key is not None:
-            self._idempotency[(thread_id, idempotency_key)] = turn
+            if idempotency_key is not None:
+                self._idempotency[(thread_id, idempotency_key)] = turn
 
-        await self._store.save_turn(turn)
-        key = (thread_id, turn.id)
-        self._active_turn_meta[key] = (thread, turn, on_event)
-        task = asyncio.create_task(
-            self._execute_turn(
-                thread=thread,
-                turn=turn,
-                inputs=list(inputs),
-                reasoning_effort=reasoning_effort,
-                output_schema=output_schema,
-                goal_verify_command=goal_verify_command,
-                max_goal_rounds=max_goal_rounds,
-                workflow_config=workflow_config,
-                on_event=on_event,
-            ),
-            name=f"codex-turn-{turn.id}",
-        )
-        self._active_turns[key] = task
-        return turn, task
+            await self._store.save_turn(turn)
+            key = (thread_id, turn.id)
+            turn_subscribers: list[EventCallback] = [on_event] if on_event is not None else []
+            self._turn_event_subscribers[key] = turn_subscribers
+
+            async def _dispatch_turn_event(ev: ProtocolEvent) -> None:
+                callbacks = list(self._turn_event_subscribers.get(key, ()))
+                if callbacks:
+                    for cb in callbacks:
+                        await cb(ev)
+                elif not thread.ephemeral and self._global_event_listener is not None:
+                    await self._global_event_listener(ev)
+
+            fanout_callback: EventCallback = _dispatch_turn_event
+            self._active_turn_meta[key] = (thread, turn, fanout_callback)
+            task = asyncio.create_task(
+                self._execute_turn(
+                    thread=thread,
+                    turn=turn,
+                    inputs=list(inputs),
+                    reasoning_effort=reasoning_effort,
+                    approval_policy=approval_policy,
+                    output_schema=output_schema,
+                    goal_verify_command=goal_verify_command,
+                    max_goal_rounds=max_goal_rounds,
+                    workflow_config=workflow_config,
+                    on_event=fanout_callback,
+                ),
+                name=f"codex-turn-{turn.id}",
+            )
+            self._active_turns[key] = task
+            return turn, task
 
     async def run_turn(
         self,
@@ -2095,6 +2268,7 @@ class CodexEngine:
         provider: str | None = None,
         model: str | None = None,
         reasoning_effort: ReasoningEffort | None = None,
+        approval_policy: ApprovalPolicy | None = None,
         idempotency_key: str | None = None,
         output_schema: dict[str, Any] | None = None,
         goal_verify_command: str | None = None,
@@ -2112,6 +2286,7 @@ class CodexEngine:
             provider=provider,
             model=model,
             reasoning_effort=reasoning_effort,
+            approval_policy=approval_policy,
             idempotency_key=idempotency_key,
             output_schema=output_schema,
             goal_verify_command=goal_verify_command,
@@ -2123,11 +2298,19 @@ class CodexEngine:
         )
         return await task
 
-    async def interrupt_turn(self, thread_id: str, turn_id: str = "") -> bool:
+    async def interrupt_turn(
+        self,
+        thread_id: str,
+        turn_id: str = "",
+        *,
+        timeout: float = 5.0,
+    ) -> bool:
         """Cancel an active turn task and wait for its ``INTERRUPTED`` completion event.
 
         If ``turn_id`` is empty or no longer matches, falls back to cancelling any active turn
-        running on ``thread_id`` so a thread can never remain wedged by a stale turn ID.
+        running on ``thread_id``. When cancellation cleanup exceeds ``timeout``, the active
+        turn remains tracked as interruption-pending until the task actually terminates so
+        overlapping turns and duplicate terminal events can never occur (returns ``False``).
         """
         key = (thread_id, turn_id)
         task = self._active_turns.get(key)
@@ -2155,18 +2338,28 @@ class CodexEngine:
                     child_id = str(agent["child_thread_id"])
                     await self._subagents.close_agent(child_id)
 
+        self._interrupt_pending_turns.add(key)
         task.cancel()
         timed_out = False
         try:
-            await asyncio.wait_for(asyncio.shield(task), timeout=5.0)
+            await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
         except asyncio.CancelledError:
             pass
         except TimeoutError:
             timed_out = True
-        finally:
-            self._active_turns.pop(key, None)
-            self._active_turn_meta.pop(key, None)
-            self._pending_steers.pop(key, None)
+
+        if not task.done():
+            # Keep `_active_turns[key]` intact until the single turn-owner `finally:` block
+            # cleans up after the cancelled task actually finishes.
+            return False
+
+        # Task is definitely done: clean up any residual tracking and emit terminal event ONLY
+        # if the task was cancelled before `_execute_turn` ever ran.
+        self._interrupt_pending_turns.discard(key)
+        self._active_turns.pop(key, None)
+        self._active_turn_meta.pop(key, None)
+        self._pending_steers.pop(key, None)
+        self._turn_event_subscribers.pop(key, None)
 
         if meta is not None:
             thread, turn, on_event = meta
@@ -2186,9 +2379,7 @@ class CodexEngine:
                     fsync=True,
                     on_event=on_event,
                 )
-        if timed_out:
-            task.cancel()
-        return True
+        return not timed_out
 
     async def _decline_tool_call(
         self,
@@ -2292,7 +2483,8 @@ class CodexEngine:
                 on_event=on_event,
             )
 
-        # Execpolicy enforcement: block FORBIDDEN shell commands before approval or execution.
+        # Execpolicy enforcement: block FORBIDDEN shell commands and escalate PROMPT to approval.
+        execpolicy_prompt_reason: str | None = None
         if (
             parse_error is None
             and tool_name == "run_command"
@@ -2312,13 +2504,43 @@ class CodexEngine:
                     message=f"Command blocked by execpolicy: {reason}",
                     on_event=on_event,
                 )
+            if verdict.decision == ExecDecision.PROMPT:
+                execpolicy_prompt_reason = (
+                    verdict.reason or "command requires explicit approval by execpolicy"
+                )
 
-        if (
+        requires_approval = (
             parse_error is None
             and tool is not None
-            and is_mutating
-            and self._approval_gate is not None
-        ):
+            and (
+                (is_mutating and approval_policy != ApprovalPolicy.NEVER)
+                or execpolicy_prompt_reason is not None
+            )
+        )
+
+        if requires_approval:
+            if self._approval_gate is None:
+                if execpolicy_prompt_reason is not None:
+                    missing_gate_msg = (
+                        f"Command requires approval by execpolicy ({execpolicy_prompt_reason}), "
+                        "but no approval gate is configured (fail-closed)."
+                    )
+                else:
+                    missing_gate_msg = (
+                        f"Mutating tool '{tool_name}' requires approval under policy "
+                        f"'{approval_policy.value}', but no approval gate is configured "
+                        "(fail-closed)."
+                    )
+                return await self._decline_tool_call(
+                    thread=thread,
+                    turn=turn,
+                    item=item,
+                    tool_call_id=tool_call_id,
+                    tool_name=tool_name,
+                    message=missing_gate_msg,
+                    on_event=on_event,
+                )
+
             _set_execution_status(item, ToolExecutionStatus.AWAITING_APPROVAL)
             await self._emit(
                 thread,
@@ -2333,18 +2555,28 @@ class CodexEngine:
                 on_event=on_event,
             )
 
+            effective_gate_policy = (
+                ApprovalPolicy.ON_REQUEST
+                if execpolicy_prompt_reason is not None
+                else approval_policy
+            )
+            gate_details: dict[str, Any] = {
+                "tool": tool_name,
+                "arguments": arguments,
+                "tool_call_id": tool_call_id,
+                "approval_policy": effective_gate_policy.value,
+            }
+            if execpolicy_prompt_reason is not None:
+                gate_details["execpolicy_prompt"] = True
+                gate_details["execpolicy_reason"] = execpolicy_prompt_reason
+
             decision = await self._approval_gate.request_approval(
                 thread_id=thread.id,
                 turn_id=turn.id,
                 item_id=item.id,
                 kind=approval_kind,
                 summary=summary,
-                details={
-                    "tool": tool_name,
-                    "arguments": arguments,
-                    "tool_call_id": tool_call_id,
-                    "approval_policy": approval_policy.value,
-                },
+                details=gate_details,
             )
 
             if decision == ApprovalDecision.CANCEL:
@@ -2374,7 +2606,21 @@ class CodexEngine:
                 )
                 raise asyncio.CancelledError("Tool execution cancelled by approval gate")
 
-            if decision == ApprovalDecision.DECLINE:
+            if decision == ApprovalDecision.REDIRECT:
+                return await self._decline_tool_call(
+                    thread=thread,
+                    turn=turn,
+                    item=item,
+                    tool_call_id=tool_call_id,
+                    tool_name=tool_name,
+                    message=(
+                        "Tool execution redirected by approval gate; the original operation "
+                        "was not executed. Adjust your approach based on user guidance."
+                    ),
+                    on_event=on_event,
+                )
+
+            if decision not in (ApprovalDecision.ACCEPT, ApprovalDecision.ACCEPT_FOR_SESSION):
                 return await self._decline_tool_call(
                     thread=thread,
                     turn=turn,
@@ -2510,7 +2756,7 @@ class CodexEngine:
         goal_round: int,
         on_event: EventCallback | None,
     ) -> tuple[bool, str]:
-        """Run Goal Mode verification via ``run_command_bounded`` and emit a command item."""
+        """Run Goal Mode verification via ``execute_sandboxed_command`` and emit a command item."""
         verify_call_id = f"goal_verify_{goal_round}_{uuid4().hex[:8]}"
         verify_item = CommandExecutionItem(
             tool_call_id=verify_call_id,
@@ -2542,25 +2788,46 @@ class CodexEngine:
             on_event=on_event,
         )
 
+        effective_cfg = (
+            self._resolve_thread_config(thread) if thread.id in self._thread_configs else cfg
+        )
+        workspace_path = Path(thread.cwd)
         workspace_lock = self._get_workspace_lock(thread.cwd)
+        sandbox_error: str | None = None
+        cmd_result = None
         async with workspace_lock:
-            env = build_sanitized_env(cfg.shell_environment_policy)
-            cmd_result = await run_command_bounded(
-                command,
-                cwd=Path(thread.cwd),
-                env=env,
-                max_output_bytes=cfg.max_command_output_bytes,
-            )
+            env = build_sanitized_env(effective_cfg.shell_environment_policy)
+            try:
+                cmd_result = await execute_sandboxed_command(
+                    command,
+                    cwd=workspace_path,
+                    config=effective_cfg,
+                    workspace_root=workspace_path,
+                    env=env,
+                    max_output_bytes=effective_cfg.max_command_output_bytes,
+                )
+            except SandboxUnavailableError as exc:
+                sandbox_error = f"Sandbox unavailable (fail-closed): {exc}"
 
-        passed = not cmd_result.timed_out and cmd_result.exit_code == 0
-        exec_status = ToolExecutionStatus.COMPLETED if passed else ToolExecutionStatus.FAILED
-        item_status = ItemStatus.COMPLETED if passed else ItemStatus.FAILED
+        if sandbox_error is not None or cmd_result is None:
+            passed = False
+            exec_status = ToolExecutionStatus.FAILED
+            item_status = ItemStatus.FAILED
+            verify_item.stdout = ""
+            verify_item.stderr = sandbox_error or "Sandbox unavailable (fail-closed)."
+            verify_item.exit_code = None
+            verify_item.stdout_truncated = False
+            verify_item.stderr_truncated = False
+        else:
+            passed = not cmd_result.timed_out and cmd_result.exit_code == 0
+            exec_status = ToolExecutionStatus.COMPLETED if passed else ToolExecutionStatus.FAILED
+            item_status = ItemStatus.COMPLETED if passed else ItemStatus.FAILED
+            verify_item.stdout = cmd_result.stdout
+            verify_item.stderr = cmd_result.stderr
+            verify_item.exit_code = cmd_result.exit_code
+            verify_item.stdout_truncated = cmd_result.stdout_truncated
+            verify_item.stderr_truncated = cmd_result.stderr_truncated
 
-        verify_item.stdout = cmd_result.stdout
-        verify_item.stderr = cmd_result.stderr
-        verify_item.exit_code = cmd_result.exit_code
-        verify_item.stdout_truncated = cmd_result.stdout_truncated
-        verify_item.stderr_truncated = cmd_result.stderr_truncated
         verify_item.status = item_status
         verify_item.execution_status = exec_status
 
@@ -2587,6 +2854,9 @@ class CodexEngine:
             on_event=on_event,
         )
 
+        if sandbox_error is not None or cmd_result is None:
+            return False, f"Command: {command}\nerror: {verify_item.stderr}"
+
         lines = [f"Command: {command}", f"exit_code: {cmd_result.exit_code}"]
         if cmd_result.timed_out:
             lines.append("timed_out: true")
@@ -2603,6 +2873,7 @@ class CodexEngine:
         turn: Turn,
         inputs: list[InputItem],
         reasoning_effort: ReasoningEffort | None = None,
+        approval_policy: ApprovalPolicy | None = None,
         output_schema: dict[str, Any] | None = None,
         goal_verify_command: str | None = None,
         max_goal_rounds: int = 3,
@@ -2617,6 +2888,7 @@ class CodexEngine:
         model_stream_seconds = 0.0
         estimated_output_chars = 0
         current_thread_token = _CURRENT_THREAD_ID.set(thread.id)
+        current_work_mode_token = _CURRENT_WORK_MODE.set(turn.mode)
 
         def _compute_turn_metrics() -> tuple[float, float | None]:
             elapsed = round(max(0.0, time.monotonic() - turn_started_mono), 2)
@@ -2632,6 +2904,9 @@ class CodexEngine:
 
         try:
             messages, cfg, thread_approval_policy = await self._ensure_thread_state(thread)
+            if approval_policy is not None:
+                thread_approval_policy = approval_policy
+                self._thread_approval_policies[thread.id] = approval_policy
 
             if turn.mode == WorkMode.WORKFLOW:
                 await self._emit(
@@ -2694,9 +2969,6 @@ class CodexEngine:
                 self._thread_open_task_id.pop(thread.id, None)
                 self._thread_open_task_prompt.pop(thread.id, None)
                 await self._store.save_turn(turn)
-                self._active_turns.pop(key, None)
-                self._active_turn_meta.pop(key, None)
-                self._pending_steers.pop(key, None)
                 await self._emit(
                     thread,
                     TurnCompletedEvent(
@@ -3484,6 +3756,7 @@ class CodexEngine:
                 self._thread_open_task_id.pop(thread.id, None)
                 self._thread_open_task_prompt.pop(thread.id, None)
             await self._store.save_turn(turn)
+            self._interrupt_pending_turns.discard(key)
             self._active_turns.pop(key, None)
             self._active_turn_meta.pop(key, None)
             self._pending_steers.pop(key, None)
@@ -3512,6 +3785,7 @@ class CodexEngine:
             turn.completed_at = _utcnow()
             interrupted_text = partial_text or final_response
             await self._store.save_turn(turn)
+            self._interrupt_pending_turns.discard(key)
             self._active_turns.pop(key, None)
             self._active_turn_meta.pop(key, None)
             self._pending_steers.pop(key, None)
@@ -3537,6 +3811,7 @@ class CodexEngine:
             turn.error = str(exc)
             turn.completed_at = _utcnow()
             await self._store.save_turn(turn)
+            self._interrupt_pending_turns.discard(key)
             self._active_turns.pop(key, None)
             self._active_turn_meta.pop(key, None)
             self._pending_steers.pop(key, None)
@@ -3557,7 +3832,19 @@ class CodexEngine:
                 with contextlib.suppress(OSError, ValueError, FileNotFoundError):
                     cp_manager = self._resolve_checkpoint_manager(thread.cwd)
                     await asyncio.to_thread(cp_manager.record_agent_state, turn.checkpoint_ref)
+            if self._approval_gate is not None:
+                reset_fn = getattr(self._approval_gate, "reset", None)
+                if callable(reset_fn):
+                    try:
+                        sig = inspect.signature(reset_fn)
+                        if "thread_id" in sig.parameters and "turn_id" in sig.parameters:
+                            reset_fn(thread.id, turn.id)
+                    except (TypeError, ValueError):
+                        pass
+            _CURRENT_WORK_MODE.reset(current_work_mode_token)
             _CURRENT_THREAD_ID.reset(current_thread_token)
+            self._interrupt_pending_turns.discard(key)
             self._active_turns.pop(key, None)
             self._active_turn_meta.pop(key, None)
             self._pending_steers.pop(key, None)
+            self._turn_event_subscribers.pop(key, None)

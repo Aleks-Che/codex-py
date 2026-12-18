@@ -11,7 +11,9 @@ import re
 import shutil
 import stat
 import tempfile
+import threading
 import uuid
+import weakref
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -60,6 +62,155 @@ def _is_relative_to(child: Path, parent: Path) -> bool:
 
 def _same_path(first: Path, second: Path) -> bool:
     return os.path.normcase(str(first.resolve())) == os.path.normcase(str(second.resolve()))
+
+
+def _canonical_path_key(path: Path) -> str:
+    return os.path.normcase(str(path.resolve()))
+
+
+_REPO_LOCK_GUARD = threading.Lock()
+_REPO_LOCKS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[str, asyncio.Lock]
+] = weakref.WeakKeyDictionary()
+
+
+def _get_repo_handoff_lock(target_root: Path) -> asyncio.Lock:
+    """Return a per-event-loop asyncio.Lock keyed by canonical target repository path."""
+    loop = asyncio.get_running_loop()
+    key = _canonical_path_key(target_root)
+    with _REPO_LOCK_GUARD:
+        loop_locks = _REPO_LOCKS.get(loop)
+        if loop_locks is None:
+            loop_locks = {}
+            _REPO_LOCKS[loop] = loop_locks
+        lock = loop_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            loop_locks[key] = lock
+        return lock
+
+
+@dataclass(slots=True)
+class _TargetFileSnapshot:
+    """Pre-apply state of a single target path for atomic rollback on failure."""
+
+    path: Path
+    existed: bool
+    is_symlink: bool = False
+    symlink_target: str | None = None
+    content: bytes | None = None
+    mode: int | None = None
+
+
+def _validate_patch_rel_path(target_root: Path, rel_path: str) -> Path:
+    """Ensure a patch target path is relative and strictly contained within ``target_root``."""
+    if not rel_path or rel_path.startswith("/") or rel_path.startswith("\\"):
+        raise WorktreeError(f"Unsafe patch path outside repository: {rel_path!r}")
+    candidate_rel = Path(rel_path)
+    if (
+        candidate_rel.is_absolute()
+        or ".." in candidate_rel.parts
+        or not candidate_rel.parts
+        or candidate_rel.parts[0] == ".git"
+    ):
+        raise WorktreeError(f"Unsafe patch path outside repository: {rel_path!r}")
+    resolved_root = target_root.resolve()
+    target_path = resolved_root / candidate_rel
+    # Check lexical parent containment without following final symlink.
+    if not _is_relative_to(target_path.parent, resolved_root):
+        raise WorktreeError(f"Patch path escapes target repository: {rel_path!r}")
+    return target_path
+
+
+def _snapshot_target_paths(
+    target_root: Path,
+    rel_paths: list[str],
+) -> tuple[list[_TargetFileSnapshot], list[Path]]:
+    """Capture pre-apply state of all paths that a handoff patch will touch."""
+    resolved_root = target_root.resolve()
+    snapshots: list[_TargetFileSnapshot] = []
+    missing_dirs: list[Path] = []
+    seen_dirs: set[str] = set()
+
+    for rel_path in rel_paths:
+        target_path = _validate_patch_rel_path(resolved_root, rel_path)
+        if os.path.lexists(target_path):
+            if target_path.is_symlink():
+                snapshots.append(
+                    _TargetFileSnapshot(
+                        path=target_path,
+                        existed=True,
+                        is_symlink=True,
+                        symlink_target=os.readlink(target_path),
+                    )
+                )
+            elif target_path.is_file():
+                st = target_path.lstat()
+                snapshots.append(
+                    _TargetFileSnapshot(
+                        path=target_path,
+                        existed=True,
+                        content=target_path.read_bytes(),
+                        mode=stat.S_IMODE(st.st_mode),
+                    )
+                )
+            else:
+                raise WorktreeError(f"Unsupported non-file target path in handoff: {rel_path!r}")
+        else:
+            snapshots.append(_TargetFileSnapshot(path=target_path, existed=False))
+            parent = target_path.parent
+            while not _same_path(parent, resolved_root) and _is_relative_to(parent, resolved_root):
+                parent_key = _canonical_path_key(parent)
+                if not parent.exists() and parent_key not in seen_dirs:
+                    seen_dirs.add(parent_key)
+                    missing_dirs.append(parent)
+                parent = parent.parent
+
+    # Sort deepest directories first for clean post-rollback pruning.
+    missing_dirs.sort(key=lambda p: len(p.parts), reverse=True)
+    return snapshots, missing_dirs
+
+
+def _restore_target_paths(
+    snapshots: list[_TargetFileSnapshot],
+    missing_dirs: list[Path],
+) -> None:
+    """Restore target working tree paths to their exact pre-apply snapshot."""
+    for snap in snapshots:
+        if not snap.existed:
+            if os.path.lexists(snap.path):
+                with contextlib.suppress(OSError):
+                    if snap.path.is_dir() and not snap.path.is_symlink():
+                        _force_rmtree(snap.path)
+                    else:
+                        os.chmod(snap.path, stat.S_IWRITE | stat.S_IREAD)
+                        snap.path.unlink()
+            continue
+
+        snap.path.parent.mkdir(parents=True, exist_ok=True)
+        if os.path.lexists(snap.path):
+            if snap.path.is_dir() and not snap.path.is_symlink():
+                _force_rmtree(snap.path)
+            elif snap.is_symlink or snap.path.is_symlink():
+                snap.path.unlink()
+
+        if snap.is_symlink:
+            assert snap.symlink_target is not None
+            os.symlink(snap.symlink_target, snap.path)
+        else:
+            assert snap.content is not None
+            if os.path.lexists(snap.path):
+                with contextlib.suppress(OSError):
+                    os.chmod(snap.path, stat.S_IWRITE | stat.S_IREAD)
+            snap.path.write_bytes(snap.content)
+            if snap.mode is not None:
+                with contextlib.suppress(OSError):
+                    os.chmod(snap.path, snap.mode)
+
+    for directory in missing_dirs:
+        if directory.is_dir():
+            with contextlib.suppress(OSError):
+                directory.rmdir()
 
 
 def _force_rmtree(root: Path) -> None:
@@ -166,6 +317,22 @@ class WorktreeManager:
                 f"Not a git repository: {repo_path} ({stderr.strip() or 'git rev-parse failed'})"
             )
         return Path(stdout.strip()).resolve()
+
+    async def _resolve_git_common_dir(self, repo_path: Path) -> Path:
+        resolved = repo_path.resolve()
+        code, stdout, stderr = await self._run_git(
+            "rev-parse",
+            "--git-common-dir",
+            cwd=resolved,
+            env=_hardened_git_env(),
+        )
+        if code != 0 or not stdout.strip():
+            raise WorktreeError(
+                f"Failed to resolve git common directory for {repo_path}: "
+                f"{stderr.strip() or 'git rev-parse failed'}"
+            )
+        raw = Path(stdout.strip())
+        return (resolved / raw).resolve() if not raw.is_absolute() else raw.resolve()
 
     def _meta_path(self, wt_id: str) -> Path:
         return self._meta_dir / f"{wt_id}.json"
@@ -476,23 +643,62 @@ class WorktreeManager:
         worktree_path: Path,
         target_repo: Path,
     ) -> HandoffResult:
-        """Compute diff from worktree HEAD (without staging permanently) and apply cleanly."""
+        """Compute diff from worktree HEAD (without staging permanently) and apply atomically."""
         wt_root = await self._resolve_repo_root(worktree_path)
         target_root = await self._resolve_repo_root(target_repo)
 
+        if (
+            not _is_relative_to(wt_root, self.worktrees_dir)
+            or _same_path(wt_root, self.worktrees_dir)
+            or _is_relative_to(wt_root, self._meta_dir)
+        ):
+            raise WorktreeError(
+                f"Refusing handoff from unmanaged worktree outside {self.worktrees_dir}: {wt_root}"
+            )
+
         meta = self._read_metadata(wt_root.name)
+        if meta is None:
+            raise WorktreeError(
+                f"Refusing handoff for worktree without valid managed metadata: {wt_root}"
+            )
+
+        raw_meta_path = meta.get("path")
+        raw_meta_repo = meta.get("repo_root")
+        if not isinstance(raw_meta_path, str) or not raw_meta_path.strip():
+            raise WorktreeError(f"Worktree metadata missing valid 'path': {wt_root}")
+        if not isinstance(raw_meta_repo, str) or not raw_meta_repo.strip():
+            raise WorktreeError(f"Worktree metadata missing valid 'repo_root': {wt_root}")
+        if not _same_path(Path(raw_meta_path), wt_root):
+            raise WorktreeError(
+                f"Worktree metadata path mismatch: expected {wt_root}, recorded {raw_meta_path}"
+            )
+
+        origin_repo_root = await self._resolve_repo_root(Path(raw_meta_repo))
+        if not _same_path(origin_repo_root, target_root):
+            raise WorktreeError(
+                f"Target repository {target_root} does not match worktree origin repository "
+                f"{origin_repo_root}"
+            )
+
+        wt_common_dir = await self._resolve_git_common_dir(wt_root)
+        target_common_dir = await self._resolve_git_common_dir(target_root)
+        if not _same_path(wt_common_dir, target_common_dir):
+            raise WorktreeError(
+                f"Worktree {wt_root} does not belong to target repository {target_root}"
+            )
+
         copied_untracked_hashes: dict[str, str] = {}
-        if meta is not None:
-            raw_hashes = meta.get("copied_untracked_hashes")
-            if isinstance(raw_hashes, dict):
-                copied_untracked_hashes = {
-                    str(k): str(v) for k, v in raw_hashes.items() if isinstance(k, str)
-                }
+        raw_hashes = meta.get("copied_untracked_hashes")
+        if isinstance(raw_hashes, dict):
+            copied_untracked_hashes = {
+                str(k): str(v) for k, v in raw_hashes.items() if isinstance(k, str)
+            }
 
         with tempfile.TemporaryDirectory(prefix="codex-handoff-") as tmpdir:
             tmp_path = Path(tmpdir)
             tmp_index = tmp_path / "index"
-            git_env = {**os.environ, "GIT_INDEX_FILE": str(tmp_index)}
+            hardened_env = _hardened_git_env()
+            git_env = {**hardened_env, "GIT_INDEX_FILE": str(tmp_index)}
 
             rt_code, _, rt_err = await self._run_git(
                 "read-tree",
@@ -533,6 +739,7 @@ class WorktreeManager:
                 "diff",
                 "--cached",
                 "--binary",
+                "--no-renames",
                 "HEAD",
                 cwd=wt_root,
                 env=git_env,
@@ -541,18 +748,25 @@ class WorktreeManager:
                 diff_err = diff_err_b.decode("utf-8", errors="replace").strip()
                 raise WorktreeError(f"Failed to compute worktree diff: {diff_err}")
 
-            names_code, names_out, names_err = await self._run_git(
+            names_code, names_out_b, names_err_b = await self._run_git_bytes(
                 "diff",
                 "--cached",
                 "--name-only",
+                "--no-renames",
+                "-z",
                 "HEAD",
                 cwd=wt_root,
                 env=git_env,
             )
             if names_code != 0:
-                raise WorktreeError(f"Failed to list changed files: {names_err.strip()}")
+                names_err = names_err_b.decode("utf-8", errors="replace").strip()
+                raise WorktreeError(f"Failed to list changed files: {names_err}")
 
-            changed_files = [line.strip() for line in names_out.splitlines() if line.strip()]
+            changed_files = [
+                part.decode("utf-8", errors="surrogateescape")
+                for part in names_out_b.split(b"\0")
+                if part
+            ]
             diff_text = diff_bytes.decode("utf-8", errors="replace")
 
             if not diff_bytes:
@@ -566,41 +780,59 @@ class WorktreeManager:
             patch_file = tmp_path / "handoff.patch"
             patch_file.write_bytes(diff_bytes)
 
-            check_code, check_out, check_err = await self._run_git(
-                "apply",
-                "--check",
-                str(patch_file),
-                cwd=target_root,
-            )
-            if check_code != 0:
-                error_msg = check_err.strip() or check_out.strip() or "git apply --check failed"
+            # Serialize writes to the canonical target repository and guard apply with
+            # pre-check + transactional snapshot rollback so partial failure leaves
+            # the target working tree completely untouched (git apply has no --atomic flag).
+            repo_lock = _get_repo_handoff_lock(target_root)
+            async with repo_lock:
+                check_code, check_out, check_err = await self._run_git(
+                    *_hardened_git_config_args(),
+                    "apply",
+                    "--check",
+                    str(patch_file),
+                    cwd=target_root,
+                    env=hardened_env,
+                )
+                if check_code != 0:
+                    error_msg = (
+                        check_err.strip() or check_out.strip() or "git apply --check failed"
+                    )
+                    return HandoffResult(
+                        applied=False,
+                        changed_files=changed_files,
+                        diff=diff_text,
+                        conflict_error=error_msg,
+                    )
+
+                snapshots, missing_dirs = _snapshot_target_paths(target_root, changed_files)
+                try:
+                    apply_code, apply_out, apply_err = await self._run_git(
+                        *_hardened_git_config_args(),
+                        "apply",
+                        str(patch_file),
+                        cwd=target_root,
+                        env=hardened_env,
+                    )
+                except BaseException:
+                    _restore_target_paths(snapshots, missing_dirs)
+                    raise
+
+                if apply_code != 0:
+                    _restore_target_paths(snapshots, missing_dirs)
+                    error_msg = apply_err.strip() or apply_out.strip() or "git apply failed"
+                    return HandoffResult(
+                        applied=False,
+                        changed_files=changed_files,
+                        diff=diff_text,
+                        conflict_error=error_msg,
+                    )
+
                 return HandoffResult(
-                    applied=False,
+                    applied=True,
                     changed_files=changed_files,
                     diff=diff_text,
-                    conflict_error=error_msg,
+                    conflict_error=None,
                 )
-
-            apply_code, apply_out, apply_err = await self._run_git(
-                "apply",
-                str(patch_file),
-                cwd=target_root,
-            )
-            if apply_code != 0:
-                error_msg = apply_err.strip() or apply_out.strip() or "git apply failed"
-                return HandoffResult(
-                    applied=False,
-                    changed_files=changed_files,
-                    diff=diff_text,
-                    conflict_error=error_msg,
-                )
-
-            return HandoffResult(
-                applied=True,
-                changed_files=changed_files,
-                diff=diff_text,
-                conflict_error=None,
-            )
 
     async def remove_worktree(
         self,

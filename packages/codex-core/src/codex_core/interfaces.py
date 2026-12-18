@@ -25,6 +25,7 @@ class ModelChunk:
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     usage: TokenUsage | None = None
     finish_reason: str | None = None
+    is_heartbeat: bool = False
 
 
 class ModelProvider(Protocol):

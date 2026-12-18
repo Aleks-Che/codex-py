@@ -12,6 +12,7 @@ from codex_core.compaction import (
     ContextCompactor,
     estimate_messages_tokens,
     estimate_tokens,
+    restore_messages_from_compaction,
 )
 from codex_core.config_loader import (
     ConfigLoadResult,
@@ -92,7 +93,13 @@ from codex_core.mcp_client import (
     McpToolAdapter,
     McpToolInfo,
 )
-from codex_core.memories import MemoryEntry, MemoryStore, redact_secrets
+from codex_core.memories import (
+    MemoryEntry,
+    MemoryStore,
+    redact_data,
+    redact_secrets,
+    redact_text,
+)
 from codex_core.network_proxy import DomainMatcher, LocalNetworkProxy
 from codex_core.paths import (
     get_app_data_dir,
@@ -109,7 +116,12 @@ from codex_core.permissions import (
     resolve_permission_profile,
     validate_permission_config,
 )
-from codex_core.plugins import InstalledPlugin, PluginManager, PluginManifest
+from codex_core.plugins import (
+    InstalledPlugin,
+    PluginManager,
+    PluginManifest,
+    PluginRegistryError,
+)
 from codex_core.process import (
     CommandResult,
     run_command_bounded,
@@ -120,6 +132,7 @@ from codex_core.providers import (
     OpenAIResponsesProvider,
     ProviderError,
     ProviderProbeResult,
+    ProviderStreamIncompleteError,
     StreamIdleTimeoutError,
     create_provider,
     delete_api_key,
@@ -129,7 +142,7 @@ from codex_core.providers import (
     save_api_key,
     test_provider_connection,
 )
-from codex_core.rollout import JsonlRolloutStore
+from codex_core.rollout import IdempotentTurnRecord, JsonlRolloutStore
 from codex_core.sandbox import (
     LinuxBwrapSandboxBackend,
     MacOSSeatbeltSandboxBackend,
@@ -137,6 +150,7 @@ from codex_core.sandbox import (
     SandboxCommandSpec,
     SandboxUnavailableError,
     WindowsRustSandboxBackend,
+    execute_sandboxed_command,
     select_sandbox_backend,
 )
 from codex_core.security import (
@@ -266,6 +280,7 @@ __all__ = [
     "HookRunner",
     "HookTrustError",
     "HookTrustStore",
+    "IdempotentTurnRecord",
     "InstalledPlugin",
     "JsonlRolloutStore",
     "LinuxBwrapSandboxBackend",
@@ -293,9 +308,11 @@ __all__ = [
     "PathSecurityError",
     "PluginManager",
     "PluginManifest",
+    "PluginRegistryError",
     "PolicyApprovalGate",
     "ProviderError",
     "ProviderProbeResult",
+    "ProviderStreamIncompleteError",
     "ReadFileTool",
     "RecordEvidenceTool",
     "RestoreResult",
@@ -348,6 +365,7 @@ __all__ = [
     "discover_skills",
     "estimate_messages_tokens",
     "estimate_tokens",
+    "execute_sandboxed_command",
     "extract_readable_text",
     "find_project_root",
     "format_roles_summary",
@@ -382,10 +400,13 @@ __all__ = [
     "read_file_diff_pair",
     "read_git_diff_snapshot",
     "read_workspace_git_files",
+    "redact_data",
     "redact_secrets",
+    "redact_text",
     "resolve_api_key",
     "resolve_chat_storage_root",
     "resolve_permission_profile",
+    "restore_messages_from_compaction",
     "run_command_bounded",
     "save_api_key",
     "save_project_trust",

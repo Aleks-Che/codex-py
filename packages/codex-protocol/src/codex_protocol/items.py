@@ -389,6 +389,7 @@ class ContextCompactionItem(BaseThreadItem):
     summary: str = ""
     tokens_before: int = 0
     tokens_after: int = 0
+    snapshot_messages: list[dict[str, Any]] | None = None
 
 
 class FunctionCallOutputItem(BaseThreadItem):

@@ -6,10 +6,14 @@ explicitly distinct from conversation history rollback (`conversation revert`).
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import hmac
 import json
 import os
 import re
+import stat
+import tempfile
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -80,18 +84,92 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _is_link_or_junction(path: Path, st: os.stat_result) -> bool:
+    """Return True if ``path`` is a symlink or a Windows NTFS reparse-point junction."""
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if getattr(st, "st_reparse_tag", 0):
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    if callable(is_junction):
+        try:
+            if is_junction():
+                return True
+        except OSError:
+            return True
+    return False
+
+
 def _validate_rel_posix(rel_posix: str) -> Path:
     normalized = rel_posix.replace("\\", "/")
     path = Path(normalized)
     if (
         not normalized
+        or "\x00" in normalized
         or path.is_absolute()
         or normalized.startswith("/")
+        or (len(normalized) >= 2 and normalized[1] == ":")
         or ".." in path.parts
         or any(part in DEFAULT_SKIP_DIRS for part in path.parts)
     ):
         raise ValueError(f"Unsafe relative checkpoint path: {rel_posix!r}")
     return path
+
+
+def _assert_no_link_components(root: Path, rel_path: Path) -> Path:
+    """Verify ``root / rel_path`` has no symlink/junction components via ``lstat()``.
+
+    Checks every ancestor component inside ``root`` as well as the leaf target itself.
+    Also rejects non-directory ancestors and non-regular existing leaf targets.
+    """
+    current = root
+    parts = rel_path.parts
+    for idx, part in enumerate(parts):
+        current = current / part
+        is_last = idx == len(parts) - 1
+        try:
+            st = os.lstat(current)
+        except FileNotFoundError:
+            break
+        if _is_link_or_junction(current, st):
+            raise ValueError(
+                f"Refusing checkpoint operation through symlink/junction path component: "
+                f"{rel_path.as_posix()!r}"
+            )
+        if not is_last and not stat.S_ISDIR(st.st_mode):
+            raise ValueError(
+                f"Non-directory ancestor component blocks checkpoint path: {rel_path.as_posix()!r}"
+            )
+        if is_last and not stat.S_ISREG(st.st_mode):
+            raise ValueError(
+                f"Non-regular filesystem entry occupies checkpoint target: {rel_path.as_posix()!r}"
+            )
+
+    target = root / rel_path
+    if not _is_relative_to(target, root) or _same_path(target, root):
+        raise ValueError(f"Unsafe checkpoint path outside root: {rel_path.as_posix()!r}")
+    return target
+
+
+def _atomic_write_bytes(dst_path: Path, data: bytes) -> None:
+    """Write ``data`` to ``dst_path`` atomically using a sibling temp file + ``os.replace``."""
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(dst_path.parent),
+        prefix=f".{dst_path.name}.",
+        suffix=".codex-tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, dst_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
 
 
 class CheckpointManager:
@@ -146,7 +224,12 @@ class CheckpointManager:
                 if dirname in DEFAULT_SKIP_DIRS:
                     continue
                 candidate_dir = current_dir / dirname
-                if candidate_dir.is_symlink():
+                try:
+                    dir_st = os.lstat(candidate_dir)
+                except OSError:
+                    skipped.append(candidate_dir.relative_to(self.workspace_root).as_posix())
+                    continue
+                if _is_link_or_junction(candidate_dir, dir_st) or not stat.S_ISDIR(dir_st.st_mode):
                     skipped.append(candidate_dir.relative_to(self.workspace_root).as_posix())
                     continue
                 if _same_path(candidate_dir, self.storage_dir):
@@ -157,15 +240,15 @@ class CheckpointManager:
             for filename in sorted(filenames):
                 full_path = current_dir / filename
                 rel_posix = full_path.relative_to(self.workspace_root).as_posix()
-                if full_path.is_symlink():
-                    skipped.append(rel_posix)
-                    continue
                 try:
-                    file_stat = full_path.stat()
+                    file_st = os.lstat(full_path)
                 except OSError:
                     skipped.append(rel_posix)
                     continue
-                if file_stat.st_size > self.max_file_bytes:
+                if _is_link_or_junction(full_path, file_st) or not stat.S_ISREG(file_st.st_mode):
+                    skipped.append(rel_posix)
+                    continue
+                if file_st.st_size > self.max_file_bytes:
                     skipped.append(rel_posix)
                     continue
                 captured[rel_posix] = full_path
@@ -178,10 +261,35 @@ class CheckpointManager:
         hashes: dict[str, str] = {}
         for rel_posix, path in captured.items():
             try:
+                st = os.lstat(path)
+                if _is_link_or_junction(path, st) or not stat.S_ISREG(st.st_mode):
+                    continue
                 hashes[rel_posix] = _sha256_bytes(path.read_bytes())
             except OSError:
                 continue
         return hashes
+
+    def _path_has_link_or_nonregular_entry(self, rel_posix: str) -> bool:
+        """Return True if ``rel_posix`` or any workspace ancestor is a link/non-regular entry."""
+        rel_path = _validate_rel_posix(rel_posix)
+        current = self.workspace_root
+        parts = rel_path.parts
+        for idx, part in enumerate(parts):
+            current = current / part
+            is_last = idx == len(parts) - 1
+            try:
+                st = os.lstat(current)
+            except FileNotFoundError:
+                return False
+            except OSError:
+                return True
+            if _is_link_or_junction(current, st):
+                return True
+            if not is_last and not stat.S_ISDIR(st.st_mode):
+                return True
+            if is_last and not stat.S_ISREG(st.st_mode):
+                return True
+        return False
 
     def _load_manifest(self, checkpoint_id: str) -> CheckpointRecord:
         cp_dir = self._checkpoint_dir(checkpoint_id)
@@ -212,6 +320,10 @@ class CheckpointManager:
 
         for rel_posix, src_path in captured.items():
             try:
+                st = os.lstat(src_path)
+                if _is_link_or_junction(src_path, st) or not stat.S_ISREG(st.st_mode):
+                    skipped_paths.append(rel_posix)
+                    continue
                 data = src_path.read_bytes()
             except OSError:
                 skipped_paths.append(rel_posix)
@@ -287,41 +399,157 @@ class CheckpointManager:
             else:
                 expected_hashes = record.file_hashes
 
-            all_paths = set(expected_hashes) | set(current_hashes)
-            modified_paths = sorted(
-                path for path in all_paths if current_hashes.get(path) != expected_hashes.get(path)
-            )
-            if modified_paths:
-                raise DirtyWorkspaceError(modified_paths)
+            all_paths = set(expected_hashes) | set(current_hashes) | set(record.file_hashes)
+            modified_set: set[str] = set()
+            for rel_posix in all_paths:
+                if current_hashes.get(rel_posix) != expected_hashes.get(rel_posix):
+                    modified_set.add(rel_posix)
+                elif self._path_has_link_or_nonregular_entry(rel_posix):
+                    # Detect symlinks/junctions or non-regular entries occupying a snapshotted
+                    # or expected path (even when the agent had deleted it).
+                    modified_set.add(rel_posix)
+            if modified_set:
+                raise DirtyWorkspaceError(sorted(modified_set))
 
-        deleted_files: list[str] = []
+        # ------------------------------------------------------------------
+        # Preflight phase: validate EVERY destination path, symlink/junction
+        # absence, payload existence, and payload SHA-256 BEFORE any mutation.
+        # ------------------------------------------------------------------
+        delete_plan: list[tuple[str, Path]] = []
         for rel_posix in sorted(current_hashes):
             if rel_posix not in record.file_hashes:
                 rel_path = _validate_rel_posix(rel_posix)
-                target = (self.workspace_root / rel_path).resolve()
-                if not _is_relative_to(target, self.workspace_root):
-                    continue
-                if target.exists() and not target.is_symlink():
-                    target.unlink()
-                    deleted_files.append(rel_posix)
-                    self._prune_empty_parents(target.parent)
+                target = _assert_no_link_components(self.workspace_root, rel_path)
+                delete_plan.append((rel_posix, target))
 
-        restored_files: list[str] = []
+        restore_plan: list[tuple[str, Path, bytes]] = []
         for rel_posix, expected_digest in sorted(record.file_hashes.items()):
+            rel_path = _validate_rel_posix(rel_posix)
+            dst_path = _assert_no_link_components(self.workspace_root, rel_path)
+            src_path = _assert_no_link_components(files_dir, rel_path)
+
+            try:
+                src_st = os.lstat(src_path)
+            except FileNotFoundError as exc:
+                raise FileNotFoundError(f"Missing checkpoint file payload: {rel_posix}") from exc
+            if _is_link_or_junction(src_path, src_st) or not stat.S_ISREG(src_st.st_mode):
+                raise FileNotFoundError(f"Missing checkpoint file payload: {rel_posix}")
+
+            blob_bytes = src_path.read_bytes()
+            actual_digest = _sha256_bytes(blob_bytes)
+            if not hmac.compare_digest(actual_digest, expected_digest):
+                raise ValueError(
+                    f"Checkpoint payload SHA-256 mismatch for {rel_posix!r}: "
+                    f"expected {expected_digest}, got {actual_digest}"
+                )
+
             if current_hashes.get(rel_posix) == expected_digest:
                 continue
-            rel_path = _validate_rel_posix(rel_posix)
-            src_path = (files_dir / rel_path).resolve()
-            dst_path = (self.workspace_root / rel_path).resolve()
-            if not _is_relative_to(src_path, files_dir) or not _is_relative_to(
-                dst_path, self.workspace_root
-            ):
-                raise ValueError(f"Unsafe restore path: {rel_posix!r}")
-            if not src_path.is_file():
-                raise FileNotFoundError(f"Missing checkpoint file payload: {rel_posix}")
-            dst_path.parent.mkdir(parents=True, exist_ok=True)
-            dst_path.write_bytes(src_path.read_bytes())
-            restored_files.append(rel_posix)
+            restore_plan.append((rel_posix, dst_path, blob_bytes))
+
+        # ------------------------------------------------------------------
+        # Transactional execution phase: backup original workspace state,
+        # perform atomic replacements, and roll back completely on error.
+        # ------------------------------------------------------------------
+        with tempfile.TemporaryDirectory(
+            prefix=".restore_backup_",
+            dir=str(self.storage_dir),
+        ) as backup_root_str:
+            backup_root = Path(backup_root_str)
+            backups: dict[Path, Path | None] = {}
+            bak_idx = 0
+
+            for _rel_posix, target in delete_plan:
+                try:
+                    st = os.lstat(target)
+                except FileNotFoundError:
+                    backups[target] = None
+                    continue
+                if _is_link_or_junction(target, st) or not stat.S_ISREG(st.st_mode):
+                    raise ValueError(f"Refusing to delete non-regular path: {target}")
+                bpath = backup_root / f"bak_{bak_idx}"
+                bak_idx += 1
+                bpath.write_bytes(target.read_bytes())
+                backups[target] = bpath
+
+            for _rel_posix, dst_path, _data in restore_plan:
+                if dst_path in backups:
+                    continue
+                try:
+                    st = os.lstat(dst_path)
+                except FileNotFoundError:
+                    backups[dst_path] = None
+                    continue
+                if _is_link_or_junction(dst_path, st) or not stat.S_ISREG(st.st_mode):
+                    raise ValueError(f"Refusing to overwrite non-regular path: {dst_path}")
+                bpath = backup_root / f"bak_{bak_idx}"
+                bak_idx += 1
+                bpath.write_bytes(dst_path.read_bytes())
+                backups[dst_path] = bpath
+
+            mutated_targets: list[Path] = []
+            created_dirs: list[Path] = []
+            deleted_files: list[str] = []
+            restored_files: list[str] = []
+
+            try:
+                for rel_posix, target in delete_plan:
+                    try:
+                        st = os.lstat(target)
+                    except FileNotFoundError:
+                        continue
+                    if _is_link_or_junction(target, st) or not stat.S_ISREG(st.st_mode):
+                        raise ValueError(f"Refusing to delete non-regular path: {target}")
+                    mutated_targets.append(target)
+                    target.unlink()
+                    deleted_files.append(rel_posix)
+
+                for rel_posix, dst_path, blob_bytes in restore_plan:
+                    missing_parents: list[Path] = []
+                    cur = dst_path.parent
+                    while (
+                        not cur.exists()
+                        and _is_relative_to(cur, self.workspace_root)
+                        and not _same_path(cur, self.workspace_root)
+                    ):
+                        missing_parents.append(cur)
+                        cur = cur.parent
+                    for parent_dir in reversed(missing_parents):
+                        parent_dir.mkdir(exist_ok=True)
+                        created_dirs.append(parent_dir)
+
+                    mutated_targets.append(dst_path)
+                    _atomic_write_bytes(dst_path, blob_bytes)
+                    restored_files.append(rel_posix)
+            except BaseException:
+                # Roll back every mutation in reverse order to leave workspace intact.
+                seen_rollback: set[Path] = set()
+                for target in reversed(mutated_targets):
+                    if target in seen_rollback:
+                        continue
+                    seen_rollback.add(target)
+                    rollback_backup: Path | None = backups.get(target)
+                    if rollback_backup is None:
+                        with contextlib.suppress(OSError):
+                            os.lstat(target)
+                            target.unlink()
+                    else:
+                        orig_bytes = rollback_backup.read_bytes()
+                        with contextlib.suppress(OSError):
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            try:
+                                _atomic_write_bytes(target, orig_bytes)
+                            except OSError:
+                                if not target.is_symlink():
+                                    target.write_bytes(orig_bytes)
+                for created_dir in reversed(created_dirs):
+                    with contextlib.suppress(OSError):
+                        created_dir.rmdir()
+                raise
+
+            # Prune empty parent directories only after every restore operation succeeded.
+            for _rel_posix, target in delete_plan:
+                self._prune_empty_parents(target.parent)
 
         if expected_path.exists():
             expected_path.unlink(missing_ok=True)

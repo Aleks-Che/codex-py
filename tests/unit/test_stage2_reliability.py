@@ -23,6 +23,7 @@ from codex_core import (
 from codex_protocol import (
     AgentMessageItem,
     ApprovalDecision,
+    ApprovalPolicy,
     ApprovalRequestedEvent,
     CodexConfig,
     CommandExecutionItem,
@@ -313,8 +314,12 @@ async def test_sqlite_fts5_index_search_delete_and_rebuild_from_rollouts(tmp_pat
     restored_zeta = await index.list_threads(query="ZETA-9901")
     assert [t.id for t in restored_zeta] == [t1.id]
 
-    restored_pg = await index.list_threads(query="postgresql")
-    assert [t.id for t in restored_pg] == [t2.id]
+    restored_pg_active = await index.list_threads(query="postgresql")
+    assert restored_pg_active == []
+
+    restored_pg_all = await index.list_threads(query="postgresql", include_archived=True)
+    assert [t.id for t in restored_pg_all] == [t2.id]
+    assert restored_pg_all[0].archived is True
 
     # Deleting a thread removes both rollout file and index row.
     deleted = await engine.delete_thread(t1.id)
@@ -618,7 +623,12 @@ async def test_steer_turn_applied_at_iteration_boundary_without_interrupting_too
     )
 
     store = JsonlRolloutStore(sessions_dir=tmp_path / "sessions")
-    engine = CodexEngine(provider=provider, store=store, tools=tools)
+    engine = CodexEngine(
+        provider=provider,
+        store=store,
+        tools=tools,
+        config=CodexConfig(approval_policy=ApprovalPolicy.NEVER),
+    )
     thread = await engine.start_thread(cwd=str(tmp_path), provider="capturing", title="Steer Test")
 
     # Steering a non-existent turn returns False.

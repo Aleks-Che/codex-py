@@ -45,6 +45,8 @@ class McpServerConfig(BaseModel):
     disabled_tools: list[str] = Field(default_factory=list)
     default_approval_mode: McpApprovalMode = "prompt"
     tool_approval_modes: dict[str, McpApprovalMode] = Field(default_factory=dict)
+    read_only: bool = False
+    read_only_tools: list[str] = Field(default_factory=list)
     output_token_limit: int = 8000
     timeout_seconds: float = 30.0
     required: bool = False
@@ -58,6 +60,22 @@ class McpToolInfo(BaseModel):
     description: str = ""
     input_schema: dict[str, Any] = Field(default_factory=dict)
     approval_mode: McpApprovalMode = "prompt"
+    annotations: dict[str, Any] = Field(default_factory=dict)
+    read_only: bool | None = None
+
+
+def is_mcp_tool_read_only(tool_info: McpToolInfo) -> bool:
+    """Return True only when an MCP tool is explicitly declared read-only.
+
+    Unknown MCP tools default to mutating (returns False). ``approval_mode`` governs
+    approval prompting only and never implies read-only safety.
+    """
+    annotations = tool_info.annotations if isinstance(tool_info.annotations, dict) else {}
+    if annotations.get("destructiveHint") is True:
+        return False
+    if tool_info.read_only is not None:
+        return bool(tool_info.read_only)
+    return annotations.get("readOnlyHint") is True
 
 
 class _McpConnection(Protocol):
@@ -76,20 +94,60 @@ class _McpConnection(Protocol):
     async def close(self) -> None: ...
 
 
+def _jsonrpc_ids_match(actual: Any, expected: Any) -> bool:
+    """Return True only when ``actual`` matches ``expected`` in both exact type and value."""
+    return type(actual) is type(expected) and bool(actual == expected)
+
+
 def _extract_jsonrpc_result(
     payload: dict[str, Any],
     *,
     server_name: str,
     method: str,
+    expected_id: int | str | None = None,
 ) -> dict[str, Any]:
-    """Validate a JSON-RPC 2.0 response envelope and return its ``result`` mapping."""
-    if "error" in payload and payload["error"] is not None:
+    """Validate a strict JSON-RPC 2.0 response envelope and return its ``result`` mapping."""
+    if payload.get("jsonrpc") != "2.0":
+        raise McpError(
+            f"Invalid JSON-RPC response from MCP server '{server_name}' on '{method}': "
+            "missing or unsupported 'jsonrpc' version (expected '2.0')."
+        )
+
+    if expected_id is not None and (
+        "id" not in payload or not _jsonrpc_ids_match(payload.get("id"), expected_id)
+    ):
+        raise McpError(
+            f"Mismatched JSON-RPC response id from MCP server '{server_name}' on '{method}': "
+            f"expected {expected_id!r}, got {payload.get('id')!r}."
+        )
+
+    if "method" in payload:
+        raise McpError(
+            f"Invalid JSON-RPC response from MCP server '{server_name}' on '{method}': "
+            "received request/notification payload instead of response."
+        )
+
+    has_error = "error" in payload and payload["error"] is not None
+    has_non_null_result = "result" in payload and payload["result"] is not None
+    if has_error and has_non_null_result:
+        raise McpError(
+            f"Invalid JSON-RPC response from MCP server '{server_name}' on '{method}': "
+            "response contains both 'result' and 'error'."
+        )
+
+    if has_error:
         err = payload["error"]
         if isinstance(err, dict):
             code = err.get("code", "unknown")
             message = err.get("message", "Unknown MCP error")
             raise McpError(f"MCP server '{server_name}' error on '{method}' ({code}): {message}")
         raise McpError(f"MCP server '{server_name}' error on '{method}': {err}")
+
+    if "result" not in payload:
+        raise McpError(
+            f"Invalid JSON-RPC response from MCP server '{server_name}' on '{method}': "
+            "missing 'result' field."
+        )
 
     result = payload.get("result")
     if result is None:
@@ -99,13 +157,20 @@ def _extract_jsonrpc_result(
     return {"value": result}
 
 
-def _parse_sse_jsonrpc(body: str, *, expected_id: int | None, server_name: str) -> dict[str, Any]:
-    """Extract a JSON-RPC 2.0 message from a ``text/event-stream`` HTTP response body."""
+def _parse_sse_jsonrpc(
+    body: str,
+    *,
+    expected_id: int | str,
+    server_name: str,
+) -> dict[str, Any]:
+    """Extract the matching JSON-RPC 2.0 response from a ``text/event-stream`` body.
+
+    Ignores notifications, malformed payloads, non-2.0 envelopes, and responses whose
+    ``id`` does not strictly match ``expected_id``.
+    """
     data_lines: list[str] = []
-    fallback_payload: dict[str, Any] | None = None
 
     def _flush() -> dict[str, Any] | None:
-        nonlocal fallback_payload
         if not data_lines:
             return None
         raw = "\n".join(data_lines).strip()
@@ -118,11 +183,14 @@ def _parse_sse_jsonrpc(body: str, *, expected_id: int | None, server_name: str) 
             return None
         if not isinstance(parsed, dict):
             return None
-        if expected_id is not None and parsed.get("id") == expected_id:
-            return parsed
-        if "result" in parsed or "error" in parsed:
-            fallback_payload = parsed
-        return None
+        if parsed.get("jsonrpc") != "2.0":
+            return None
+        if "id" not in parsed or not _jsonrpc_ids_match(parsed.get("id"), expected_id):
+            return None
+        has_error = "error" in parsed and parsed["error"] is not None
+        if "method" in parsed or ("result" not in parsed and not has_error):
+            return None
+        return parsed
 
     for line in body.splitlines():
         if line == "":
@@ -141,9 +209,10 @@ def _parse_sse_jsonrpc(body: str, *, expected_id: int | None, server_name: str) 
     matched = _flush()
     if matched is not None:
         return matched
-    if fallback_payload is not None:
-        return fallback_payload
-    raise McpError(f"No JSON-RPC response payload found in SSE stream from '{server_name}'.")
+    raise McpError(
+        f"No matching JSON-RPC 2.0 response for id {expected_id!r} found in SSE stream "
+        f"from '{server_name}'."
+    )
 
 
 def _extract_content_text(result: dict[str, Any]) -> str:
@@ -280,7 +349,12 @@ class _StdioMcpConnection:
             self._pending.pop(req_id, None)
             raise
 
-        return _extract_jsonrpc_result(response, server_name=self._cfg.name, method=method)
+        return _extract_jsonrpc_result(
+            response,
+            server_name=self._cfg.name,
+            method=method,
+            expected_id=req_id,
+        )
 
     async def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         """Send a JSON-RPC 2.0 notification (no response expected)."""
@@ -329,8 +403,16 @@ class _StdioMcpConnection:
                     continue
                 if not isinstance(msg, dict):
                     continue
+                if msg.get("jsonrpc") != "2.0":
+                    continue
                 msg_id = msg.get("id")
-                if isinstance(msg_id, int) and msg_id in self._pending:
+                has_error = "error" in msg and msg["error"] is not None
+                if (
+                    type(msg_id) is int
+                    and msg_id in self._pending
+                    and "method" not in msg
+                    and ("result" in msg or has_error)
+                ):
                     future = self._pending.pop(msg_id)
                     if not future.done():
                         future.set_result(msg)
@@ -518,7 +600,12 @@ class _HttpMcpConnection:
                 )
             rpc_payload = parsed
 
-        return _extract_jsonrpc_result(rpc_payload, server_name=self._cfg.name, method=method)
+        return _extract_jsonrpc_result(
+            rpc_payload,
+            server_name=self._cfg.name,
+            method=method,
+            expected_id=req_id,
+        )
 
     async def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         """POST a JSON-RPC 2.0 notification (accepting 200/202/204 responses)."""
@@ -575,7 +662,7 @@ class McpToolAdapter:
         self.server_name: str = tool_info.server
         self.mcp_tool_name: str = tool_info.name
         self.approval_mode: McpApprovalMode = tool_info.approval_mode
-        self.is_mutating: bool = tool_info.approval_mode != "auto"
+        self.is_mutating: bool = not is_mcp_tool_read_only(tool_info)
 
     def json_schema(self) -> dict[str, Any]:
         """Return the JSON schema describing this tool's input parameters."""
@@ -702,6 +789,11 @@ class McpClientManager:
                         if isinstance(raw_schema, dict)
                         else {"type": "object", "properties": {}}
                     )
+                    raw_annotations = entry.get("annotations")
+                    annotations = dict(raw_annotations) if isinstance(raw_annotations, dict) else {}
+                    explicit_read_only: bool | None = (
+                        True if (cfg.read_only or raw_name in cfg.read_only_tools) else None
+                    )
                     approval_mode = self.approval_mode_for(server_name, raw_name)
                     discovered.append(
                         McpToolInfo(
@@ -710,6 +802,8 @@ class McpClientManager:
                             description=description,
                             input_schema=input_schema,
                             approval_mode=approval_mode,
+                            annotations=annotations,
+                            read_only=explicit_read_only,
                         )
                     )
 

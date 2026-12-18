@@ -27,6 +27,7 @@ from codex_protocol import (
     ApprovalDecision,
     ApprovalPolicy,
     ApprovalRequestedEvent,
+    ErrorEvent,
     ProtocolEvent,
     Thread,
     ThreadResumeResult,
@@ -55,6 +56,49 @@ def _write_jsonl_event(event: ProtocolEvent) -> None:
     sys.stdout.flush()
 
 
+def _emit_cli_error(
+    exc: BaseException,
+    *,
+    json_output: bool = False,
+    thread_id: str | None = None,
+    turn_id: str | None = None,
+    seq: int = 0,
+) -> None:
+    """Emit a structured JSONL ErrorEvent in --json mode or a clear message to stderr."""
+    if isinstance(exc, RpcCallError):
+        code = f"rpc_error_{exc.code}"
+        message = f"RPC error ({exc.code}): {exc.message}"
+    elif isinstance(exc, TimeoutError):
+        code = "timeout_error"
+        detail = str(exc) or "operation timed out"
+        message = f"Timeout error: {detail}"
+    elif isinstance(exc, ConnectionError):
+        code = "connection_error"
+        detail = str(exc) or "transport connection lost"
+        message = f"Connection error: {detail}"
+    elif isinstance(exc, OSError):
+        code = "transport_error"
+        detail = str(exc) or exc.__class__.__name__
+        message = f"Transport error: {detail}"
+    else:
+        code = "internal_error"
+        message = str(exc) or exc.__class__.__name__
+
+    if json_output:
+        _write_jsonl_event(
+            ErrorEvent(
+                seq=seq,
+                code=code,
+                message=message,
+                thread_id=thread_id,
+                turn_id=turn_id,
+                recoverable=False,
+            )
+        )
+    else:
+        err_console.print(message)
+
+
 @app.command()
 def version() -> None:
     """Print codex-py and protocol versions."""
@@ -75,7 +119,11 @@ def doctor() -> None:
                 client.server_info.protocol_version,
             )
 
-    server_name, proto_ver = asyncio.run(_check_handshake())
+    try:
+        server_name, proto_ver = asyncio.run(_check_handshake())
+    except (RpcCallError, ConnectionError, TimeoutError, OSError) as exc:
+        _emit_cli_error(exc)
+        raise typer.Exit(code=1) from exc
 
     table = Table(title="codex-py Doctor")
     table.add_column("Check", style="cyan")
@@ -229,8 +277,8 @@ def threads_command(
 
     try:
         threads = asyncio.run(_list())
-    except RpcCallError as exc:
-        err_console.print(f"RPC error ({exc.code}): {exc.message}")
+    except (RpcCallError, ConnectionError, TimeoutError, OSError) as exc:
+        _emit_cli_error(exc)
         raise typer.Exit(code=1) from exc
 
     table = Table(title="Saved Threads")
@@ -355,34 +403,54 @@ def review_command(
         async def _on_event(event: ProtocolEvent) -> None:
             _emit_json_if_needed(event)
 
-        async with AsyncCodex(
-            transport,
-            client_name="codex-py-cli",
-            on_event=_on_event if json_output else None,
-            approval_handler=_decline_all,
-        ) as client:
-            current_thread = await client.thread_start(
-                cwd=str(working_dir),
-                model=model,
-                provider=provider,
-                title="Code Review",
-                ephemeral=True,
-                approval_policy=ApprovalPolicy.NEVER,
-            )
-            handle = await client.turn_start(
-                current_thread.id,
-                review_prompt,
-                mode=WorkMode.REVIEW,
-            )
-            async for event in handle.stream():
-                _emit_json_if_needed(event)
-                if isinstance(event, TurnCompletedEvent):
-                    final_response = event.final_response
-                elif isinstance(event, TurnFailedEvent):
-                    failed_error = event.error
+        active_turn_id: str | None = None
+        try:
+            async with AsyncCodex(
+                transport,
+                client_name="codex-py-cli",
+                on_event=_on_event if json_output else None,
+                approval_handler=_decline_all,
+            ) as client:
+                current_thread = await client.thread_start(
+                    cwd=str(working_dir),
+                    model=model,
+                    provider=provider,
+                    title="Code Review",
+                    ephemeral=True,
+                    approval_policy=ApprovalPolicy.NEVER,
+                )
+                handle = await client.turn_start(
+                    current_thread.id,
+                    review_prompt,
+                    mode=WorkMode.REVIEW,
+                )
+                active_turn_id = handle.turn_id
+                saw_terminal = False
+                async for event in handle.stream():
+                    _emit_json_if_needed(event)
+                    if isinstance(event, TurnCompletedEvent):
+                        final_response = event.final_response
+                        saw_terminal = True
+                    elif isinstance(event, TurnFailedEvent):
+                        failed_error = event.error
+                        saw_terminal = True
 
-            if json_output and not emitted_thread_started:
-                _write_jsonl_event(ThreadStartedEvent(seq=1, thread=current_thread))
+                if json_output and not emitted_thread_started:
+                    _write_jsonl_event(ThreadStartedEvent(seq=1, thread=current_thread))
+                    emitted_thread_started = True
+                    last_emitted_seq = max(last_emitted_seq, 1)
+
+                if not saw_terminal:
+                    raise ConnectionError("Turn stream closed before completion.")
+        except (RpcCallError, ConnectionError, TimeoutError, OSError) as exc:
+            _emit_cli_error(
+                exc,
+                json_output=json_output,
+                thread_id=current_thread.id if current_thread is not None else None,
+                turn_id=active_turn_id,
+                seq=last_emitted_seq + 1 if json_output else 0,
+            )
+            return (1, final_response, None)
 
         if failed_error is not None:
             return (1, final_response, failed_error)
@@ -390,8 +458,8 @@ def review_command(
 
     try:
         exit_code, final_response, failed_error = asyncio.run(_run_review())
-    except RpcCallError as exc:
-        err_console.print(f"RPC error ({exc.code}): {exc.message}")
+    except (RpcCallError, ConnectionError, TimeoutError, OSError) as exc:
+        _emit_cli_error(exc, json_output=json_output)
         raise typer.Exit(code=1) from exc
 
     if exit_code != 0:
@@ -441,23 +509,42 @@ def resume_command(
         async def _on_event(event: ProtocolEvent) -> None:
             _emit_json_if_needed(event)
 
-        async with AsyncCodex(
-            transport,
-            client_name="codex-py-cli",
-            on_event=_on_event if (json_output and prompt is not None) else None,
-            approval_handler=_decline_all,
-        ) as client:
-            resumed = await client.thread_resume(thread_id, include_events=True)
-            if prompt is None:
-                return (0, resumed, None, None)
+        resumed: ThreadResumeResult | None = None
+        active_turn_id: str | None = None
+        try:
+            async with AsyncCodex(
+                transport,
+                client_name="codex-py-cli",
+                on_event=_on_event if (json_output and prompt is not None) else None,
+                approval_handler=_decline_all,
+            ) as client:
+                resumed = await client.thread_resume(thread_id, include_events=True)
+                if prompt is None:
+                    return (0, resumed, None, None)
 
-            handle = await client.turn_start(resumed.thread.id, prompt)
-            async for event in handle.stream():
-                _emit_json_if_needed(event)
-                if isinstance(event, TurnCompletedEvent):
-                    final_response = event.final_response
-                elif isinstance(event, TurnFailedEvent):
-                    failed_error = event.error
+                handle = await client.turn_start(resumed.thread.id, prompt)
+                active_turn_id = handle.turn_id
+                saw_terminal = False
+                async for event in handle.stream():
+                    _emit_json_if_needed(event)
+                    if isinstance(event, TurnCompletedEvent):
+                        final_response = event.final_response
+                        saw_terminal = True
+                    elif isinstance(event, TurnFailedEvent):
+                        failed_error = event.error
+                        saw_terminal = True
+
+                if not saw_terminal:
+                    raise ConnectionError("Turn stream closed before completion.")
+        except (RpcCallError, ConnectionError, TimeoutError, OSError) as exc:
+            _emit_cli_error(
+                exc,
+                json_output=json_output,
+                thread_id=resumed.thread.id if resumed is not None else thread_id,
+                turn_id=active_turn_id,
+                seq=last_emitted_seq + 1 if json_output else 0,
+            )
+            return (1, resumed, final_response, None)
 
         if failed_error is not None:
             return (1, resumed, final_response, failed_error)
@@ -465,8 +552,8 @@ def resume_command(
 
     try:
         exit_code, resumed, final_response, failed_error = asyncio.run(_run_resume())
-    except RpcCallError as exc:
-        err_console.print(f"RPC error ({exc.code}): {exc.message}")
+    except (RpcCallError, ConnectionError, TimeoutError, OSError) as exc:
+        _emit_cli_error(exc, json_output=json_output, thread_id=thread_id)
         raise typer.Exit(code=1) from exc
 
     if exit_code != 0:
@@ -527,8 +614,8 @@ def fork_command(
 
     try:
         forked = asyncio.run(_run_fork())
-    except RpcCallError as exc:
-        err_console.print(f"RPC error ({exc.code}): {exc.message}")
+    except (RpcCallError, ConnectionError, TimeoutError, OSError) as exc:
+        _emit_cli_error(exc)
         raise typer.Exit(code=1) from exc
 
     console.print(
@@ -713,31 +800,51 @@ def exec_command(
         async def _on_event(event: ProtocolEvent) -> None:
             _emit_json_if_needed(event)
 
-        async with AsyncCodex(
-            sdk_transport,
-            client_name="codex-py-cli",
-            on_event=_on_event if json_output else None,
-            approval_handler=_handle_approval,
-        ) as client:
-            current_thread = await client.thread_start(
-                cwd=str(working_dir),
-                model=model,
-                provider=provider,
-                ephemeral=ephemeral,
-                approval_policy=parsed_approval_policy,
+        active_turn_id: str | None = None
+        try:
+            async with AsyncCodex(
+                sdk_transport,
+                client_name="codex-py-cli",
+                on_event=_on_event if json_output else None,
+                approval_handler=_handle_approval,
+            ) as client:
+                current_thread = await client.thread_start(
+                    cwd=str(working_dir),
+                    model=model,
+                    provider=provider,
+                    ephemeral=ephemeral,
+                    approval_policy=parsed_approval_policy,
+                )
+                handle = await client.turn_start(current_thread.id, prompt)
+                active_turn_id = handle.turn_id
+                saw_terminal = False
+
+                async for event in handle.stream():
+                    _emit_json_if_needed(event)
+
+                    if isinstance(event, TurnCompletedEvent):
+                        final_response = event.final_response
+                        saw_terminal = True
+                    elif isinstance(event, TurnFailedEvent):
+                        failed_error = event.error
+                        saw_terminal = True
+
+                if json_output and not emitted_thread_started:
+                    _write_jsonl_event(ThreadStartedEvent(seq=1, thread=current_thread))
+                    emitted_thread_started = True
+                    last_emitted_seq = max(last_emitted_seq, 1)
+
+                if not saw_terminal:
+                    raise ConnectionError("Turn stream closed before completion.")
+        except (RpcCallError, ConnectionError, TimeoutError, OSError) as exc:
+            _emit_cli_error(
+                exc,
+                json_output=json_output,
+                thread_id=current_thread.id if current_thread is not None else None,
+                turn_id=active_turn_id,
+                seq=last_emitted_seq + 1 if json_output else 0,
             )
-            handle = await client.turn_start(current_thread.id, prompt)
-
-            async for event in handle.stream():
-                _emit_json_if_needed(event)
-
-                if isinstance(event, TurnCompletedEvent):
-                    final_response = event.final_response
-                elif isinstance(event, TurnFailedEvent):
-                    failed_error = event.error
-
-            if json_output and not emitted_thread_started:
-                _write_jsonl_event(ThreadStartedEvent(seq=1, thread=current_thread))
+            return (1, final_response, None)
 
         if failed_error is not None:
             return (1, final_response, failed_error)
@@ -745,8 +852,8 @@ def exec_command(
 
     try:
         exit_code, final_response, failed_error = asyncio.run(_run_exec())
-    except RpcCallError as exc:
-        err_console.print(f"RPC error ({exc.code}): {exc.message}")
+    except (RpcCallError, ConnectionError, TimeoutError, OSError) as exc:
+        _emit_cli_error(exc, json_output=json_output)
         raise typer.Exit(code=1) from exc
 
     if exit_code != 0:

@@ -242,15 +242,23 @@ async def test_stdio_mcp_full_lifecycle(tmp_path: Path, monkeypatch: pytest.Monk
             "mcp__demo__big_output",
             "mcp__demo__env_check",
         }
-        assert by_name["mcp__demo__echo"].is_mutating is False  # approval_mode == "auto"
+        # approval_mode == "auto" still defaults mutating unless read_only is explicitly set
+        assert by_name["mcp__demo__echo"].is_mutating is True
         assert by_name["mcp__demo__big_output"].is_mutating is True  # approval_mode == "approve"
         assert by_name["mcp__demo__env_check"].is_mutating is True  # approval_mode == "prompt"
+
+        # Explicit read_only=True marks an MCP tool adapter as non-mutating
+        ro_echo = McpToolAdapter(
+            manager=manager,
+            tool_info=listed[0].model_copy(update={"read_only": True}),
+        )
+        assert ro_echo.is_mutating is False
 
         # Register in ToolRegistry and invoke via Tool.execute()
         registry = ToolRegistry()
         for adapter in adapters:
             registry.register(adapter)
-        assert registry.is_mutating("mcp__demo__echo") is False
+        assert registry.is_mutating("mcp__demo__echo") is True
         assert registry.is_mutating("mcp__demo__big_output") is True
 
         adapted_res = await by_name["mcp__demo__echo"].execute(
@@ -463,9 +471,9 @@ async def test_streamable_http_mcp_roundtrip_and_session_header(tmp_path: Path) 
         assert calc_res.is_error is False
         assert calc_res.output == "sum=42"
 
-        # Adapter check
+        # Adapter check (approval_mode == "auto" still defaults mutating without read_only)
         adapters = {a.name: a for a in manager.as_tools()}
-        assert adapters["mcp__remote__ping"].is_mutating is False
+        assert adapters["mcp__remote__ping"].is_mutating is True
         assert adapters["mcp__remote__stream_calc"].is_mutating is True
         via_adapter = await adapters["mcp__remote__stream_calc"].execute(
             {"a": 2, "b": 3}, cwd=tmp_path

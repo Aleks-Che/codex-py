@@ -35,6 +35,7 @@ from codex_protocol import (
     ReasoningItem,
     TextInput,
     Thread,
+    ThreadMetadataUpdatedEvent,
     TurnCompletedEvent,
     TurnFailedEvent,
     WorkMode,
@@ -169,6 +170,7 @@ class CodexTuiApp(App[None]):
         transport_url: str | None = None,
         ws_token: str | None = None,
         engine: Any | None = None,
+        approval_policy: ApprovalPolicy = ApprovalPolicy.ON_REQUEST,
     ) -> None:
         super().__init__()
         self.cwd = cwd.resolve()
@@ -179,7 +181,7 @@ class CodexTuiApp(App[None]):
         self._engine = engine
 
         self.work_mode: WorkMode = WorkMode.DEFAULT
-        self.approval_policy: ApprovalPolicy = ApprovalPolicy.ON_REQUEST
+        self.approval_policy: ApprovalPolicy = approval_policy
         self._client: AsyncCodex | None = None
         self._thread: Thread | None = None
         self._active_turn: TurnHandle | None = None
@@ -271,6 +273,7 @@ class CodexTuiApp(App[None]):
         self._thread = thread
         if self.model is None:
             self.model = thread.model
+        self.provider = thread.provider
 
     def _chat_log(self) -> RichLog:
         return self.query_one("#chat-log", RichLog)
@@ -295,7 +298,7 @@ class CodexTuiApp(App[None]):
         thread_label = self._thread.id if self._thread is not None else "disconnected"
         self.status_text = (
             f"{self.provider} | {self.active_model} | {self.work_mode.value} "
-            f"| {thread_label} | tokens: {self.total_tokens}"
+            f"| {self.approval_policy.value} | {thread_label} | tokens: {self.total_tokens}"
         )
         with contextlib.suppress(Exception):
             self.query_one("#status-bar", Static).update(self.status_text)
@@ -457,8 +460,19 @@ class CodexTuiApp(App[None]):
         if not inputs:
             return
 
+        effective_model = self.model if self.model is not None else thread.model
+        effective_provider = self.provider
+        effective_policy = self.approval_policy
+
         try:
-            handle = await client.turn_start(thread.id, inputs, mode=mode)
+            handle = await client.turn_start(
+                thread.id,
+                inputs,
+                mode=mode,
+                provider=effective_provider,
+                model=effective_model,
+                approval_policy=effective_policy,
+            )
         except (RpcCallError, Exception) as exc:
             self._log_error(str(exc))
             return
@@ -535,6 +549,11 @@ class CodexTuiApp(App[None]):
                             f"Compacted context ({item.tokens_before} -> {item.tokens_after} tok)"
                         )
                         self._log_notice(summary)
+                elif isinstance(event, ThreadMetadataUpdatedEvent):
+                    self._thread = event.thread
+                    self.model = event.thread.model
+                    self.provider = event.thread.provider
+                    self._update_status_bar()
                 elif isinstance(event, TurnCompletedEvent):
                     self.total_input_tokens += event.usage.input_tokens
                     self.total_output_tokens += event.usage.output_tokens
@@ -574,11 +593,22 @@ class CodexTuiApp(App[None]):
             if not arg:
                 self._log_notice(f"Active model: {self.active_model} (provider: {self.provider})")
             else:
-                self.model = arg
-                if self._thread is not None:
-                    self._thread.model = arg
-                self._update_status_bar()
-                self._log_notice(f"Switched model to: {self.model}")
+                model_parts = arg.split()
+                if len(model_parts) == 1:
+                    self.model = model_parts[0]
+                    if self._thread is not None:
+                        self._thread.model = self.model
+                    self._update_status_bar()
+                    self._log_notice(f"Switched model to: {self.model} (provider: {self.provider})")
+                elif len(model_parts) == 2:
+                    self.provider, self.model = model_parts
+                    if self._thread is not None:
+                        self._thread.provider = self.provider
+                        self._thread.model = self.model
+                    self._update_status_bar()
+                    self._log_notice(f"Switched model to: {self.model} (provider: {self.provider})")
+                else:
+                    self._log_error("Usage: /model [provider] <model_name>")
             return
 
         if cmd == "/permissions":
@@ -666,6 +696,7 @@ class CodexTuiApp(App[None]):
             old_id = self._thread.id
             self._thread = forked
             self.model = forked.model
+            self.provider = forked.provider
             self._update_status_bar()
             self._log_notice(f"Forked thread {old_id} -> {forked.id}")
             return

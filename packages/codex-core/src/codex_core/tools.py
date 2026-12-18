@@ -6,33 +6,65 @@ import asyncio
 import difflib
 import os
 import re
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from codex_core.compaction import APPROX_BYTES_PER_TOKEN, truncate_middle_out
 from codex_core.interfaces import Tool, ToolResult
-from codex_core.process import run_command_bounded
+from codex_core.permissions import resolve_permission_profile
+from codex_core.sandbox import SandboxUnavailableError, execute_sandboxed_command
 from codex_core.security import PathGuard, PathSecurityError, build_sanitized_env
 from codex_protocol import CodexConfig
+
+ConfigProvider = Callable[[], CodexConfig]
 
 _DEFAULT_MAX_BYTES = 65_536
 _DEFAULT_MAX_DIR_ENTRIES = 200
 _DEFAULT_MAX_GREP_MATCHES = 100
 _DEFAULT_COMMAND_TIMEOUT_SECONDS = 60.0
 _BINARY_PROBE_BYTES = 8192
+_LINE_COUNT_MAX_FILE_BYTES = 1_048_576
+_STREAM_CHUNK_BYTES = 65_536
+
+
+class _ConfigAwareTool:
+    """Mixin providing live ``CodexConfig`` resolution via provider or updateable fallback."""
+
+    def __init__(
+        self,
+        config: CodexConfig | None = None,
+        *,
+        config_provider: ConfigProvider | None = None,
+    ) -> None:
+        self._config: CodexConfig | None = config
+        self._config_provider: ConfigProvider | None = config_provider
+
+    def update_config(self, config: CodexConfig | None) -> None:
+        """Update the fallback ``CodexConfig`` used when no live provider is attached."""
+        self._config = config
+
+    def _get_config(self) -> CodexConfig:
+        if self._config_provider is not None:
+            return self._config_provider()
+        if self._config is not None:
+            return self._config
+        return CodexConfig()
 
 
 def _build_path_guard(cwd: Path, config: CodexConfig | None = None) -> PathGuard:
-    """Create a ``PathGuard`` honoring active ``PermissionProfile`` rules when configured."""
-    if config is not None and config.default_permissions:
-        profile = config.permissions.get(config.default_permissions)
-        if profile is not None:
-            return PathGuard(
-                cwd,
-                read_only_paths=profile.read_only_paths,
-                denied_globs=profile.denied_globs,
-            )
-    return PathGuard(cwd)
+    """Create a ``PathGuard`` derived from the full resolved ``PermissionProfile``."""
+    effective_config = config if config is not None else CodexConfig()
+    try:
+        profile = resolve_permission_profile(effective_config, workspace_root=cwd)
+    except ValueError as exc:
+        raise PathSecurityError(f"Invalid permission configuration: {exc}") from exc
+    return PathGuard(
+        cwd,
+        read_only_paths=profile.read_only_paths,
+        denied_globs=profile.denied_globs,
+        writable_roots=profile.writable_roots,
+    )
 
 
 def _relative_posix(target: Path, workspace_root: Path) -> str:
@@ -43,6 +75,23 @@ def _relative_posix(target: Path, workspace_root: Path) -> str:
     return PurePosixPath(*rel_parts).as_posix()
 
 
+def _count_remaining_lines_bounded(handle: Any) -> int:
+    """Count remaining lines in an open binary file using fixed-size chunks."""
+    newlines = 0
+    saw_any = False
+    last_byte_was_nl = True
+    while True:
+        chunk = handle.read(_STREAM_CHUNK_BYTES)
+        if not chunk:
+            break
+        saw_any = True
+        newlines += chunk.count(b"\n")
+        last_byte_was_nl = chunk.endswith(b"\n")
+    if saw_any and not last_byte_was_nl:
+        return newlines + 1
+    return newlines
+
+
 def _read_file_lines_sync(
     target: Path,
     *,
@@ -50,30 +99,149 @@ def _read_file_lines_sync(
     end_line: int | None,
     max_bytes: int,
 ) -> tuple[str, bool, int, int]:
-    raw_bytes = target.read_bytes()
-    text = raw_bytes.decode("utf-8", errors="replace")
-    all_lines = text.splitlines()
-    total_lines = len(all_lines)
+    file_size = target.stat().st_size
 
     if start_line is None and end_line is None:
-        if len(raw_bytes) <= max_bytes:
-            return text, False, len(raw_bytes), total_lines
-        max_tokens = max(1, max_bytes // APPROX_BYTES_PER_TOKEN)
-        truncated_text, was_truncated = truncate_middle_out(text, max_tokens=max_tokens)
-        if was_truncated:
-            truncated_text += f"\n...[truncated at {max_bytes} bytes]"
-        return truncated_text, was_truncated, min(len(raw_bytes), max_bytes), total_lines
+        with target.open("rb") as handle:
+            if file_size <= max_bytes:
+                raw = handle.read(max_bytes + 1)
+                if len(raw) <= max_bytes:
+                    text = raw.decode("utf-8", errors="replace")
+                    return text, False, len(raw), len(text.splitlines())
+
+                head_len = max(1, max_bytes // 2)
+                tail_len = max(0, max_bytes - head_len)
+                head_bytes = raw[:head_len]
+                tail_bytes = raw[head_len:max_bytes] if tail_len > 0 else b""
+                head_text = head_bytes.decode("utf-8", errors="replace")
+                tail_text = tail_bytes.decode("utf-8", errors="replace")
+                if tail_text:
+                    truncated_text = (
+                        f"{head_text}"
+                        "\n... [Warning: truncated output; ~1 tokens truncated] ...\n"
+                        f"{tail_text}"
+                        f"\n...[truncated at {max_bytes} bytes]"
+                    )
+                else:
+                    truncated_text = f"{head_text}\n...[truncated at {max_bytes} bytes]"
+                approx_lines = len(head_text.splitlines()) + len(tail_text.splitlines())
+                return truncated_text, True, max_bytes, approx_lines
+
+            head_len = max(1, max_bytes // 2)
+            tail_len = max(0, max_bytes - head_len)
+            head_bytes = handle.read(head_len)
+            tail_bytes = b""
+            if tail_len > 0:
+                seek_pos = max(len(head_bytes), file_size - tail_len)
+                try:
+                    handle.seek(seek_pos)
+                    tail_bytes = handle.read(tail_len)
+                except OSError:
+                    tail_bytes = b""
+
+        bytes_read = min(max_bytes, len(head_bytes) + len(tail_bytes))
+        omitted_bytes = max(1, file_size - bytes_read)
+        omitted_tokens = max(1, omitted_bytes // APPROX_BYTES_PER_TOKEN)
+        head_text = head_bytes.decode("utf-8", errors="replace")
+        tail_text = tail_bytes.decode("utf-8", errors="replace")
+        if tail_text:
+            truncated_text = (
+                f"{head_text}"
+                f"\n... [Warning: truncated output; ~{omitted_tokens} tokens truncated] ...\n"
+                f"{tail_text}"
+                f"\n...[truncated at {max_bytes} bytes]"
+            )
+        else:
+            truncated_text = f"{head_text}\n...[truncated at {max_bytes} bytes]"
+        approx_lines = len(head_text.splitlines()) + len(tail_text.splitlines())
+        return truncated_text, True, bytes_read, approx_lines
 
     lo = max(1, start_line or 1)
-    hi = min(total_lines, end_line if end_line is not None else total_lines)
-    if total_lines == 0 or lo > total_lines:
-        msg = f"(file has {total_lines} lines; requested range {lo}-{hi} is empty)"
-        return msg, False, 0, total_lines
+    requested_hi = end_line
+    selected_lines: list[str] = []
+    collected_bytes = 0
+    truncated = False
+    current_line_no = 1
+    last_line_no = 0
+    reached_eof = False
 
-    selected = all_lines[lo - 1 : hi]
-    numbered = "\n".join(f"{idx}: {line}" for idx, line in enumerate(selected, start=lo))
-    header = f"[Lines {lo}-{hi} of {total_lines}]\n"
-    combined = header + numbered
+    with target.open("rb") as handle:
+        # Stream past lines preceding `lo` with constant memory even on multi-GB lines.
+        while current_line_no < lo:
+            chunk = handle.readline(_STREAM_CHUNK_BYTES)
+            if not chunk:
+                reached_eof = True
+                break
+            if chunk.endswith(b"\n"):
+                current_line_no += 1
+            else:
+                # Finish skipping an ultra-long line without buffering it in memory.
+                while True:
+                    cont = handle.readline(_STREAM_CHUNK_BYTES)
+                    if not cont:
+                        reached_eof = True
+                        current_line_no += 1
+                        break
+                    if cont.endswith(b"\n"):
+                        current_line_no += 1
+                        break
+
+        if not reached_eof:
+            while requested_hi is None or current_line_no <= requested_hi:
+                remaining = max_bytes - collected_bytes
+                if remaining <= 0:
+                    if handle.read(1):
+                        truncated = True
+                    break
+
+                raw_line = handle.readline(remaining + 1)
+                if not raw_line:
+                    reached_eof = True
+                    break
+
+                line_exceeded_budget = (
+                    not raw_line.endswith(b"\n") and len(raw_line) > remaining
+                )
+                line_bytes = raw_line.rstrip(b"\r\n")
+                line_text = line_bytes.decode("utf-8", errors="replace")
+                numbered_line = f"{current_line_no}: {line_text}"
+                entry_bytes = len(numbered_line.encode("utf-8")) + (1 if selected_lines else 0)
+
+                if line_exceeded_budget or (collected_bytes + entry_bytes > max_bytes):
+                    if not selected_lines:
+                        clipped = numbered_line.encode("utf-8")[:max_bytes].decode(
+                            "utf-8", errors="ignore"
+                        )
+                        selected_lines.append(clipped)
+                        last_line_no = current_line_no
+                    truncated = True
+                    break
+
+                selected_lines.append(numbered_line)
+                collected_bytes += entry_bytes
+                last_line_no = current_line_no
+                current_line_no += 1
+
+        if not selected_lines:
+            total_lines = current_line_no - 1
+            hi = min(total_lines, requested_hi if requested_hi is not None else total_lines)
+            msg = f"(file has {total_lines} lines; requested range {lo}-{hi} is empty)"
+            return msg, False, 0, total_lines
+
+        if not truncated and file_size <= _LINE_COUNT_MAX_FILE_BYTES:
+            remaining_lines = 0 if reached_eof else _count_remaining_lines_bounded(handle)
+            total_lines = last_line_no + remaining_lines
+            header = f"[Lines {lo}-{last_line_no} of {total_lines}]\n"
+        else:
+            total_lines = last_line_no
+            suffix = " (truncated)" if truncated else ""
+            header = f"[Lines {lo}-{last_line_no}{suffix}]\n"
+
+    combined = header + "\n".join(selected_lines)
+    if truncated:
+        combined += f"\n...[truncated at {max_bytes} bytes]"
+        return combined, True, max_bytes, total_lines
+
     encoded = combined.encode("utf-8")
     if len(encoded) > max_bytes:
         max_tokens = max(1, max_bytes // APPROX_BYTES_PER_TOKEN)
@@ -325,7 +493,7 @@ def _apply_patch_sync(
     return None, replacements, diff
 
 
-class ReadFileTool:
+class ReadFileTool(_ConfigAwareTool):
     """Safely reads UTF-8 text files inside the workspace root."""
 
     name: str = "read_file"
@@ -335,8 +503,13 @@ class ReadFileTool:
     )
     is_mutating: bool = False
 
-    def __init__(self, config: CodexConfig | None = None) -> None:
-        self._config = config
+    def __init__(
+        self,
+        config: CodexConfig | None = None,
+        *,
+        config_provider: ConfigProvider | None = None,
+    ) -> None:
+        super().__init__(config=config, config_provider=config_provider)
 
     def json_schema(self) -> dict[str, Any]:
         return {
@@ -410,8 +583,8 @@ class ReadFileTool:
                 is_error=True,
             )
 
-        guard = _build_path_guard(cwd, self._config)
         try:
+            guard = _build_path_guard(cwd, self._get_config())
             target = guard.resolve_checked(raw_path, write=False)
         except PathSecurityError as exc:
             return ToolResult(output=f"Access denied: {exc}", is_error=True)
@@ -445,15 +618,20 @@ class ReadFileTool:
         )
 
 
-class ListDirTool:
+class ListDirTool(_ConfigAwareTool):
     """Lists files and subdirectories inside a workspace directory."""
 
     name: str = "list_dir"
     description: str = "List entries inside a directory within the workspace (skips .git)."
     is_mutating: bool = False
 
-    def __init__(self, config: CodexConfig | None = None) -> None:
-        self._config = config
+    def __init__(
+        self,
+        config: CodexConfig | None = None,
+        *,
+        config_provider: ConfigProvider | None = None,
+    ) -> None:
+        super().__init__(config=config, config_provider=config_provider)
 
     def json_schema(self) -> dict[str, Any]:
         return {
@@ -493,8 +671,8 @@ class ListDirTool:
                 is_error=True,
             )
 
-        guard = _build_path_guard(cwd, self._config)
         try:
+            guard = _build_path_guard(cwd, self._get_config())
             target = guard.resolve_checked(raw_path, write=False)
         except PathSecurityError as exc:
             return ToolResult(output=f"Access denied: {exc}", is_error=True)
@@ -525,7 +703,7 @@ class ListDirTool:
         )
 
 
-class GrepSearchTool:
+class GrepSearchTool(_ConfigAwareTool):
     """Searches text files inside the workspace for literal or regex matches."""
 
     name: str = "grep_search"
@@ -535,8 +713,13 @@ class GrepSearchTool:
     )
     is_mutating: bool = False
 
-    def __init__(self, config: CodexConfig | None = None) -> None:
-        self._config = config
+    def __init__(
+        self,
+        config: CodexConfig | None = None,
+        *,
+        config_provider: ConfigProvider | None = None,
+    ) -> None:
+        super().__init__(config=config, config_provider=config_provider)
 
     def json_schema(self) -> dict[str, Any]:
         return {
@@ -618,8 +801,8 @@ class GrepSearchTool:
             except re.error as exc:
                 return ToolResult(output=f"Invalid regular expression: {exc}", is_error=True)
 
-        guard = _build_path_guard(cwd, self._config)
         try:
+            guard = _build_path_guard(cwd, self._get_config())
             target = guard.resolve_checked(raw_path, write=False)
         except PathSecurityError as exc:
             return ToolResult(output=f"Access denied: {exc}", is_error=True)
@@ -656,15 +839,20 @@ class GrepSearchTool:
         )
 
 
-class WriteFileTool:
+class WriteFileTool(_ConfigAwareTool):
     """Creates or overwrites a UTF-8 text file inside the workspace root."""
 
     name: str = "write_file"
     description: str = "Create or overwrite a UTF-8 text file inside the workspace."
     is_mutating: bool = True
 
-    def __init__(self, config: CodexConfig | None = None) -> None:
-        self._config = config
+    def __init__(
+        self,
+        config: CodexConfig | None = None,
+        *,
+        config_provider: ConfigProvider | None = None,
+    ) -> None:
+        super().__init__(config=config, config_provider=config_provider)
 
     def json_schema(self) -> dict[str, Any]:
         return {
@@ -698,9 +886,9 @@ class WriteFileTool:
                 is_error=True,
             )
 
-        guard = _build_path_guard(cwd, self._config)
         try:
-            target = guard.resolve_checked(raw_path, write=True)
+            guard = _build_path_guard(cwd, self._get_config())
+            target = guard.ensure_writable(raw_path)
         except PathSecurityError as exc:
             return ToolResult(output=f"Access denied: {exc}", is_error=True)
 
@@ -727,15 +915,20 @@ class WriteFileTool:
         )
 
 
-class ApplyPatchTool:
+class ApplyPatchTool(_ConfigAwareTool):
     """Applies a targeted text replacement patch to an existing workspace file."""
 
     name: str = "apply_patch"
     description: str = "Replace an exact text snippet in an existing file inside the workspace."
     is_mutating: bool = True
 
-    def __init__(self, config: CodexConfig | None = None) -> None:
-        self._config = config
+    def __init__(
+        self,
+        config: CodexConfig | None = None,
+        *,
+        config_provider: ConfigProvider | None = None,
+    ) -> None:
+        super().__init__(config=config, config_provider=config_provider)
 
     def json_schema(self) -> dict[str, Any]:
         return {
@@ -792,9 +985,9 @@ class ApplyPatchTool:
                 is_error=True,
             )
 
-        guard = _build_path_guard(cwd, self._config)
         try:
-            target = guard.resolve_checked(raw_path, write=True)
+            guard = _build_path_guard(cwd, self._get_config())
+            target = guard.ensure_writable(raw_path)
         except PathSecurityError as exc:
             return ToolResult(output=f"Access denied: {exc}", is_error=True)
 
@@ -831,15 +1024,23 @@ class ApplyPatchTool:
         )
 
 
-class RunCommandTool:
-    """Executes a shell command inside the workspace with sanitized env and bounded output."""
+class RunCommandTool(_ConfigAwareTool):
+    """Executes a shell command with OS sandbox, sanitized env, and bounded output."""
 
     name: str = "run_command"
     description: str = "Run a shell command inside the workspace with timeout and output bounds."
     is_mutating: bool = True
 
-    def __init__(self, config: CodexConfig | None = None) -> None:
-        self._config = config if config is not None else CodexConfig()
+    def __init__(
+        self,
+        config: CodexConfig | None = None,
+        *,
+        config_provider: ConfigProvider | None = None,
+    ) -> None:
+        super().__init__(
+            config=config if config is not None else CodexConfig(),
+            config_provider=config_provider,
+        )
 
     def json_schema(self) -> dict[str, Any]:
         return {
@@ -883,7 +1084,12 @@ class RunCommandTool:
                 is_error=True,
             )
 
-        guard = _build_path_guard(cwd, self._config)
+        cfg = self._get_config()
+        try:
+            guard = _build_path_guard(cwd, cfg)
+        except PathSecurityError as exc:
+            return ToolResult(output=f"Access denied: {exc}", is_error=True)
+
         raw_cwd = arguments.get("cwd")
         if raw_cwd is not None:
             if not isinstance(raw_cwd, str) or not raw_cwd.strip():
@@ -903,14 +1109,31 @@ class RunCommandTool:
         else:
             exec_cwd = guard.workspace_root
 
-        env = build_sanitized_env(self._config.shell_environment_policy)
-        result = await run_command_bounded(
-            command,
-            cwd=exec_cwd,
-            env=env,
-            timeout_seconds=float(raw_timeout),
-            max_output_bytes=self._config.max_command_output_bytes,
-        )
+        env = build_sanitized_env(cfg.shell_environment_policy)
+        try:
+            result = await execute_sandboxed_command(
+                command,
+                cwd=exec_cwd,
+                config=cfg,
+                workspace_root=guard.workspace_root,
+                env=env,
+                timeout_seconds=float(raw_timeout),
+                max_output_bytes=cfg.max_command_output_bytes,
+            )
+        except SandboxUnavailableError as exc:
+            return ToolResult(
+                output=f"Sandbox unavailable (fail-closed): {exc}",
+                is_error=True,
+                metadata={
+                    "sandbox_error": str(exc),
+                    "execution_trust_mode": cfg.execution_trust_mode.value,
+                },
+            )
+        except ValueError as exc:
+            return ToolResult(
+                output=f"Invalid permission configuration: {exc}",
+                is_error=True,
+            )
 
         lines: list[str] = []
         if result.timed_out:
@@ -950,6 +1173,13 @@ class ToolRegistry:
         """Look up a registered tool by name."""
         return self._tools.get(name)
 
+    def update_config(self, config: CodexConfig) -> None:
+        """Propagate an updated ``CodexConfig`` to all registered config-aware tools."""
+        for tool in self._tools.values():
+            updater = getattr(tool, "update_config", None)
+            if callable(updater):
+                updater(config)
+
     def is_mutating(self, name: str) -> bool:
         """Return whether ``name`` may mutate workspace state (fail-safe True if unknown)."""
         tool = self._tools.get(name)
@@ -970,13 +1200,18 @@ class ToolRegistry:
         ]
 
     @classmethod
-    def default(cls, config: CodexConfig | None = None) -> ToolRegistry:
+    def default(
+        cls,
+        config: CodexConfig | None = None,
+        *,
+        config_provider: ConfigProvider | None = None,
+    ) -> ToolRegistry:
         """Build a registry pre-populated with all 6 default built-in tools."""
         registry = cls()
-        registry.register(ReadFileTool(config=config))
-        registry.register(ListDirTool(config=config))
-        registry.register(GrepSearchTool(config=config))
-        registry.register(WriteFileTool(config=config))
-        registry.register(ApplyPatchTool(config=config))
-        registry.register(RunCommandTool(config=config))
+        registry.register(ReadFileTool(config=config, config_provider=config_provider))
+        registry.register(ListDirTool(config=config, config_provider=config_provider))
+        registry.register(GrepSearchTool(config=config, config_provider=config_provider))
+        registry.register(WriteFileTool(config=config, config_provider=config_provider))
+        registry.register(ApplyPatchTool(config=config, config_provider=config_provider))
+        registry.register(RunCommandTool(config=config, config_provider=config_provider))
         return registry

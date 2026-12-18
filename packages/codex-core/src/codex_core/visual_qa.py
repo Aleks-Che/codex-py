@@ -18,9 +18,9 @@ from pydantic import BaseModel, Field
 
 from codex_core.interfaces import ToolResult
 from codex_core.paths import get_codex_home
-from codex_core.process import run_command_bounded
+from codex_core.sandbox import SandboxUnavailableError, execute_sandboxed_command
 from codex_core.security import build_sanitized_env
-from codex_protocol import ShellEnvironmentPolicy
+from codex_protocol import CodexConfig, ShellEnvironmentPolicy
 
 CODEX_QA_ARTIFACTS_DIR_ENV = "CODEX_QA_ARTIFACTS_DIR"
 
@@ -134,14 +134,37 @@ class VisualQARunner:
         artifacts_root: Path | None = None,
         *,
         shell_environment_policy: ShellEnvironmentPolicy | None = None,
+        config: CodexConfig | None = None,
+        config_provider: Callable[[], CodexConfig] | None = None,
     ) -> None:
         base = artifacts_root if artifacts_root is not None else (get_codex_home() / "workflows")
         self._artifacts_root = Path(base).expanduser().resolve()
+        self._explicit_shell_env_policy = shell_environment_policy
         self._shell_env_policy = (
             shell_environment_policy
             if shell_environment_policy is not None
-            else ShellEnvironmentPolicy()
+            else (
+                config.shell_environment_policy
+                if config is not None
+                else ShellEnvironmentPolicy()
+            )
         )
+        self._config = config
+        self._config_provider = config_provider
+
+    def update_config(self, config: CodexConfig | None) -> None:
+        """Update the fallback ``CodexConfig`` used for sandbox and environment policy."""
+        self._config = config
+        if config is not None:
+            self._shell_env_policy = config.shell_environment_policy
+            self._explicit_shell_env_policy = None
+
+    def _get_config(self) -> CodexConfig:
+        if self._config_provider is not None:
+            return self._config_provider()
+        if self._config is not None:
+            return self._config
+        return CodexConfig(shell_environment_policy=self._shell_env_policy)
 
     @property
     def artifacts_root(self) -> Path:
@@ -339,6 +362,7 @@ class VisualQARunner:
         cwd: Path,
         label: str = "app_qa",
         timeout_seconds: float = _DEFAULT_COMMAND_TIMEOUT_SECONDS,
+        config: CodexConfig | None = None,
     ) -> VisualQAResult:
         """Run a visual/E2E verification command with ``CODEX_QA_ARTIFACTS_DIR`` configured."""
         artifacts_dir = self.artifacts_dir(thread_id)
@@ -359,18 +383,35 @@ class VisualQARunner:
                 summary="Invalid timeout_seconds: expected a positive number.",
             )
 
+        effective_config = config if config is not None else self._get_config()
+        env_policy = (
+            effective_config.shell_environment_policy
+            if (config is not None or self._explicit_shell_env_policy is None)
+            else self._explicit_shell_env_policy
+        )
+        env = build_sanitized_env(env_policy)
+        env[CODEX_QA_ARTIFACTS_DIR_ENV] = str(artifacts_dir)
+
         artifacts_dir.mkdir(parents=True, exist_ok=True)
         before_snapshot = await asyncio.to_thread(_snapshot_dir_files, artifacts_dir)
 
-        env = build_sanitized_env(self._shell_env_policy)
-        env[CODEX_QA_ARTIFACTS_DIR_ENV] = str(artifacts_dir)
-
-        cmd_result = await run_command_bounded(
-            command,
-            cwd=cwd,
-            env=env,
-            timeout_seconds=float(timeout_seconds),
-        )
+        try:
+            cmd_result = await execute_sandboxed_command(
+                command,
+                cwd=cwd,
+                config=effective_config,
+                workspace_root=cwd,
+                env=env,
+                timeout_seconds=float(timeout_seconds),
+                max_output_bytes=effective_config.max_command_output_bytes,
+            )
+        except (SandboxUnavailableError, ValueError) as exc:
+            return VisualQAResult(
+                ok=False,
+                mode="command",
+                reference_paths=reference_paths,
+                summary=f"Visual QA command blocked (sandbox fail-closed): {exc}",
+            )
 
         after_snapshot = await asyncio.to_thread(_snapshot_dir_files, artifacts_dir)
         new_artifacts = sorted(
@@ -465,6 +506,10 @@ class CaptureVisualQATool:
     ) -> None:
         self._runner = runner if runner is not None else VisualQARunner()
         self._thread_id_getter = thread_id_getter
+
+    def update_config(self, config: CodexConfig | None) -> None:
+        """Forward dynamic config updates to the underlying ``VisualQARunner``."""
+        self._runner.update_config(config)
 
     def json_schema(self) -> dict[str, Any]:
         return {

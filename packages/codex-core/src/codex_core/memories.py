@@ -10,6 +10,7 @@ import tempfile
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -23,19 +24,79 @@ logger = logging.getLogger(__name__)
 REDACTION_PLACEHOLDER = "[REDACTED]"
 
 # Ordered from broadest / composite patterns to standalone secret tokens so
-# composite matches (e.g. PEM blocks, Bearer headers, key=value assignments)
-# are redacted once without double-counting nested tokens.
-_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(
-        r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"
+# composite matches (e.g. PEM blocks, key=value assignments, Bearer headers,
+# URL credentials) are redacted once without double-counting nested tokens.
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?"
+            r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
+        ),
+        REDACTION_PLACEHOLDER,
     ),
-    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-]{16,}"),
-    re.compile(
-        r"""(?i)(?:api_key|secret|password|token)\s*[:=]\s*["']?(?!\[REDACTED\])[^\s"']{6,}["']?"""
+    (
+        re.compile(
+            r"""(?i)(?P<prefix>(?:["']?)\b(?:[A-Za-z0-9_-]*[_-])?"""
+            r"""(?:(?:api|access|secret|private)[_-]?key|"""
+            r"""(?:client|app|signing|webhook)[_-]?secret|"""
+            r"""secret|password|passwd|passphrase|"""
+            r"""(?:(?:access|refresh|auth|bearer|api|session)[_-]?)?token)"""
+            r"""\b(?:["']?)\s*[:=]\s*)"""
+            r"""(?:"""
+            r""""(?!\[REDACTED\]")(?:\\.|[^"\\\r\n])+"|"""
+            r"""'(?!\[REDACTED\]')(?:\\.|[^'\\\r\n])+'|"""
+            r"""(?!\[REDACTED\])[^\s"',;)\]}]{6,}"""
+            r""")"""
+        ),
+        r"\g<prefix>" + REDACTION_PLACEHOLDER,
     ),
-    re.compile(r"sk-[A-Za-z0-9_-]{16,}"),
-    re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
-    re.compile(r"AKIA[0-9A-Z]{16}"),
+    (
+        re.compile(r"(?i)\bBearer\s+(?!\[REDACTED\])[A-Za-z0-9._~+/=-]{16,}"),
+        REDACTION_PLACEHOLDER,
+    ),
+    (
+        re.compile(
+            r"""(?i)(?P<prefix>\bAuthorization\s*[:=]\s*["']?)"""
+            r"""Basic\s+(?!\[REDACTED\])[A-Za-z0-9+/=]{8,}["']?"""
+        ),
+        r"\g<prefix>" + REDACTION_PLACEHOLDER,
+    ),
+    (
+        re.compile(
+            r"""(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*://)"""
+            r"""(?P<user>[^\s/@:"'<>()\[\]{},;]*):"""
+            r"""(?!(?:\[REDACTED\])@)"""
+            r"""(?P<pass>[^\s/@"'<>()\[\]{},;]+)@"""
+        ),
+        r"\g<scheme>" + REDACTION_PLACEHOLDER + "@",
+    ),
+    (re.compile(r"\bsk-(?:ant-)?[A-Za-z0-9_-]{16,}"), REDACTION_PLACEHOLDER),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}"), REDACTION_PLACEHOLDER),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"), REDACTION_PLACEHOLDER),
+    (re.compile(r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b"), REDACTION_PLACEHOLDER),
+)
+
+_SENSITIVE_DATA_KEYS: frozenset[str] = frozenset(
+    {
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "client_secret",
+        "secret_key",
+        "api_key",
+        "apikey",
+        "api-key",
+        "x-api-key",
+        "access_key",
+        "private_key",
+        "token",
+        "auth_token",
+        "access_token",
+        "refresh_token",
+        "bearer_token",
+        "authorization",
+    }
 )
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
@@ -80,10 +141,42 @@ def redact_secrets(text: str) -> tuple[str, int]:
     """
     redacted = text
     total_count = 0
-    for pattern in _SECRET_PATTERNS:
-        redacted, count = pattern.subn(REDACTION_PLACEHOLDER, redacted)
+    for pattern, replacement in _SECRET_PATTERNS:
+        redacted, count = pattern.subn(replacement, redacted)
         total_count += count
     return redacted, total_count
+
+
+def redact_text(text: str) -> str:
+    """Return ``text`` with common credentials and secrets replaced by ``[REDACTED]``."""
+    redacted, _ = redact_secrets(text)
+    return redacted
+
+
+def redact_data(obj: Any) -> Any:
+    """Recursively redact secrets from strings inside nested dicts, lists, and tuples."""
+    if isinstance(obj, str):
+        return redact_text(obj)
+    if isinstance(obj, dict):
+        redacted_dict: dict[Any, Any] = {}
+        for key, value in obj.items():
+            clean_key = redact_text(key) if isinstance(key, str) else key
+            if (
+                isinstance(key, str)
+                and key.strip().lower() in _SENSITIVE_DATA_KEYS
+                and isinstance(value, str)
+                and value.strip()
+                and value != REDACTION_PLACEHOLDER
+            ):
+                redacted_dict[clean_key] = REDACTION_PLACEHOLDER
+            else:
+                redacted_dict[clean_key] = redact_data(value)
+        return redacted_dict
+    if isinstance(obj, list):
+        return [redact_data(item) for item in obj]
+    if isinstance(obj, tuple):
+        return tuple(redact_data(item) for item in obj)
+    return obj
 
 
 class MemoryEntry(BaseModel):

@@ -10,10 +10,15 @@ import sys
 from collections.abc import Sequence
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from codex_core import get_codex_home
 from codex_desktop.theme import ThemeName, apply_window_titlebar_theme
+
+if TYPE_CHECKING:
+    from PySide6.QtWidgets import QApplication
+
+    from codex_desktop.window import CodexMainWindow
 
 logger = logging.getLogger("codex_desktop")
 
@@ -114,6 +119,66 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _run_desktop_event_loop(
+    app: QApplication,
+    window: CodexMainWindow,
+    loop: Any,
+) -> None:
+    """Run the Qt/qasync event loop and guarantee shutdown finishes before closing the loop."""
+    app_close_event = asyncio.Event()
+
+    def _signal_app_close() -> None:
+        app_close_event.set()
+
+    prev_quit_on_last = app.quitOnLastWindowClosed()
+    app.setQuitOnLastWindowClosed(False)
+    app.lastWindowClosed.connect(_signal_app_close)
+    app.aboutToQuit.connect(_signal_app_close)
+
+    async def _run_app() -> None:
+        try:
+            window.showNormal()
+            apply_window_titlebar_theme(window, window.current_theme)
+            window.raise_()
+            window.activateWindow()
+            if sys.platform == "win32":
+                import ctypes
+
+                with contextlib.suppress(Exception):
+                    ctypes.windll.user32.ShowWindow(int(window.winId()), 1)  # SW_SHOWNORMAL
+                    ctypes.windll.user32.SetForegroundWindow(int(window.winId()))
+            await window.start_backend()
+            await app_close_event.wait()
+        finally:
+            await window.shutdown_backend()
+
+    try:
+        with loop:
+            try:
+                loop.run_until_complete(_run_app())
+            except KeyboardInterrupt:
+                pass
+            except RuntimeError as exc:
+                if (
+                    "no running event loop" not in str(exc)
+                    and "Event loop stopped before Future completed" not in str(exc)
+                ):
+                    raise
+                logger.warning("Qt event loop stopped before shutdown finished: %s", exc)
+            finally:
+                if window.needs_shutdown() and not loop.is_closed():
+                    try:
+                        loop.run_until_complete(window.shutdown_backend())
+                    except Exception:
+                        logger.exception("Failed to complete desktop backend shutdown")
+    finally:
+        with contextlib.suppress(RuntimeError, TypeError):
+            app.lastWindowClosed.disconnect(_signal_app_close)
+        with contextlib.suppress(RuntimeError, TypeError):
+            app.aboutToQuit.disconnect(_signal_app_close)
+        app.setQuitOnLastWindowClosed(prev_quit_on_last)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Launch the native PySide6 desktop client."""
     parser = _build_parser()
@@ -187,28 +252,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     loop.set_exception_handler(_asyncio_exception_handler)
 
-    app_close_event = asyncio.Event()
-    app.aboutToQuit.connect(app_close_event.set)
-
-    async def _run_app() -> None:
-        try:
-            window.showNormal()
-            apply_window_titlebar_theme(window, window.current_theme)
-            window.raise_()
-            window.activateWindow()
-            if sys.platform == "win32":
-                import ctypes
-
-                with contextlib.suppress(Exception):
-                    ctypes.windll.user32.ShowWindow(int(window.winId()), 1)  # SW_SHOWNORMAL
-                    ctypes.windll.user32.SetForegroundWindow(int(window.winId()))
-            await window.start_backend()
-            await app_close_event.wait()
-        finally:
-            await window.shutdown_backend()
-
-    with loop, contextlib.suppress(KeyboardInterrupt):
-        loop.run_until_complete(_run_app())
+    _run_desktop_event_loop(app, window, loop)
     return 0
 
 

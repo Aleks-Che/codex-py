@@ -5,13 +5,18 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
-import json
 import sys
 from typing import TextIO
 
-from pydantic import ValidationError
-
-from codex_protocol import RequestId, RpcError, RpcNotification, RpcRequest, RpcResponse
+from codex_protocol import (
+    RequestId,
+    RpcEnvelopeError,
+    RpcError,
+    RpcNotification,
+    RpcRequest,
+    RpcResponse,
+    parse_rpc_envelope,
+)
 from codex_server.server import CodexAppServer
 
 
@@ -101,7 +106,7 @@ async def run_stdio_server(
 
     async def dispatch_request(request: RpcRequest) -> None:
         response = await server.handle_request(request)
-        await write_line(response.model_dump_json(exclude_none=True))
+        await write_line(response.model_dump_rpc_json())
 
     def on_request_done(task: asyncio.Task[None]) -> None:
         request_tasks.discard(task)
@@ -127,46 +132,21 @@ async def run_stdio_server(
                 continue
 
             try:
-                payload = json.loads(stripped)
-            except json.JSONDecodeError:
+                envelope = parse_rpc_envelope(stripped)
+            except RpcEnvelopeError as exc:
+                await write_line(exc.to_error_json())
                 continue
 
-            if not isinstance(payload, dict):
-                continue
-
-            has_id = "id" in payload and payload["id"] is not None
-            has_method = "method" in payload and payload["method"] is not None
-
-            if has_id and has_method:
-                try:
-                    request = RpcRequest.model_validate(payload)
-                except ValidationError as exc:
-                    raw_id = payload["id"]
-                    if isinstance(raw_id, (int, str)):
-                        err_resp = RpcResponse(
-                            id=raw_id,
-                            error=RpcError(code=-32600, message=f"Invalid Request: {exc}"),
-                        )
-                        await write_line(err_resp.model_dump_json(exclude_none=True))
-                    continue
-
-                task = asyncio.create_task(dispatch_request(request))
+            if isinstance(envelope, RpcRequest):
+                task = asyncio.create_task(dispatch_request(envelope))
                 request_tasks.add(task)
                 task.add_done_callback(on_request_done)
-            elif has_id and not has_method:
-                try:
-                    response = RpcResponse.model_validate(payload)
-                except ValidationError:
-                    continue
-                fut = pending_client_responses.pop(response.id, None)
+            elif isinstance(envelope, RpcResponse):
+                fut = pending_client_responses.pop(envelope.id, None)
                 if fut is not None and not fut.done():
-                    fut.set_result(response)
-            elif has_method and not has_id:
-                try:
-                    notification = RpcNotification.model_validate(payload)
-                except ValidationError:
-                    continue
-                await server.handle_notification(notification)
+                    fut.set_result(envelope)
+            elif isinstance(envelope, RpcNotification):
+                await server.handle_notification(envelope)
     finally:
         closing = True
         fail_pending_client_responses("Client disconnected")

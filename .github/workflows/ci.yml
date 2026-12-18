@@ -7,6 +7,7 @@ on:
 
 jobs:
   verify:
+    name: Verify (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -23,17 +24,140 @@ jobs:
       - name: Set up Python 3.12
         run: uv python install 3.12
 
-      - name: Sync workspace (core + server + sdk + cli)
-        run: uv sync --frozen || uv sync
+      - name: Install minimal Linux Qt offscreen libraries
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libdbus-1-3 \
+            libegl1 \
+            libfontconfig1 \
+            libgl1 \
+            libglib2.0-0 \
+            libxcb-cursor0 \
+            libxkbcommon0
+
+      - name: Sync workspace (frozen lockfile + desktop extra)
+        run: uv sync --python 3.12 --frozen --extra desktop
 
       - name: Lint (ruff)
         run: uv run ruff check .
 
-      - name: Type check (mypy --strict)
-        run: uv run mypy packages/codex-protocol packages/codex-core packages/codex-server packages/codex-sdk packages/codex-cli
+      - name: Type check (mypy --strict, all 6 packages)
+        run: uv run mypy packages
 
-      - name: Unit & smoke tests (pytest)
-        run: uv run pytest
+      - name: Unit & smoke tests with coverage (pytest)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: uv run pytest --cov --cov-report=term-missing:skip-covered --cov-report=xml:coverage.xml
 
       - name: CLI doctor smoke check
         run: uv run codex-py doctor
+
+      - name: Clean wheel build & isolated venv smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf dist/ci-wheels
+          uv build --all-packages --out-dir dist/ci-wheels
+          uv run python - <<'PY'
+          import os
+          import pathlib
+          import subprocess
+          import sys
+          import tempfile
+
+          wheels_dir = pathlib.Path("dist/ci-wheels").resolve()
+          wheel_files = sorted(wheels_dir.glob("*.whl"))
+          assert len(wheel_files) == 6, f"Expected 6 workspace wheels, found {wheel_files}"
+          cli_stack = [
+              w for w in wheel_files
+              if not w.name.startswith("codex_desktop-")
+          ]
+          assert len(cli_stack) == 5, f"Expected 5 CLI/core wheels, found {cli_stack}"
+
+          with tempfile.TemporaryDirectory(
+              prefix="codex-py-wheel-smoke-",
+              ignore_cleanup_errors=True,
+          ) as tmp:
+              tmp_path = pathlib.Path(tmp)
+              venv_dir = tmp_path / "venv"
+              unrelated_cwd = tmp_path / "unrelated-cwd"
+              unrelated_cwd.mkdir()
+
+              subprocess.run(
+                  ["uv", "venv", "--python", "3.12", str(venv_dir)],
+                  check=True,
+              )
+              if sys.platform == "win32":
+                  venv_python = venv_dir / "Scripts" / "python.exe"
+                  codex_bin = venv_dir / "Scripts" / "codex-py.exe"
+              else:
+                  venv_python = venv_dir / "bin" / "python"
+                  codex_bin = venv_dir / "bin" / "codex-py"
+
+              subprocess.run(
+                  [
+                      "uv",
+                      "pip",
+                      "install",
+                      "--python",
+                      str(venv_python),
+                      *(str(w) for w in cli_stack),
+                  ],
+                  check=True,
+              )
+
+              env = os.environ.copy()
+              env.pop("PYTHONPATH", None)
+              env["CODEX_PY_HOME"] = str(tmp_path / "codex-home")
+
+              subprocess.run(
+                  [str(codex_bin), "--help"],
+                  cwd=str(unrelated_cwd),
+                  env=env,
+                  check=True,
+              )
+              subprocess.run(
+                  [str(codex_bin), "doctor"],
+                  cwd=str(unrelated_cwd),
+                  env=env,
+                  check=True,
+              )
+
+              repo_root = str(pathlib.Path.cwd().resolve())
+              check_code = (
+                  "import pathlib, codex_protocol, codex_core, codex_server, codex_sdk, codex_cli; "
+                  f"repo = pathlib.Path({repo_root!r}).resolve(); "
+                  "mods = [codex_protocol, codex_core, codex_server, codex_sdk, codex_cli]; "
+                  "assert all(not pathlib.Path(m.__file__).resolve().is_relative_to(repo) for m in mods), "
+                  "[m.__file__ for m in mods]; "
+                  "print('Isolated wheel imports verified:', [m.__name__ for m in mods])"
+              )
+              subprocess.run(
+                  [str(venv_python), "-c", check_code],
+                  cwd=str(unrelated_cwd),
+                  env=env,
+                  check=True,
+              )
+          PY
+
+  rust-win-sandbox:
+    name: Rust Windows Sandbox Helper (clippy & test)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain (with clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Lint Rust helper (cargo clippy -D warnings)
+        shell: pwsh
+        run: cargo clippy --manifest-path native/codex-win-sandbox/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run Rust unit & Win32 integration tests (cargo test)
+        shell: pwsh
+        run: cargo test --manifest-path native/codex-win-sandbox/Cargo.toml

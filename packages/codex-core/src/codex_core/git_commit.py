@@ -13,7 +13,7 @@ import re
 import stat
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Literal
 
 from codex_core.interfaces import ModelProvider
@@ -213,16 +213,98 @@ async def _run_git(
     return rc, stdout, stderr
 
 
-def _count_file_lines_sync(path: Path) -> tuple[int, bool]:
-    """Count lines in an ordinary untracked file using Git's 8 KB NUL-byte binary probe."""
+def _is_link_or_junction(path: Path, st: os.stat_result) -> bool:
+    """Return True if ``path`` is a symlink or a Windows NTFS reparse-point junction."""
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if getattr(st, "st_reparse_tag", 0):
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    if callable(is_junction):
+        try:
+            if is_junction():
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _is_within_root(candidate: Path, repo_root: Path) -> bool:
+    """Return True if ``candidate.resolve()`` is strictly inside ``repo_root.resolve()``."""
+    cand_norm = Path(os.path.normcase(str(candidate.resolve())))
+    root_norm = Path(os.path.normcase(str(repo_root.resolve())))
+    return cand_norm != root_norm and cand_norm.is_relative_to(root_norm)
+
+
+def _validate_repo_rel_path(repo_root: Path, rel_path: str) -> tuple[str, Path]:
+    """Validate that ``rel_path`` is a safe repo-relative path with no traversal or link ancestors.
+
+    Rejects empty paths, NUL bytes, POSIX/Windows absolute paths, drive-relative paths,
+    ``..`` traversal segments, and symlink/junction ancestor directories inside ``repo_root``.
+    Does NOT dereference the leaf entry itself so symlinks can be safely inspected via ``lstat``.
+    """
+    if not rel_path or "\x00" in rel_path or not rel_path.strip():
+        raise GitCommitError(f"Unsafe repository-relative path: {rel_path!r}")
+
+    if (
+        rel_path.startswith(("/", "\\"))
+        or Path(rel_path).is_absolute()
+        or PurePosixPath(rel_path).is_absolute()
+        or PureWindowsPath(rel_path).is_absolute()
+        or (len(rel_path) >= 2 and rel_path[1] == ":")
+    ):
+        raise GitCommitError(f"Absolute path is not allowed in repository diff: {rel_path!r}")
+
+    normalized = rel_path.replace("\\", "/")
+    raw_parts = normalized.split("/")
+    if any(part == ".." for part in raw_parts):
+        raise GitCommitError(f"Path traversal is not allowed in repository diff: {rel_path!r}")
+
+    clean_parts = [part for part in raw_parts if part and part != "."]
+    if not clean_parts:
+        raise GitCommitError(f"Unsafe repository-relative path: {rel_path!r}")
+
+    canonical_root = repo_root.resolve()
+    current = canonical_root
+    # Check every ancestor directory component (not the leaf) via lstat().
+    for ancestor_part in clean_parts[:-1]:
+        current = current / ancestor_part
+        try:
+            st = os.lstat(current)
+        except FileNotFoundError:
+            break
+        except OSError as exc:
+            raise GitCommitError(f"Cannot inspect path component {rel_path!r}: {exc}") from exc
+        if _is_link_or_junction(current, st):
+            raise GitCommitError(
+                f"Symlink/junction ancestor component is not allowed: {rel_path!r}"
+            )
+        if not stat.S_ISDIR(st.st_mode):
+            raise GitCommitError(f"Non-directory ancestor component in path: {rel_path!r}")
+
+    target = canonical_root.joinpath(*clean_parts)
+    if target.parent != canonical_root and not _is_within_root(target.parent, canonical_root):
+        raise GitCommitError(f"Path escapes repository root: {rel_path!r}")
+
+    return "/".join(clean_parts), target
+
+
+def _count_file_lines_sync(repo_root: Path, rel_path: str) -> tuple[int, bool]:
+    """Count lines in an ordinary untracked file using ``lstat`` and canonical containment."""
     try:
-        mode = path.lstat().st_mode
-        if stat.S_ISLNK(mode):
-            target = os.fsencode(os.readlink(path))
-            return target.count(b"\n") + int(not target.endswith(b"\n")), False
-        if not stat.S_ISREG(mode):
+        _, target = _validate_repo_rel_path(repo_root, rel_path)
+    except GitCommitError:
+        return 0, False
+    try:
+        st = os.lstat(target)
+        if _is_link_or_junction(target, st):
+            link_target = os.fsencode(os.readlink(target))
+            return link_target.count(b"\n") + int(not link_target.endswith(b"\n")), False
+        if not stat.S_ISREG(st.st_mode):
             return 0, False
-        with path.open("rb") as stream:
+        if not _is_within_root(target, repo_root):
+            return 0, False
+        with target.open("rb") as stream:
             chunk = stream.read(8000)
             if b"\0" in chunk:
                 return 0, True
@@ -237,24 +319,53 @@ def _count_file_lines_sync(path: Path) -> tuple[int, bool]:
         return 0, False
 
 
-def _read_untracked_diff_sync(path: Path, rel_posix: str, max_bytes: int = 512_000) -> str:
-    """Format a synthetic unified diff for a brand-new untracked text file."""
-    if PurePosixPath(rel_posix).suffix.lower() in _ASSET_EXTENSIONS:
-        return f"Binary files /dev/null and b/{rel_posix} differ\n"
+def _read_untracked_diff_sync(repo_root: Path, rel_posix: str, max_bytes: int = 512_000) -> str:
+    """Format a synthetic unified diff for a brand-new untracked file safely.
+
+    Inspects entries with ``lstat()`` before reading, never dereferences symlinks
+    (emitting a Git-style ``120000`` symlink diff using ``os.readlink()`` instead),
+    and only reads regular files strictly contained within ``repo_root``.
+    """
+    clean_rel_posix, target = _validate_repo_rel_path(repo_root, rel_posix)
     try:
-        raw = path.read_bytes()
+        st = os.lstat(target)
+    except OSError:
+        return ""
+
+    if _is_link_or_junction(target, st):
+        try:
+            link_target = os.readlink(target)
+        except OSError:
+            return ""
+        return (
+            f"new file mode 120000\n"
+            f"--- /dev/null\n"
+            f"+++ b/{clean_rel_posix}\n"
+            f"@@ -0,0 +1 @@\n"
+            f"+{link_target}\n"
+        )
+
+    if not stat.S_ISREG(st.st_mode):
+        return ""
+    if not _is_within_root(target, repo_root):
+        raise GitCommitError(f"Path escapes repository root: {rel_posix!r}")
+
+    if PurePosixPath(clean_rel_posix).suffix.lower() in _ASSET_EXTENSIONS:
+        return f"Binary files /dev/null and b/{clean_rel_posix} differ\n"
+
+    try:
+        with target.open("rb") as stream:
+            raw = stream.read(max_bytes)
     except OSError:
         return ""
     if b"\0" in raw[:8000]:
-        return f"Binary files /dev/null and b/{rel_posix} differ\n"
-    if len(raw) > max_bytes:
-        raw = raw[:max_bytes]
+        return f"Binary files /dev/null and b/{clean_rel_posix} differ\n"
     text = raw.decode("utf-8", errors="replace")
     lines = text.splitlines()
     if not lines:
-        return f"--- /dev/null\n+++ b/{rel_posix}\n"
+        return f"--- /dev/null\n+++ b/{clean_rel_posix}\n"
     body = "\n".join(f"+{line}" for line in lines)
-    return f"--- /dev/null\n+++ b/{rel_posix}\n@@ -0,0 +1,{len(lines)} @@\n{body}\n"
+    return f"--- /dev/null\n+++ b/{clean_rel_posix}\n@@ -0,0 +1,{len(lines)} @@\n{body}\n"
 
 
 def _parse_numstat_z(data: bytes) -> dict[str, tuple[int, int, bool]]:
@@ -310,6 +421,27 @@ async def is_git_repository(cwd: Path | str) -> bool:
     return rc == 0 and out.strip() == b"true"
 
 
+async def _resolve_git_toplevel(cwd: Path) -> Path | None:
+    """Return the canonical Git repository toplevel for ``cwd``, or ``None``."""
+    if not cwd.exists():
+        return None
+    try:
+        rc, out, _ = await _run_git(
+            cwd,
+            "rev-parse",
+            "--show-toplevel",
+            allowed_rcs=(0, 128),
+        )
+    except (OSError, GitCommitError):
+        return None
+    if rc != 0:
+        return None
+    raw = out.decode("utf-8", errors="replace").strip()
+    if not raw:
+        return None
+    return Path(raw).resolve()
+
+
 async def _has_head_commit(cwd: Path) -> bool:
     rc, _, _ = await _run_git(cwd, "rev-parse", "--verify", "--quiet", "HEAD", allowed_rcs=(0, 1))
     return rc == 0
@@ -325,11 +457,12 @@ async def _current_branch(cwd: Path) -> str:
 async def read_workspace_git_files(cwd: Path | str) -> list[WorkspaceGitFile]:
     """Return all staged, unstaged, and untracked files in ``cwd`` with ``+added/-removed``."""
     root = Path(cwd)
-    if not await is_git_repository(root):
+    repo_root = await _resolve_git_toplevel(root)
+    if repo_root is None:
         return []
 
     _, status_raw, _ = await _run_git(
-        root,
+        repo_root,
         "status",
         "--porcelain=v1",
         "-z",
@@ -357,10 +490,10 @@ async def read_workspace_git_files(cwd: Path | str) -> list[WorkspaceGitFile]:
     if not entries:
         return []
 
-    has_head = await _has_head_commit(root)
+    has_head = await _has_head_commit(repo_root)
     if has_head:
         _, numstat_raw, _ = await _run_git(
-            root,
+            repo_root,
             "diff",
             "HEAD",
             "--numstat",
@@ -372,7 +505,7 @@ async def read_workspace_git_files(cwd: Path | str) -> list[WorkspaceGitFile]:
         numstats = _parse_numstat_z(numstat_raw)
     else:
         _, cached_raw, _ = await _run_git(
-            root,
+            repo_root,
             "diff",
             "--cached",
             "--numstat",
@@ -382,7 +515,7 @@ async def read_workspace_git_files(cwd: Path | str) -> list[WorkspaceGitFile]:
             "--no-color",
         )
         _, wt_raw, _ = await _run_git(
-            root,
+            repo_root,
             "diff",
             "--numstat",
             "-z",
@@ -403,7 +536,7 @@ async def read_workspace_git_files(cwd: Path | str) -> list[WorkspaceGitFile]:
         unstaged = y not in {" ", "?"} or is_untracked
 
         if is_untracked:
-            added, is_bin = await asyncio.to_thread(_count_file_lines_sync, root / rel_path)
+            added, is_bin = await asyncio.to_thread(_count_file_lines_sync, repo_root, rel_path)
             removed = 0
         else:
             added, removed, is_bin = numstats.get(rel_path, (0, 0, False))
@@ -432,10 +565,13 @@ async def read_file_diff_pair(
 ) -> tuple[str, str]:
     """Return ``(changes_only_diff, full_document_diff)`` for ``rel_path`` in ``cwd``."""
     root = Path(cwd)
-    if not await is_git_repository(root):
+    repo_root = await _resolve_git_toplevel(root)
+    if repo_root is None:
         return "", ""
 
-    has_head = await _has_head_commit(root)
+    clean_rel_posix, _ = _validate_repo_rel_path(repo_root, rel_path)
+
+    has_head = await _has_head_commit(repo_root)
     base_args = [
         "diff",
         "--no-color",
@@ -448,28 +584,29 @@ async def read_file_diff_pair(
         base_args.append("--cached")
 
     _, short_raw, _ = await _run_git(
-        root,
+        repo_root,
         *base_args,
         "-U3",
         "--",
-        rel_path,
+        clean_rel_posix,
         allowed_rcs=(0, 1),
     )
     short_diff = short_raw.decode("utf-8", errors="replace")
 
     if not short_diff.strip():
-        target = root / rel_path
-        if target.exists() and target.is_file() and kind == "create":
-            synthetic = await asyncio.to_thread(_read_untracked_diff_sync, target, rel_path)
+        if kind == "create":
+            synthetic = await asyncio.to_thread(
+                _read_untracked_diff_sync, repo_root, clean_rel_posix
+            )
             return synthetic, synthetic
         return "", ""
 
     _, full_raw, _ = await _run_git(
-        root,
+        repo_root,
         *base_args,
         "-U999999",
         "--",
-        rel_path,
+        clean_rel_posix,
         allowed_rcs=(0, 1),
     )
     full_diff = full_raw.decode("utf-8", errors="replace")
@@ -509,19 +646,20 @@ async def read_git_diff_snapshot(
     changes (since agents edit files directly in the workspace before committing).
     """
     root = Path(cwd)
-    if not await is_git_repository(root):
+    repo_root = await _resolve_git_toplevel(root)
+    if repo_root is None:
         raise GitCommitError("The active workspace is not a Git repository.")
 
-    files = await read_workspace_git_files(root)
+    files = await read_workspace_git_files(repo_root)
     if not files:
         raise GitCommitError("No changes found to commit.")
 
     staged_files = [f for f in files if f.staged]
     staged_only = bool(staged_files)
     selected_files = staged_files if staged_only else files
-    branch = await _current_branch(root)
+    branch = await _current_branch(repo_root)
 
-    has_head = await _has_head_commit(root)
+    has_head = await _has_head_commit(repo_root)
     patches: dict[str, str] = {}
     for file_info in selected_files:
         if file_info.kind == "delete" or file_info.is_binary:
@@ -530,7 +668,7 @@ async def read_git_diff_snapshot(
             continue
         if staged_only:
             _, raw, _ = await _run_git(
-                root,
+                repo_root,
                 "diff",
                 "--cached",
                 "--no-color",
@@ -544,7 +682,7 @@ async def read_git_diff_snapshot(
         else:
             if has_head:
                 _, raw, _ = await _run_git(
-                    root,
+                    repo_root,
                     "diff",
                     "HEAD",
                     "--no-color",
@@ -558,11 +696,14 @@ async def read_git_diff_snapshot(
             else:
                 text = ""
             if not text.strip() and file_info.kind == "create":
-                text = await asyncio.to_thread(
-                    _read_untracked_diff_sync,
-                    root / file_info.path,
-                    file_info.path,
-                )
+                try:
+                    text = await asyncio.to_thread(
+                        _read_untracked_diff_sync,
+                        repo_root,
+                        file_info.path,
+                    )
+                except GitCommitError:
+                    text = ""
             patches[file_info.path] = text
 
     context_changes: list[_ContextChange] = []

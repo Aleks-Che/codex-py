@@ -35,6 +35,8 @@ _VALID_RRULE_FREQS: frozenset[str] = frozenset({"MINUTELY", "HOURLY", "DAILY", "
 _CRON_STEP_RE = re.compile(r"^\*/(\d+)$")
 _CRON_INT_RE = re.compile(r"^\d+$")
 _SUMMARY_MAX_CHARS = 500
+_BACKOFF_BASE_SECONDS = 60
+_BACKOFF_MAX_SECONDS = 3600
 
 
 class AutomationSecurityError(PermissionError):
@@ -74,6 +76,8 @@ class AutomationTask(BaseModel):
     created_at: datetime = Field(default_factory=_utcnow)
     last_run_at: datetime | None = None
     next_run_at: datetime | None = None
+    consecutive_failures: int = 0
+    last_error: str | None = None
 
 
 class TriageItem(BaseModel):
@@ -216,12 +220,29 @@ def compute_next_run(schedule_rrule: str, *, after: datetime | None = None) -> d
     return _compute_next_cron(expr, base)
 
 
+def _compute_backoff_next_run(
+    schedule_rrule: str,
+    *,
+    after: datetime,
+    consecutive_failures: int,
+) -> datetime:
+    """Compute a bounded exponential backoff timestamp strictly after ``after``."""
+    normal_next = compute_next_run(schedule_rrule, after=after)
+    exponent = max(0, min(consecutive_failures - 1, 10))
+    backoff_seconds = min(_BACKOFF_BASE_SECONDS * (2**exponent), _BACKOFF_MAX_SECONDS)
+    backoff_next = after + timedelta(seconds=backoff_seconds)
+    return max(normal_next, backoff_next)
+
+
 def _default_sandbox_checker() -> bool:
     try:
         backend = select_sandbox_backend(ExecutionTrustMode.OS_SANDBOXED)
     except SandboxUnavailableError:
         return False
-    return backend is not None
+    if backend is None:
+        return False
+    enforced, _reason = backend.enforces_isolation()
+    return enforced
 
 
 async def _is_inside_git_repo(path: Path) -> bool:
@@ -313,6 +334,8 @@ class AutomationScheduler:
         self._triage_path = self._storage_dir / "triage.json"
         self._tasks: dict[str, AutomationTask] = {}
         self._triage: list[TriageItem] = []
+        self._running_tasks: set[str] = set()
+        self._task_locks: dict[str, asyncio.Lock] = {}
 
         self._load_state()
 
@@ -361,8 +384,26 @@ class AutomationScheduler:
                 f"(current trust_mode={self._trust_mode.value!r})."
             )
 
+        engine_trust_mode = self._engine.config.execution_trust_mode
+        if engine_trust_mode != ExecutionTrustMode.OS_SANDBOXED:
+            raise AutomationSecurityError(
+                "Unattended automations require the engine to execute with "
+                "ExecutionTrustMode.OS_SANDBOXED "
+                f"(engine trust_mode={engine_trust_mode.value!r})."
+            )
+
         try:
-            sandbox_available = bool(self._sandbox_checker())
+            if self._sandbox_checker is _default_sandbox_checker:
+                backend = select_sandbox_backend(ExecutionTrustMode.OS_SANDBOXED)
+                if backend is None:
+                    sandbox_available = False
+                else:
+                    enforced, reason = backend.enforces_isolation()
+                    if not enforced:
+                        raise SandboxUnavailableError(reason)
+                    sandbox_available = True
+            else:
+                sandbox_available = bool(self._sandbox_checker())
         except SandboxUnavailableError as exc:
             raise AutomationSecurityError(
                 f"Unattended automations require an active OS sandbox backend: {exc}"
@@ -430,6 +471,8 @@ class AutomationScheduler:
         if task_id not in self._tasks:
             return False
         del self._tasks[task_id]
+        if task_id not in self._running_tasks:
+            self._task_locks.pop(task_id, None)
         self._save_tasks()
         return True
 
@@ -451,6 +494,16 @@ class AutomationScheduler:
                 return item.model_copy(deep=True)
         raise KeyError(f"Triage item not found: {item_id}")
 
+    def is_task_running(self, task_id: str) -> bool:
+        """Return whether ``task_id`` currently has an active automation run in progress."""
+        lock = self._task_locks.get(task_id)
+        return task_id in self._running_tasks or (lock is not None and lock.locked())
+
+    async def shutdown(self) -> None:
+        """Clean up scheduler runtime state on server shutdown."""
+        self._running_tasks.clear()
+        self._task_locks.clear()
+
     async def _run_task(self, task_id: str, *, run_time: datetime | None) -> TriageItem:
         self.assert_unattended_allowed()
 
@@ -458,54 +511,93 @@ class AutomationScheduler:
         if task is None:
             raise KeyError(f"Automation task not found: {task_id}")
 
-        exec_cwd = task.cwd
-        worktree_path: str | None = None
-        if task.use_worktree:
-            cwd_path = Path(task.cwd)
-            if await _is_inside_git_repo(cwd_path):
-                wt_info = await self._worktree_manager.create_worktree(cwd_path)
-                worktree_path = str(wt_info.path)
-                exec_cwd = worktree_path
+        lock = self._task_locks.setdefault(task_id, asyncio.Lock())
+        if task_id in self._running_tasks or lock.locked():
+            raise RuntimeError(f"Automation task is already running: {task_id}")
 
-        thread = await self._engine.start_thread(
-            cwd=exec_cwd,
-            model=task.model,
-            provider=task.provider,
-            title=f"[Automation] {task.name}",
-            approval_policy=ApprovalPolicy.NEVER,
-        )
-
-        status: str
-        summary: str
-        try:
-            turn = await self._engine.run_turn(
-                thread_id=thread.id,
-                inputs=[TextInput(text=task.prompt)],
-            )
-            status = turn.status.value
-            summary = _extract_final_response(turn)[:_SUMMARY_MAX_CHARS]
-        except Exception as exc:
+        async with lock:
+            self._running_tasks.add(task_id)
+            exec_cwd = task.cwd
+            worktree_path: str | None = None
+            worktree_repo_root: Path | None = None
+            thread_id = ""
             status = "failed"
-            summary = str(exc)[:_SUMMARY_MAX_CHARS]
+            summary = ""
+            failed = False
 
-        completed_at = _ensure_utc(run_time) if run_time is not None else _utcnow()
-        task.last_run_at = completed_at
-        task.next_run_at = compute_next_run(task.schedule_rrule, after=completed_at)
+            try:
+                if task.use_worktree:
+                    cwd_path = Path(task.cwd)
+                    if await _is_inside_git_repo(cwd_path):
+                        wt_info = await self._worktree_manager.create_worktree(cwd_path)
+                        worktree_path = str(wt_info.path)
+                        worktree_repo_root = wt_info.repo_root
+                        exec_cwd = worktree_path
 
-        triage_item = TriageItem(
-            task_id=task.id,
-            task_name=task.name,
-            thread_id=thread.id,
-            status=status,
-            summary=summary,
-            worktree_path=worktree_path,
-            created_at=completed_at,
-            acknowledged=False,
-        )
-        self._triage.append(triage_item)
-        self._save_tasks()
-        self._save_triage()
-        return triage_item.model_copy(deep=True)
+                thread = await self._engine.start_thread(
+                    cwd=exec_cwd,
+                    model=task.model,
+                    provider=task.provider,
+                    title=f"[Automation] {task.name}",
+                    approval_policy=ApprovalPolicy.NEVER,
+                )
+                thread_id = thread.id
+
+                turn = await self._engine.run_turn(
+                    thread_id=thread.id,
+                    inputs=[TextInput(text=task.prompt)],
+                )
+                status = turn.status.value
+                summary = _extract_final_response(turn)[:_SUMMARY_MAX_CHARS]
+                if status != "completed":
+                    failed = True
+            except BaseException as exc:
+                if worktree_path is not None and worktree_repo_root is not None:
+                    with contextlib.suppress(Exception):
+                        await self._worktree_manager.remove_worktree(
+                            worktree_repo_root,
+                            Path(worktree_path),
+                            force=True,
+                        )
+                    worktree_path = None
+                if not isinstance(exc, Exception):
+                    raise
+                failed = True
+                status = "failed"
+                summary = str(exc)[:_SUMMARY_MAX_CHARS]
+            finally:
+                self._running_tasks.discard(task_id)
+
+            completed_at = _ensure_utc(run_time) if run_time is not None else _utcnow()
+            task.last_run_at = completed_at
+            if failed:
+                task.consecutive_failures += 1
+                task.last_error = summary or "Automation run failed"
+                task.next_run_at = _compute_backoff_next_run(
+                    task.schedule_rrule,
+                    after=completed_at,
+                    consecutive_failures=task.consecutive_failures,
+                )
+            else:
+                task.consecutive_failures = 0
+                task.last_error = None
+                task.next_run_at = compute_next_run(task.schedule_rrule, after=completed_at)
+
+            triage_item = TriageItem(
+                task_id=task.id,
+                task_name=task.name,
+                thread_id=thread_id,
+                status=status,
+                summary=summary,
+                worktree_path=worktree_path,
+                created_at=completed_at,
+                acknowledged=False,
+            )
+            self._triage.append(triage_item)
+            if task_id in self._tasks:
+                self._save_tasks()
+            self._save_triage()
+            return triage_item.model_copy(deep=True)
 
     async def run_task_now(self, task_id: str) -> TriageItem:
         """Execute a scheduled automation immediately (strictly gated by OS sandbox)."""
@@ -513,12 +605,13 @@ class AutomationScheduler:
         return await self._run_task(task_id, run_time=None)
 
     async def tick(self, *, now: datetime | None = None) -> list[TriageItem]:
-        """Run all enabled tasks whose ``next_run_at <= now``."""
+        """Run all enabled tasks whose ``next_run_at <= now`` without overlapping active runs."""
         current = _ensure_utc(now) if now is not None else _utcnow()
         due_tasks = [
             task
             for task in self._tasks.values()
             if task.enabled
+            and not self.is_task_running(task.id)
             and task.next_run_at is not None
             and _ensure_utc(task.next_run_at) <= current
         ]
@@ -531,6 +624,15 @@ class AutomationScheduler:
 
         results: list[TriageItem] = []
         for task in due_tasks:
+            live_task = self._tasks.get(task.id)
+            if (
+                live_task is None
+                or not live_task.enabled
+                or self.is_task_running(task.id)
+                or live_task.next_run_at is None
+                or _ensure_utc(live_task.next_run_at) > current
+            ):
+                continue
             item = await self._run_task(task.id, run_time=current)
             results.append(item)
         return results

@@ -24,6 +24,10 @@ _MANIFEST_CANDIDATES = (Path(".codex-plugin") / "plugin.json", Path("plugin.json
 _VALID_PLUGIN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
+class PluginRegistryError(RuntimeError):
+    """Raised when ``registry.json`` exists on disk but cannot be read or validated."""
+
+
 class PluginManifest(BaseModel):
     """Schema for ``.codex-plugin/plugin.json`` or root ``plugin.json`` manifests."""
 
@@ -53,7 +57,7 @@ class InstalledPlugin:
 
     manifest: PluginManifest
     root: Path
-    enabled: bool = True
+    enabled: bool = False
 
 
 def _locate_manifest(plugin_root: Path) -> Path:
@@ -110,22 +114,41 @@ class PluginManager:
         self.registry_path: Path = self.plugins_dir / REGISTRY_FILENAME
 
     def _read_registry(self) -> dict[str, dict[str, Any]]:
-        if not self.registry_path.is_file():
+        if not os.path.lexists(self.registry_path):
             return {}
+        if not self.registry_path.is_file():
+            raise PluginRegistryError(
+                f"Plugin registry is not a regular file: {self.registry_path}"
+            )
         try:
             raw = json.loads(self.registry_path.read_text(encoding="utf-8-sig"))
-        except (OSError, json.JSONDecodeError) as exc:
-            logger.warning("Failed to read plugin registry %s: %s", self.registry_path, exc)
-            return {}
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            logger.error("Corrupted or unreadable plugin registry %s: %s", self.registry_path, exc)
+            raise PluginRegistryError(
+                f"Failed to read plugin registry {self.registry_path}: {exc}"
+            ) from exc
         if not isinstance(raw, dict):
-            return {}
+            raise PluginRegistryError(
+                f"Invalid plugin registry schema in {self.registry_path}: "
+                "root must be a JSON object"
+            )
         plugins_raw = raw.get("plugins")
         if not isinstance(plugins_raw, dict):
-            return {}
+            raise PluginRegistryError(
+                f"Invalid plugin registry schema in {self.registry_path}: "
+                "'plugins' must be an object"
+            )
         result: dict[str, dict[str, Any]] = {}
         for name, entry in plugins_raw.items():
-            if isinstance(name, str) and isinstance(entry, dict):
-                result[name] = dict(entry)
+            if not isinstance(name, str) or not isinstance(entry, dict):
+                raise PluginRegistryError(
+                    f"Invalid plugin registry entry in {self.registry_path} for {name!r}"
+                )
+            if "enabled" in entry and not isinstance(entry["enabled"], bool):
+                raise PluginRegistryError(
+                    f"Invalid 'enabled' flag in {self.registry_path} for plugin {name!r}"
+                )
+            result[name] = dict(entry)
         return result
 
     def _write_registry(self, plugins: dict[str, dict[str, Any]]) -> None:
@@ -163,31 +186,55 @@ class PluginManager:
         manifest = _load_manifest(resolved_source)
         _validate_manifest_paths(manifest, resolved_source)
 
+        # Read and validate the existing registry before mutating disk (fail closed on corruption).
+        registry = self._read_registry()
+
         self.plugins_dir.mkdir(parents=True, exist_ok=True)
         dest = self._plugin_dest(manifest.name)
+
+        existing_entry = registry.get(manifest.name)
+        target_enabled = (
+            bool(existing_entry.get("enabled", True))
+            if isinstance(existing_entry, dict)
+            else True
+        )
+        updated_registry = dict(registry)
+        updated_registry[manifest.name] = {
+            "enabled": target_enabled,
+            "version": manifest.version,
+        }
 
         if resolved_source != dest:
             staging_parent = Path(
                 tempfile.mkdtemp(prefix=f".staging-{manifest.name}-", dir=self.plugins_dir)
             )
             staged_copy = staging_parent / manifest.name
+            backup_path: Path | None = None
+            moved_new = False
             try:
                 shutil.copytree(resolved_source, staged_copy)
                 if dest.exists():
-                    shutil.rmtree(dest)
+                    backup_path = staging_parent / f"{manifest.name}.backup"
+                    shutil.move(str(dest), str(backup_path))
                 shutil.move(str(staged_copy), str(dest))
+                moved_new = True
+                self._write_registry(updated_registry)
+            except BaseException:
+                if moved_new and dest.exists():
+                    shutil.rmtree(dest, ignore_errors=True)
+                if backup_path is not None and backup_path.exists() and not dest.exists():
+                    try:
+                        os.rename(backup_path, dest)
+                    except OSError:
+                        shutil.move(str(backup_path), str(dest))
+                raise
             finally:
                 if staging_parent.exists():
                     shutil.rmtree(staging_parent, ignore_errors=True)
+        else:
+            self._write_registry(updated_registry)
 
-        registry = self._read_registry()
-        registry[manifest.name] = {
-            "enabled": True,
-            "version": manifest.version,
-        }
-        self._write_registry(registry)
-
-        return InstalledPlugin(manifest=manifest, root=dest, enabled=True)
+        return InstalledPlugin(manifest=manifest, root=dest, enabled=target_enabled)
 
     def remove(self, name: str) -> bool:
         """Remove an installed plugin bundle and its registry entry."""
@@ -254,11 +301,13 @@ class PluginManager:
                 logger.warning("Skipping invalid plugin at %s: %s", plugin_root, exc)
                 continue
 
-            entry_meta = registry.get(manifest.name) or registry.get(name)
+            entry_meta = registry.get(manifest.name)
+            if entry_meta is None:
+                entry_meta = registry.get(name)
             enabled = (
-                bool(entry_meta.get("enabled", True))
+                bool(entry_meta.get("enabled", False))
                 if isinstance(entry_meta, dict)
-                else True
+                else False
             )
             if only_enabled and not enabled:
                 continue

@@ -60,6 +60,24 @@ class StreamIdleTimeoutError(ProviderError):
         self.timeout_seconds = timeout_seconds
 
 
+class ProviderStreamIncompleteError(ProviderError):
+    """Raised when a model stream terminates without a valid completion signal."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider_name: str = "",
+        partial_text: str = "",
+        reason: str | None = None,
+        retryable: bool = True,
+    ) -> None:
+        super().__init__(message, retryable=retryable)
+        self.provider_name = provider_name
+        self.partial_text = partial_text
+        self.reason = reason
+
+
 def is_retryable_stream_error(exc: BaseException) -> bool:
     """Return True if ``exc`` is a transient stream/connection/timeout error safe to retry."""
     if isinstance(exc, StreamIdleTimeoutError):
@@ -774,6 +792,7 @@ class OpenAICompatibleProvider:
         final_usage: TokenUsage | None = None
         finish_reason: str | None = None
         emitted_output = False
+        partial_text_parts: list[str] = []
         saw_done = False
 
         async with _open_sse_stream_with_retry(
@@ -846,6 +865,8 @@ class OpenAICompatibleProvider:
                         reasoning_delta = delta.get("reasoning_content")
                         if text_delta or reasoning_delta:
                             emitted_output = True
+                            if text_delta:
+                                partial_text_parts.append(str(text_delta))
                             yield ModelChunk(
                                 text_delta=str(text_delta) if text_delta else "",
                                 reasoning_delta=str(reasoning_delta) if reasoning_delta else "",
@@ -870,9 +891,9 @@ class OpenAICompatibleProvider:
                                     if fn_delta.get("arguments"):
                                         entry["arguments_parts"].append(str(fn_delta["arguments"]))
                             # Emit a lightweight heartbeat chunk so streaming large tool-call
-                            # payloads resets the per-chunk idle watchdog without altering output.
+                            # payloads resets the per-chunk idle watchdog without marking output.
                             if not (text_delta or reasoning_delta):
-                                yield ModelChunk()
+                                yield ModelChunk(is_heartbeat=True)
 
                     if choice.get("finish_reason") is not None:
                         finish_reason = str(choice["finish_reason"])
@@ -892,14 +913,23 @@ class OpenAICompatibleProvider:
                     retryable=False,
                 ) from exc
 
-        if (
-            not saw_done
-            and finish_reason is None
-            and not tool_call_accum
-            and not emitted_output
-        ):
-            raise ProviderError(
-                f"Stream from '{self.name}' closed prematurely with no response",
+        partial_text = "".join(partial_text_parts)
+        if not saw_done and finish_reason is None:
+            raise ProviderStreamIncompleteError(
+                f"Stream from '{self.name}' closed prematurely without finish_reason or [DONE]",
+                provider_name=self.name,
+                partial_text=partial_text,
+                reason="premature_eof",
+                retryable=True,
+            )
+
+        if tool_call_accum and finish_reason is None:
+            raise ProviderStreamIncompleteError(
+                f"Stream from '{self.name}' ended with incomplete tool call(s) and no "
+                "finish_reason",
+                provider_name=self.name,
+                partial_text=partial_text,
+                reason="incomplete_tool_calls",
                 retryable=True,
             )
 
@@ -916,7 +946,7 @@ class OpenAICompatibleProvider:
             )
 
         effective_finish = finish_reason or ("tool_calls" if finalized_tool_calls else "stop")
-        if finalized_tool_calls or final_usage is not None or finish_reason is not None:
+        if finalized_tool_calls or final_usage is not None or finish_reason is not None or saw_done:
             yield ModelChunk(
                 tool_calls=finalized_tool_calls,
                 usage=final_usage,
@@ -972,6 +1002,7 @@ class OpenAIResponsesProvider:
         url = f"{self._config.base_url.rstrip('/')}/responses"
 
         tool_calls: list[dict[str, Any]] = []
+        partial_text_parts: list[str] = []
         completed_emitted = False
         emitted_output = False
 
@@ -1007,14 +1038,21 @@ class OpenAIResponsesProvider:
                     if event_type == "response.output_text.delta":
                         delta = event_data.get("delta")
                         if delta:
+                            delta_str = str(delta)
                             emitted_output = True
-                            yield ModelChunk(text_delta=str(delta))
+                            partial_text_parts.append(delta_str)
+                            yield ModelChunk(text_delta=delta_str)
 
                     elif event_type == "response.reasoning_summary_text.delta":
                         delta = event_data.get("delta")
                         if delta:
                             emitted_output = True
                             yield ModelChunk(reasoning_delta=str(delta))
+
+                    elif event_type == "response.function_call_arguments.delta":
+                        # Keep the idle watchdog alive while streaming large tool arguments
+                        # without marking semantic output for failover.
+                        yield ModelChunk(is_heartbeat=True)
 
                     elif event_type == "response.output_item.done":
                         item = event_data.get("item")
@@ -1037,8 +1075,49 @@ class OpenAIResponsesProvider:
                                 }
                             )
 
+                    elif event_type == "response.incomplete":
+                        resp_obj = event_data.get("response")
+                        incomplete_details = (
+                            resp_obj.get("incomplete_details")
+                            if isinstance(resp_obj, dict)
+                            else None
+                        )
+                        if incomplete_details is None:
+                            incomplete_details = event_data.get("incomplete_details")
+                        reason: str | None = None
+                        if isinstance(incomplete_details, dict):
+                            raw_reason = incomplete_details.get("reason")
+                            if isinstance(raw_reason, str) and raw_reason.strip():
+                                reason = raw_reason.strip()
+                        elif isinstance(incomplete_details, str) and incomplete_details.strip():
+                            reason = incomplete_details.strip()
+                        detail = f" ({reason})" if reason else ""
+                        raise ProviderStreamIncompleteError(
+                            f"Responses API stream from '{self.name}' ended incomplete{detail}",
+                            provider_name=self.name,
+                            partial_text="".join(partial_text_parts),
+                            reason=reason or "incomplete",
+                            retryable=False,
+                        )
+
                     elif event_type == "response.completed":
                         resp_obj = event_data.get("response")
+                        if isinstance(resp_obj, dict) and resp_obj.get("status") == "incomplete":
+                            incomplete_details = resp_obj.get("incomplete_details")
+                            reason = None
+                            if isinstance(incomplete_details, dict):
+                                raw_reason = incomplete_details.get("reason")
+                                if isinstance(raw_reason, str) and raw_reason.strip():
+                                    reason = raw_reason.strip()
+                            detail = f" ({reason})" if reason else ""
+                            raise ProviderStreamIncompleteError(
+                                f"Responses API stream from '{self.name}' ended incomplete{detail}",
+                                provider_name=self.name,
+                                partial_text="".join(partial_text_parts),
+                                reason=reason or "incomplete",
+                                retryable=False,
+                            )
+
                         usage: TokenUsage | None = None
                         if isinstance(resp_obj, dict):
                             usage_data = resp_obj.get("usage")
@@ -1094,14 +1173,12 @@ class OpenAIResponsesProvider:
                     retryable=False,
                 ) from exc
 
-        if not completed_emitted and tool_calls:
-            yield ModelChunk(
-                tool_calls=list(tool_calls),
-                finish_reason="tool_calls",
-            )
-        elif not completed_emitted and not emitted_output:
-            raise ProviderError(
+        if not completed_emitted:
+            raise ProviderStreamIncompleteError(
                 f"Stream from '{self.name}' closed prematurely before response.completed",
+                provider_name=self.name,
+                partial_text="".join(partial_text_parts),
+                reason="premature_eof",
                 retryable=True,
             )
 

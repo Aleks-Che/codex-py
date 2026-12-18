@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
+import json
+import logging
 from collections import deque
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
@@ -38,6 +42,7 @@ from codex_protocol import (
     ThreadResumeResult,
     ThreadRevertParams,
     ThreadRevertResult,
+    ThreadStartedEvent,
     ThreadStartParams,
     ThreadStartResult,
     ThreadSubscribeParams,
@@ -67,11 +72,33 @@ from codex_server.pty_backend import PtyManager
 if TYPE_CHECKING:
     from codex_core import CodexEngine
 
+logger = logging.getLogger(__name__)
+
 RpcHandler = Callable[[dict[str, Any]], Awaitable[Any]]
 NotificationSink = Callable[[RpcNotification], Awaitable[None]]
 RequestSink = Callable[[RpcRequest], Awaitable[RpcResponse]]
 ApprovalKind = Literal["commandExecution", "fileChange", "permissions", "mcpToolCall"]
-WireMessage = RpcNotification | RpcRequest | RpcResponse
+WireMessage = RpcNotification | RpcRequest | RpcResponse | str
+
+DEFAULT_MAX_COALESCED_BYTES = 256 * 1024  # 256 KiB per coalesced delta frame
+DEFAULT_MAX_QUEUED_BYTES = 8 * 1024 * 1024  # 8 MiB total queued payload budget
+
+_CURRENT_CLIENT_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "codex_server_current_client_id",
+    default=None,
+)
+
+
+@dataclass
+class _ClientSession:
+    """Per-connection client session isolating sinks, subscriptions, and delivery cursors."""
+
+    client_id: str
+    notification_sink: NotificationSink | None = None
+    request_sink: RequestSink | None = None
+    subscribed_threads: set[str] = field(default_factory=set)
+    delivered_seq: dict[str, int] = field(default_factory=dict)
+    owned_terminals: set[str] = field(default_factory=set)
 
 
 def _coerce_approval_kind(kind: str) -> ApprovalKind:
@@ -119,6 +146,20 @@ def _extract_delta_key(message: WireMessage) -> tuple[str, str, str, str] | None
     return None
 
 
+def _wire_message_bytes(message: WireMessage) -> int:
+    """Return the exact UTF-8 byte length of a serialized JSON-RPC wire frame."""
+    if isinstance(message, str):
+        return len(message.encode("utf-8"))
+    if isinstance(message, RpcResponse):
+        return len(message.model_dump_rpc_json().encode("utf-8"))
+    return len(message.model_dump_json().encode("utf-8"))
+
+
+def _json_str_content_bytes(text: str) -> int:
+    """Return UTF-8 byte length of JSON-encoded string contents (excluding quotes)."""
+    return len(json.dumps(text, ensure_ascii=False).encode("utf-8")) - 2
+
+
 def _merge_delta_notifications(
     previous: RpcNotification,
     incoming: RpcNotification,
@@ -133,12 +174,13 @@ def _merge_delta_notifications(
 
 
 class BoundedEventQueue:
-    """Bounded outgoing message queue with backpressure and ItemDeltaEvent coalescing.
+    """Bounded outgoing message queue with count + byte backpressure and capped delta coalescing.
 
-    When queue occupancy reaches ``coalesce_threshold``, consecutive ``ItemDeltaEvent``
-    notifications matching the same ``(thread_id, turn_id, item_id, field)`` are merged
-    in place instead of growing memory unboundedly. Non-delta lifecycle events and RPC
-    responses are never dropped; producers asynchronously wait when at ``max_size``.
+    When queue occupancy reaches ``coalesce_threshold`` (or the byte threshold), consecutive
+    ``ItemDeltaEvent`` notifications matching the same ``(thread_id, turn_id, item_id, field)``
+    are merged in place up to ``max_coalesced_bytes`` per frame and ``max_queued_bytes`` total.
+    Non-delta lifecycle events and RPC responses are never dropped; producers asynchronously wait
+    when at ``max_size`` or ``max_queued_bytes``.
     """
 
     def __init__(
@@ -146,16 +188,26 @@ class BoundedEventQueue:
         max_size: int = 1024,
         *,
         coalesce_threshold: int | None = None,
+        max_coalesced_bytes: int = DEFAULT_MAX_COALESCED_BYTES,
+        max_queued_bytes: int = DEFAULT_MAX_QUEUED_BYTES,
     ) -> None:
         if max_size < 1:
             raise ValueError("max_size must be >= 1")
+        if max_coalesced_bytes < 1:
+            raise ValueError("max_coalesced_bytes must be >= 1")
+        if max_queued_bytes < 1:
+            raise ValueError("max_queued_bytes must be >= 1")
         self._max_size = max_size
         self._coalesce_threshold = (
             coalesce_threshold
             if coalesce_threshold is not None
             else max(1, (max_size * 3) // 4)
         )
-        self._items: deque[WireMessage] = deque()
+        self._max_coalesced_bytes = max_coalesced_bytes
+        self._max_queued_bytes = max_queued_bytes
+        self._coalesce_byte_threshold = max(1, (max_queued_bytes * 3) // 4)
+        self._items: deque[tuple[WireMessage, int]] = deque()
+        self._queued_bytes = 0
         self._closed = False
         self._coalesced_count = 0
         self._cond: asyncio.Condition | None = None
@@ -174,12 +226,39 @@ class BoundedEventQueue:
         return self._coalesce_threshold
 
     @property
+    def max_coalesced_bytes(self) -> int:
+        return self._max_coalesced_bytes
+
+    @property
+    def max_queued_bytes(self) -> int:
+        return self._max_queued_bytes
+
+    @property
+    def queued_bytes(self) -> int:
+        return self._queued_bytes
+
+    @property
     def coalesced_count(self) -> int:
         return self._coalesced_count
 
     @property
     def qsize(self) -> int:
         return len(self._items)
+
+    def _should_coalesce(self) -> bool:
+        return (
+            len(self._items) >= self._coalesce_threshold
+            or self._queued_bytes >= self._coalesce_byte_threshold
+        )
+
+    def _is_full_for(self, item_bytes: int) -> bool:
+        # Always allow enqueueing into an empty queue so a single large frame never deadlocks.
+        if not self._items:
+            return False
+        return (
+            len(self._items) >= self._max_size
+            or self._queued_bytes + item_bytes > self._max_queued_bytes
+        )
 
     def _try_coalesce_tail(
         self,
@@ -188,30 +267,62 @@ class BoundedEventQueue:
     ) -> bool:
         if delta_key is None or not self._items:
             return False
-        tail = self._items[-1]
+        tail, tail_bytes = self._items[-1]
         if _extract_delta_key(tail) != delta_key:
             return False
         if not isinstance(tail, RpcNotification) or not isinstance(item, RpcNotification):
             return False
-        self._items[-1] = _merge_delta_notifications(tail, item)
+
+        added_delta_bytes = _json_str_content_bytes(str(item.params.get("delta", "")))
+        if tail_bytes + added_delta_bytes > self._max_coalesced_bytes:
+            return False
+
+        merged = _merge_delta_notifications(tail, item)
+
+        # Compute exact merged byte size efficiently; verify with full serialization near cap.
+        recompute_exact = False
+        meta_diff = 0
+        for meta_key in ("seq", "timestamp"):
+            if meta_key in item.params:
+                if meta_key in tail.params:
+                    old_json = json.dumps(tail.params[meta_key], ensure_ascii=False)
+                    new_json = json.dumps(item.params[meta_key], ensure_ascii=False)
+                    meta_diff += len(new_json.encode("utf-8")) - len(old_json.encode("utf-8"))
+                else:
+                    recompute_exact = True
+
+        est_bytes = tail_bytes + added_delta_bytes + meta_diff
+        if recompute_exact or est_bytes > self._max_coalesced_bytes - 64:
+            merged_bytes = _wire_message_bytes(merged)
+        else:
+            merged_bytes = est_bytes
+
+        if merged_bytes > self._max_coalesced_bytes:
+            return False
+
+        byte_growth = merged_bytes - tail_bytes
+        if self._queued_bytes + byte_growth > self._max_queued_bytes:
+            return False
+
+        self._items[-1] = (merged, merged_bytes)
+        self._queued_bytes = max(0, self._queued_bytes + byte_growth)
         self._coalesced_count += 1
         return True
 
     async def put(self, item: WireMessage) -> bool:
-        """Enqueue a message, coalescing consecutive deltas when near capacity."""
-        cond = self._get_cond()
+        """Enqueue a message, coalescing consecutive deltas within byte caps under pressure."""
+        item_bytes = _wire_message_bytes(item)
         delta_key = _extract_delta_key(item)
+        cond = self._get_cond()
         async with cond:
             if self._closed:
                 return False
 
-            if len(self._items) >= self._coalesce_threshold and self._try_coalesce_tail(
-                item, delta_key
-            ):
+            if self._should_coalesce() and self._try_coalesce_tail(item, delta_key):
                 cond.notify()
                 return True
 
-            while len(self._items) >= self._max_size and not self._closed:
+            while self._is_full_for(item_bytes) and not self._closed:
                 if self._try_coalesce_tail(item, delta_key):
                     cond.notify()
                     return True
@@ -220,13 +331,12 @@ class BoundedEventQueue:
             if self._closed:
                 return False
 
-            if len(self._items) >= self._coalesce_threshold and self._try_coalesce_tail(
-                item, delta_key
-            ):
+            if self._should_coalesce() and self._try_coalesce_tail(item, delta_key):
                 cond.notify()
                 return True
 
-            self._items.append(item)
+            self._items.append((item, item_bytes))
+            self._queued_bytes += item_bytes
             cond.notify()
             return True
 
@@ -238,7 +348,8 @@ class BoundedEventQueue:
                 await cond.wait()
             if not self._items:
                 return None
-            item = self._items.popleft()
+            item, item_bytes = self._items.popleft()
+            self._queued_bytes = max(0, self._queued_bytes - item_bytes)
             cond.notify_all()
             return item
 
@@ -256,7 +367,7 @@ class _ServerApprovalGate:
     def __init__(self, server: CodexAppServer) -> None:
         self._server = server
         self._session_allowed: dict[str, set[str]] = {}
-        self._pending: dict[str, asyncio.Future[ApprovalDecision]] = {}
+        self._pending: dict[str, tuple[str | None, asyncio.Future[ApprovalDecision]]] = {}
         self._server_req_counter = 0
 
     async def request_approval(
@@ -313,7 +424,10 @@ class _ServerApprovalGate:
             )
             return ApprovalDecision.ACCEPT
 
-        sink = self._server._request_sink
+        owner_client_id, sink = self._server._resolve_request_sink(
+            turn_id=turn_id,
+            thread_id=thread_id,
+        )
         if sink is None:
             await self._server._emit_thread_event(
                 thread_id,
@@ -327,7 +441,7 @@ class _ServerApprovalGate:
 
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[ApprovalDecision] = loop.create_future()
-        self._pending[req_id] = fut
+        self._pending[req_id] = (owner_client_id, fut)
 
         rpc_req = RpcRequest(
             id=req_id,
@@ -381,9 +495,15 @@ class _ServerApprovalGate:
         )
         return decision
 
+    def cancel_pending_for_client(self, client_id: str) -> None:
+        """Fail-closed: cancel only pending approval futures owned by ``client_id``."""
+        for owner_id, fut in list(self._pending.values()):
+            if owner_id == client_id and not fut.done():
+                fut.set_result(ApprovalDecision.CANCEL)
+
     def cancel_all_pending(self) -> None:
         """Fail-closed: resolve all unfinished pending approval futures with CANCEL."""
-        for fut in list(self._pending.values()):
+        for _owner_id, fut in list(self._pending.values()):
             if not fut.done():
                 fut.set_result(ApprovalDecision.CANCEL)
 
@@ -445,20 +565,36 @@ class CodexAppServer:
         automations: AutomationScheduler | None = None,
     ) -> None:
         self._engine: CodexEngine | None = engine
-        if self._engine is not None:
-            self._engine.set_global_event_listener(self._emit_event)
         self._config: CodexConfig | None = config
         self._notification_sink: NotificationSink | None = notification_sink
         self._request_sink: RequestSink | None = request_sink
         self._approval_gate = _ServerApprovalGate(self)
-        self._pty_manager = PtyManager()
+        if self._engine is not None:
+            self._engine.set_global_event_listener(self._emit_event)
+            if getattr(self._engine, "_approval_gate", None) is None:
+                self._engine.set_approval_gate(self._approval_gate)
+
+        effective_cfg = (
+            config
+            if config is not None
+            else (self._engine.config if self._engine is not None else None)
+        )
+        env_policy = (
+            effective_cfg.shell_environment_policy
+            if effective_cfg is not None
+            else None
+        )
+        self._pty_manager = PtyManager(env_policy=env_policy)
         self._automations: AutomationScheduler | None = automations
         self._initialized = False
         self._turn_tasks: set[asyncio.Task[Turn]] = set()
         self._known_threads: set[str] = set()
         self._unsubscribed_threads: set[str] = set()
         self._sink_delivered_seq: dict[str, int] = {}
-        self._thread_delivery_locks: dict[str, asyncio.Lock] = {}
+        self._clients: dict[str, _ClientSession] = {}
+        self._turn_owners: dict[str, str] = {}
+        self._thread_owners: dict[str, str] = {}
+        self._terminal_owners: dict[str, str] = {}
         self._handlers: dict[str, RpcHandler] = {
             "initialize": self._handle_initialize,
             "config/read": self._handle_config_read,
@@ -517,6 +653,9 @@ class CodexAppServer:
                 approval_gate=self._approval_gate,
             )
             self._engine.set_global_event_listener(self._emit_event)
+            self._pty_manager.update_environment_policy(
+                self._engine.config.shell_environment_policy
+            )
         return self._engine
 
     @property
@@ -533,8 +672,53 @@ class CodexAppServer:
             )
         return self._automations
 
+    def register_client(
+        self,
+        client_id: str,
+        notification_sink: NotificationSink | None = None,
+        request_sink: RequestSink | None = None,
+    ) -> None:
+        """Register an isolated per-connection client session."""
+        self._clients[client_id] = _ClientSession(
+            client_id=client_id,
+            notification_sink=notification_sink,
+            request_sink=request_sink,
+        )
+
+    def unregister_client(self, client_id: str) -> None:
+        """Unregister ``client_id`` and cancel only its pending approvals (fail-closed)."""
+        session = self._clients.pop(client_id, None)
+        self._approval_gate.cancel_pending_for_client(client_id)
+        if session is not None:
+            for term_id in list(session.owned_terminals):
+                if self._terminal_owners.get(term_id) == client_id:
+                    self._terminal_owners.pop(term_id, None)
+            session.owned_terminals.clear()
+
+    def _current_client_id(self) -> str | None:
+        return _CURRENT_CLIENT_ID.get()
+
+    def _resolve_request_sink(
+        self,
+        *,
+        turn_id: str,
+        thread_id: str,
+    ) -> tuple[str | None, RequestSink | None]:
+        """Resolve the owning client's request sink; fail-closed if owner disconnected."""
+        owner_id = self._turn_owners.get(turn_id)
+        if owner_id is not None:
+            session = self._clients.get(owner_id)
+            return owner_id, (session.request_sink if session is not None else None)
+
+        thread_owner_id = self._thread_owners.get(thread_id)
+        if thread_owner_id is not None:
+            session = self._clients.get(thread_owner_id)
+            return thread_owner_id, (session.request_sink if session is not None else None)
+
+        return None, self._request_sink
+
     def set_notification_sink(self, sink: NotificationSink | None) -> None:
-        """Attach or detach the async sink for server-to-client notifications."""
+        """Attach or detach the legacy single-client notification sink."""
         self._notification_sink = sink
         self._sink_delivered_seq.clear()
         if sink is not None:
@@ -543,18 +727,33 @@ class CodexAppServer:
             self._unsubscribed_threads.clear()
 
     def set_request_sink(self, sink: RequestSink | None) -> None:
-        """Attach or detach the async sink for server-to-client requests."""
+        """Attach or detach the legacy single-client request sink."""
         self._request_sink = sink
 
     def cancel_pending_approvals(self) -> None:
         """Fail-closed: resolve all pending approval requests with CANCEL."""
         self._approval_gate.cancel_all_pending()
 
-    def _mark_thread_subscribed(self, thread_id: str) -> None:
+    def _mark_thread_subscribed(
+        self,
+        thread_id: str,
+        *,
+        client_id: str | None = None,
+    ) -> None:
         self._known_threads.add(thread_id)
-        self._unsubscribed_threads.discard(thread_id)
+        if client_id is not None:
+            session = self._clients.get(client_id)
+            if session is not None:
+                session.subscribed_threads.add(thread_id)
+        else:
+            self._unsubscribed_threads.discard(thread_id)
 
-    async def handle_request(self, request: RpcRequest) -> RpcResponse:
+    async def handle_request(
+        self,
+        request: RpcRequest,
+        *,
+        client_id: str | None = None,
+    ) -> RpcResponse:
         handler = self._handlers.get(request.method)
         if handler is None:
             return RpcResponse(
@@ -562,6 +761,7 @@ class CodexAppServer:
                 error=RpcError(code=-32601, message=f"Method not found: {request.method}"),
             )
 
+        token = _CURRENT_CLIENT_ID.set(client_id)
         try:
             result = await handler(request.params)
             return RpcResponse(id=request.id, result=result)
@@ -580,16 +780,28 @@ class CodexAppServer:
                 id=request.id,
                 error=RpcError(code=-32603, message=str(exc)),
             )
+        finally:
+            _CURRENT_CLIENT_ID.reset(token)
 
-    async def handle_notification(self, notification: RpcNotification) -> None:
+    async def handle_notification(
+        self,
+        notification: RpcNotification,
+        *,
+        client_id: str | None = None,
+    ) -> None:
+        del client_id
         if notification.method == "initialized":
             self._initialized = True
 
     async def shutdown(self) -> None:
-        """Cancel pending approvals, active turn tasks, and PTY sessions (fail-closed)."""
+        """Cancel pending approvals, active turns, workflows, automations, and PTYs."""
         self._approval_gate.cancel_all_pending()
         self._request_sink = None
         self._notification_sink = None
+        self._clients.clear()
+        self._turn_owners.clear()
+        self._thread_owners.clear()
+        self._terminal_owners.clear()
         tasks = list(self._turn_tasks)
         for task in tasks:
             if not task.done():
@@ -597,6 +809,10 @@ class CodexAppServer:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._turn_tasks.clear()
+        if self._engine is not None:
+            await self._engine.shutdown_workflows()
+        if self._automations is not None:
+            await self._automations.shutdown()
         await self._pty_manager.close_all()
 
     async def _emit_event(self, event: ProtocolEvent) -> None:
@@ -606,27 +822,68 @@ class CodexAppServer:
             if thread_obj is not None and hasattr(thread_obj, "id"):
                 thread_id = str(thread_obj.id)
 
-        if thread_id is None:
-            sink = self._notification_sink
-            if sink is None:
-                return
-            await sink(RpcNotification(method="event", params=event.model_dump(mode="json")))
-            return
+        notification = RpcNotification(method="event", params=event.model_dump(mode="json"))
 
-        lock = self._thread_delivery_locks.setdefault(thread_id, asyncio.Lock())
-        async with lock:
+        # Snapshot all recipients and advance delivery cursors synchronously (no lock across await).
+        deliveries: list[NotificationSink] = []
+
+        if thread_id is None:
+            if self._notification_sink is not None:
+                deliveries.append(self._notification_sink)
+            for session in list(self._clients.values()):
+                if session.notification_sink is not None:
+                    deliveries.append(session.notification_sink)
+        else:
             self._known_threads.add(thread_id)
-            sink = self._notification_sink
-            if sink is None:
-                return
-            if thread_id in self._unsubscribed_threads:
-                return
-            if event.seq > 0:
-                last_delivered = self._sink_delivered_seq.get(thread_id, 0)
-                if event.seq <= last_delivered:
-                    return
-                self._sink_delivered_seq[thread_id] = event.seq
-            await sink(RpcNotification(method="event", params=event.model_dump(mode="json")))
+
+            if isinstance(event, ThreadStartedEvent):
+                origin_client_id = self._current_client_id()
+                if origin_client_id is not None and origin_client_id in self._clients:
+                    self._clients[origin_client_id].subscribed_threads.add(thread_id)
+                    self._thread_owners[thread_id] = origin_client_id
+                parent_id = event.thread.parent_thread_id
+                if parent_id is not None:
+                    parent_owner = self._thread_owners.get(parent_id)
+                    if parent_owner is not None:
+                        self._thread_owners.setdefault(thread_id, parent_owner)
+                    for session in self._clients.values():
+                        if parent_id in session.subscribed_threads:
+                            session.subscribed_threads.add(thread_id)
+
+            # Per-client routing for registered sessions
+            for session in list(self._clients.values()):
+                if session.notification_sink is None:
+                    continue
+                if thread_id not in session.subscribed_threads:
+                    continue
+                if event.seq > 0:
+                    last_seq = session.delivered_seq.get(thread_id, 0)
+                    if event.seq <= last_seq:
+                        continue
+                    session.delivered_seq[thread_id] = event.seq
+                deliveries.append(session.notification_sink)
+
+            # Legacy single-sink routing (stdio / InProcessTransport)
+            legacy_sink = self._notification_sink
+            if legacy_sink is not None and thread_id not in self._unsubscribed_threads:
+                should_deliver = True
+                if event.seq > 0:
+                    last_delivered = self._sink_delivered_seq.get(thread_id, 0)
+                    if event.seq <= last_delivered:
+                        should_deliver = False
+                    else:
+                        self._sink_delivered_seq[thread_id] = event.seq
+                if should_deliver:
+                    deliveries.append(legacy_sink)
+
+        # Deliver outside any lock so reentrant callbacks (e.g. thread/subscribe) never deadlock.
+        for sink in deliveries:
+            try:
+                await sink(notification)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Notification sink failed while delivering event")
 
     async def _emit_thread_event(
         self,
@@ -665,6 +922,7 @@ class CodexAppServer:
         new_cfg = CodexConfig.model_validate(params.get("config", params))
         self.engine.update_config(new_cfg)
         self._config = new_cfg
+        self._pty_manager.update_environment_policy(new_cfg.shell_environment_policy)
         if params.get("persist", False) is True:
             from codex_core import save_user_config
 
@@ -673,6 +931,7 @@ class CodexAppServer:
 
     async def _handle_thread_start(self, params: dict[str, Any]) -> dict[str, Any]:
         parsed = ThreadStartParams.model_validate(params)
+        client_id = self._current_client_id()
         thread = await self.engine.start_thread(
             cwd=parsed.cwd,
             model=parsed.model,
@@ -684,12 +943,17 @@ class CodexAppServer:
             approval_policy=parsed.approval_policy,
             on_event=self._emit_event,
         )
-        self._mark_thread_subscribed(thread.id)
+        self._mark_thread_subscribed(thread.id, client_id=client_id)
+        if client_id is not None:
+            self._thread_owners[thread.id] = client_id
         return ThreadStartResult(thread=thread).model_dump(mode="json")
 
     async def _handle_thread_resume(self, params: dict[str, Any]) -> dict[str, Any]:
         parsed = ThreadResumeParams.model_validate(params)
-        self._mark_thread_subscribed(parsed.thread_id)
+        client_id = self._current_client_id()
+        self._mark_thread_subscribed(parsed.thread_id, client_id=client_id)
+        if client_id is not None:
+            self._thread_owners[parsed.thread_id] = client_id
         thread, unknown_tool_calls, events = await self.engine.resume_thread(
             parsed.thread_id,
             include_events=parsed.include_events,
@@ -703,6 +967,7 @@ class CodexAppServer:
 
     async def _handle_thread_fork(self, params: dict[str, Any]) -> dict[str, Any]:
         parsed = ThreadForkParams.model_validate(params)
+        client_id = self._current_client_id()
         thread = await self.engine.fork_thread(
             parsed.thread_id,
             up_to_seq=parsed.up_to_seq,
@@ -713,7 +978,9 @@ class CodexAppServer:
             model=parsed.model,
             provider=parsed.provider,
         )
-        self._mark_thread_subscribed(thread.id)
+        self._mark_thread_subscribed(thread.id, client_id=client_id)
+        if client_id is not None:
+            self._thread_owners[thread.id] = client_id
         return ThreadForkResult(thread=thread).model_dump(mode="json")
 
     async def _handle_thread_revert(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -725,6 +992,10 @@ class CodexAppServer:
         current_delivered = self._sink_delivered_seq.get(parsed.thread_id, 0)
         if current_delivered > parsed.to_seq:
             self._sink_delivered_seq[parsed.thread_id] = parsed.to_seq
+        for session in self._clients.values():
+            client_delivered = session.delivered_seq.get(parsed.thread_id, 0)
+            if client_delivered > parsed.to_seq:
+                session.delivered_seq[parsed.thread_id] = parsed.to_seq
         return ThreadRevertResult(
             thread=thread,
             reverted_to_seq=parsed.to_seq,
@@ -754,11 +1025,16 @@ class CodexAppServer:
             self._known_threads.discard(parsed.thread_id)
             self._unsubscribed_threads.discard(parsed.thread_id)
             self._sink_delivered_seq.pop(parsed.thread_id, None)
+            self._thread_owners.pop(parsed.thread_id, None)
+            for session in self._clients.values():
+                session.subscribed_threads.discard(parsed.thread_id)
+                session.delivered_seq.pop(parsed.thread_id, None)
         return ThreadDeleteResult(deleted=deleted).model_dump(mode="json")
 
     async def _handle_thread_compact_start(self, params: dict[str, Any]) -> dict[str, Any]:
         parsed = ThreadCompactParams.model_validate(params)
-        self._mark_thread_subscribed(parsed.thread_id)
+        client_id = self._current_client_id()
+        self._mark_thread_subscribed(parsed.thread_id, client_id=client_id)
         item = await self.engine.compact_thread(
             parsed.thread_id,
             on_event=self._emit_event,
@@ -767,28 +1043,49 @@ class CodexAppServer:
 
     async def _handle_thread_subscribe(self, params: dict[str, Any]) -> dict[str, Any]:
         parsed = ThreadSubscribeParams.model_validate(params)
-        lock = self._thread_delivery_locks.setdefault(parsed.thread_id, asyncio.Lock())
-        async with lock:
-            self._known_threads.add(parsed.thread_id)
+        client_id = self._current_client_id()
+        self._known_threads.add(parsed.thread_id)
+
+        replayed = 0
+        last_seq = parsed.after_seq
+
+        # Replay persisted events strictly after after_seq outside any lock so reentrant
+        # callbacks never deadlock while catching up to concurrent live appends.
+        for _ in range(64):
             events = await self.engine.read_events(
                 parsed.thread_id,
-                after_seq=parsed.after_seq,
+                after_seq=last_seq,
             )
-            replayed = 0
-            last_seq = parsed.after_seq
-            sink = self._notification_sink
-            for ev in events:
-                if ev.seq > parsed.after_seq:
-                    if sink is not None:
-                        await sink(
-                            RpcNotification(
-                                method="event",
-                                params=ev.model_dump(mode="json"),
-                            )
+            batch = [ev for ev in events if ev.seq > last_seq]
+            if not batch:
+                break
+            for ev in batch:
+                if client_id is not None:
+                    session = self._clients.get(client_id)
+                    sink = session.notification_sink if session is not None else None
+                else:
+                    sink = self._notification_sink
+                if sink is not None:
+                    await sink(
+                        RpcNotification(
+                            method="event",
+                            params=ev.model_dump(mode="json"),
                         )
-                    replayed += 1
-                    if ev.seq > last_seq:
-                        last_seq = ev.seq
+                    )
+                replayed += 1
+                if ev.seq > last_seq:
+                    last_seq = ev.seq
+
+        # Synchronously (no await) advance delivery cursor and enable live delivery.
+        if client_id is not None:
+            session = self._clients.get(client_id)
+            if session is not None:
+                session.delivered_seq[parsed.thread_id] = max(
+                    session.delivered_seq.get(parsed.thread_id, 0),
+                    last_seq,
+                )
+                session.subscribed_threads.add(parsed.thread_id)
+        else:
             self._sink_delivered_seq[parsed.thread_id] = max(
                 self._sink_delivered_seq.get(parsed.thread_id, 0),
                 last_seq,
@@ -798,7 +1095,10 @@ class CodexAppServer:
 
     async def _handle_turn_start(self, params: dict[str, Any]) -> dict[str, Any]:
         parsed = TurnStartParams.model_validate(params)
-        self._mark_thread_subscribed(parsed.thread_id)
+        client_id = self._current_client_id()
+        self._mark_thread_subscribed(parsed.thread_id, client_id=client_id)
+        if client_id is not None:
+            self._thread_owners[parsed.thread_id] = client_id
         turn, task = await self.engine.start_turn_task(
             thread_id=parsed.thread_id,
             inputs=parsed.input,
@@ -806,6 +1106,7 @@ class CodexAppServer:
             provider=parsed.provider,
             model=parsed.model,
             reasoning_effort=parsed.reasoning_effort,
+            approval_policy=parsed.approval_policy,
             idempotency_key=parsed.idempotency_key,
             output_schema=parsed.output_schema,
             goal_verify_command=parsed.goal_verify_command,
@@ -813,8 +1114,15 @@ class CodexAppServer:
             workflow_config=parsed.workflow_config,
             on_event=self._emit_event,
         )
+        if client_id is not None:
+            self._turn_owners.setdefault(turn.id, client_id)
         self._turn_tasks.add(task)
-        task.add_done_callback(self._on_turn_task_done)
+
+        def _cleanup_turn_task(done_task: asyncio.Task[Turn], tid: str = turn.id) -> None:
+            self._turn_owners.pop(tid, None)
+            self._on_turn_task_done(done_task)
+
+        task.add_done_callback(_cleanup_turn_task)
         return TurnStartResult(turn=turn).model_dump(mode="json")
 
     async def _handle_workflow_status(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -824,7 +1132,10 @@ class CodexAppServer:
 
     async def _handle_workflow_approve_plan(self, params: dict[str, Any]) -> dict[str, Any]:
         parsed = WorkflowApprovePlanParams.model_validate(params)
-        self._mark_thread_subscribed(parsed.thread_id)
+        client_id = self._current_client_id()
+        self._mark_thread_subscribed(parsed.thread_id, client_id=client_id)
+        if client_id is not None:
+            self._thread_owners[parsed.thread_id] = client_id
         state = await self.engine.workflow_runner.approve_plan_and_start(
             parsed.thread_id,
             approved=parsed.approved,
@@ -837,7 +1148,10 @@ class CodexAppServer:
 
     async def _handle_workflow_control(self, params: dict[str, Any]) -> dict[str, Any]:
         parsed = WorkflowControlParams.model_validate(params)
-        self._mark_thread_subscribed(parsed.thread_id)
+        client_id = self._current_client_id()
+        self._mark_thread_subscribed(parsed.thread_id, client_id=client_id)
+        if client_id is not None:
+            self._thread_owners[parsed.thread_id] = client_id
         runner = self.engine.workflow_runner
         state: WorkflowState | None
         if parsed.action == "pause":
@@ -850,7 +1164,10 @@ class CodexAppServer:
 
     async def _handle_workflow_rollback(self, params: dict[str, Any]) -> dict[str, Any]:
         parsed = WorkflowRollbackParams.model_validate(params)
-        self._mark_thread_subscribed(parsed.thread_id)
+        client_id = self._current_client_id()
+        self._mark_thread_subscribed(parsed.thread_id, client_id=client_id)
+        if client_id is not None:
+            self._thread_owners[parsed.thread_id] = client_id
         runner = self.engine.workflow_runner
         restore_res = await runner.rollback(
             parsed.thread_id,
@@ -865,7 +1182,10 @@ class CodexAppServer:
 
     async def _handle_workflow_attach_reference(self, params: dict[str, Any]) -> dict[str, Any]:
         parsed = WorkflowAttachReferenceParams.model_validate(params)
-        self._mark_thread_subscribed(parsed.thread_id)
+        client_id = self._current_client_id()
+        self._mark_thread_subscribed(parsed.thread_id, client_id=client_id)
+        if client_id is not None:
+            self._thread_owners[parsed.thread_id] = client_id
         dest, state = await self.engine.workflow_runner.attach_reference(
             parsed.thread_id,
             parsed.path,
@@ -895,8 +1215,25 @@ class CodexAppServer:
         events = await self.engine.read_events(parsed.thread_id, after_seq=parsed.after_seq)
         return {"events": [ev.model_dump(mode="json") for ev in events]}
 
-    async def _emit_terminal_output(self, session_id: str, data: str) -> None:
-        sink = self._notification_sink
+    async def _emit_terminal_output(
+        self,
+        session_id: str,
+        data: str,
+        *,
+        owner_client_id: str | None = None,
+    ) -> None:
+        resolved_owner = (
+            owner_client_id
+            if owner_client_id is not None
+            else self._terminal_owners.get(session_id)
+        )
+        sink: NotificationSink | None
+        if resolved_owner is not None:
+            session = self._clients.get(resolved_owner)
+            sink = session.notification_sink if session is not None else None
+        else:
+            sink = self._notification_sink
+
         if sink is None:
             return
         await sink(
@@ -908,13 +1245,23 @@ class CodexAppServer:
 
     async def _handle_terminal_start(self, params: dict[str, Any]) -> dict[str, Any]:
         parsed = _TerminalStartParams.model_validate(params)
+        client_id = self._current_client_id()
+
+        async def _on_output(sid: str, data: str) -> None:
+            await self._emit_terminal_output(sid, data, owner_client_id=client_id)
+
         session_id = await self._pty_manager.start(
             cwd=parsed.cwd,
             command=parsed.command,
             cols=parsed.cols,
             rows=parsed.rows,
-            on_output=self._emit_terminal_output,
+            on_output=_on_output,
         )
+        if client_id is not None:
+            self._terminal_owners[session_id] = client_id
+            session = self._clients.get(client_id)
+            if session is not None:
+                session.owned_terminals.add(session_id)
         return {"session_id": session_id, "cols": parsed.cols, "rows": parsed.rows}
 
     async def _handle_terminal_input(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -935,6 +1282,12 @@ class CodexAppServer:
     async def _handle_terminal_close(self, params: dict[str, Any]) -> dict[str, Any]:
         parsed = _TerminalSessionParams.model_validate(params)
         closed = await self._pty_manager.close(parsed.session_id)
+        if closed:
+            owner_id = self._terminal_owners.pop(parsed.session_id, None)
+            if owner_id is not None:
+                session = self._clients.get(owner_id)
+                if session is not None:
+                    session.owned_terminals.discard(parsed.session_id)
         return {"closed": closed}
 
     async def _handle_terminal_list(self, _params: dict[str, Any]) -> dict[str, Any]:

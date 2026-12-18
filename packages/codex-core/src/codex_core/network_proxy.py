@@ -13,9 +13,50 @@ from urllib.parse import urlsplit
 from codex_protocol import NetworkPolicy
 
 _MAX_HEADER_BYTES = 65_536
+_MAX_BODY_BYTES = 16 * 1024 * 1024
 _HEADER_READ_TIMEOUT = 15.0
+_BODY_READ_TIMEOUT = 15.0
 _CONNECT_TIMEOUT = 15.0
 _PIPE_CHUNK_SIZE = 16_384
+
+_NON_PUBLIC_IPV4_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.IPv4Network("0.0.0.0/8"),  # Unspecified / "this host"
+    ipaddress.IPv4Network("10.0.0.0/8"),  # RFC 1918 private
+    ipaddress.IPv4Network("100.64.0.0/10"),  # RFC 6598 Shared Address Space (CGNAT)
+    ipaddress.IPv4Network("127.0.0.0/8"),  # Loopback
+    ipaddress.IPv4Network("169.254.0.0/16"),  # Link-local
+    ipaddress.IPv4Network("172.16.0.0/12"),  # RFC 1918 private
+    ipaddress.IPv4Network("192.0.0.0/24"),  # IETF protocol assignments
+    ipaddress.IPv4Network("192.0.2.0/24"),  # TEST-NET-1 documentation
+    ipaddress.IPv4Network("192.168.0.0/16"),  # RFC 1918 private
+    ipaddress.IPv4Network("198.18.0.0/15"),  # Benchmarking (RFC 2544)
+    ipaddress.IPv4Network("198.51.100.0/24"),  # TEST-NET-2 documentation
+    ipaddress.IPv4Network("203.0.113.0/24"),  # TEST-NET-3 documentation
+    ipaddress.IPv4Network("224.0.0.0/4"),  # Multicast
+    ipaddress.IPv4Network("240.0.0.0/4"),  # Reserved / broadcast
+)
+
+_NON_PUBLIC_IPV6_NETWORKS: tuple[ipaddress.IPv6Network, ...] = (
+    ipaddress.IPv6Network("::/128"),  # Unspecified
+    ipaddress.IPv6Network("::1/128"),  # Loopback
+    ipaddress.IPv6Network("64:ff9b::/96"),  # NAT64 well-known prefix
+    ipaddress.IPv6Network("64:ff9b:1::/48"),  # NAT64 local-use
+    ipaddress.IPv6Network("100::/64"),  # Discard-Only
+    ipaddress.IPv6Network("2001:db8::/32"),  # Documentation
+    ipaddress.IPv6Network("fc00::/7"),  # Unique local (ULA)
+    ipaddress.IPv6Network("fe80::/10"),  # Link-local
+    ipaddress.IPv6Network("ff00::/8"),  # Multicast
+)
+
+
+class _ProxyHttpError(Exception):
+    """Structured HTTP error raised during request validation or body framing."""
+
+    def __init__(self, status_code: int, status_text: str, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.status_text = status_text
+        self.message = message
 
 
 def _normalize_host(raw_host: str) -> str:
@@ -43,15 +84,24 @@ def _parse_ip_literal(
 
 
 def _is_non_public_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Return True if ``addr`` is private, loopback, link-local, reserved, multicast, or unspec."""
-    if (
-        isinstance(addr, ipaddress.IPv6Address)
-        and addr.ipv4_mapped is not None
-        and _is_non_public_ip(addr.ipv4_mapped)
-    ):
+    """Return True if ``addr`` is non-global, private, CGNAT, or special-purpose."""
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return _is_non_public_ip(addr.ipv4_mapped)
+        if addr.sixtofour is not None and _is_non_public_ip(addr.sixtofour):
+            return True
+        if addr.teredo is not None:
+            teredo_server, teredo_client = addr.teredo
+            if _is_non_public_ip(teredo_server) or _is_non_public_ip(teredo_client):
+                return True
+        if any(addr in net for net in _NON_PUBLIC_IPV6_NETWORKS):
+            return True
+    elif any(addr in net for net in _NON_PUBLIC_IPV4_NETWORKS):
         return True
+
     return bool(
-        addr.is_private
+        not addr.is_global
+        or addr.is_private
         or addr.is_loopback
         or addr.is_link_local
         or addr.is_reserved
@@ -224,6 +274,223 @@ class DomainMatcher:
                 return False, f"Host '{normalized}' resolved to blocked IP: {ip_reason}"
 
         return True, reason
+
+
+def _parse_body_framing(headers: list[tuple[str, str]]) -> tuple[str, int]:
+    """Validate RFC 9112 request body framing headers strictly.
+
+    Returns ``("none", 0)``, ``("content-length", n)``, or ``("chunked", 0)``.
+    Raises ``_ProxyHttpError`` on ambiguous, conflicting, negative, or unsupported framing.
+    """
+    te_values: list[str] = []
+    cl_values: list[str] = []
+    for name, value in headers:
+        lower = name.lower()
+        if lower == "transfer-encoding":
+            te_values.append(value)
+        elif lower == "content-length":
+            cl_values.append(value)
+
+    if te_values and cl_values:
+        raise _ProxyHttpError(
+            400,
+            "Bad Request",
+            "Conflicting Transfer-Encoding and Content-Length headers.",
+        )
+
+    if te_values:
+        codings = [
+            part.strip().lower()
+            for raw in te_values
+            for part in raw.split(",")
+            if part.strip()
+        ]
+        if not codings:
+            raise _ProxyHttpError(400, "Bad Request", "Empty Transfer-Encoding header.")
+        if codings != ["chunked"]:
+            if "chunked" in codings:
+                raise _ProxyHttpError(
+                    400,
+                    "Bad Request",
+                    "Invalid Transfer-Encoding header.",
+                )
+            raise _ProxyHttpError(
+                501,
+                "Not Implemented",
+                f"Unsupported Transfer-Encoding: {', '.join(codings)}.",
+            )
+        return ("chunked", 0)
+
+    if cl_values:
+        parsed_lengths: set[int] = set()
+        for raw in cl_values:
+            parts = [part.strip() for part in raw.split(",")]
+            if not parts or any(
+                not part or not part.isascii() or not part.isdigit() for part in parts
+            ):
+                raise _ProxyHttpError(
+                    400,
+                    "Bad Request",
+                    "Invalid Content-Length header.",
+                )
+            for part in parts:
+                parsed_lengths.add(int(part))
+
+        if len(parsed_lengths) != 1:
+            raise _ProxyHttpError(
+                400,
+                "Bad Request",
+                "Conflicting Content-Length headers.",
+            )
+        content_length = next(iter(parsed_lengths))
+        if content_length > _MAX_BODY_BYTES:
+            raise _ProxyHttpError(
+                413,
+                "Content Too Large",
+                f"Request body exceeds maximum allowed size ({_MAX_BODY_BYTES} bytes).",
+            )
+        return ("content-length", content_length)
+
+    return ("none", 0)
+
+
+async def _read_fixed_body(
+    reader: asyncio.StreamReader,
+    content_length: int,
+) -> bytes:
+    """Read exactly ``content_length`` bytes with bounded timeout and strict EOF check."""
+    if content_length == 0:
+        return b""
+    buf = bytearray()
+    remaining = content_length
+    while remaining > 0:
+        try:
+            chunk = await asyncio.wait_for(
+                reader.read(min(_PIPE_CHUNK_SIZE, remaining)),
+                timeout=_BODY_READ_TIMEOUT,
+            )
+        except TimeoutError as exc:
+            raise _ProxyHttpError(
+                408,
+                "Request Timeout",
+                "Timed out waiting for HTTP request body.",
+            ) from exc
+        if not chunk:
+            raise _ProxyHttpError(
+                400,
+                "Bad Request",
+                "Unexpected EOF before Content-Length bytes were received.",
+            )
+        buf.extend(chunk)
+        remaining -= len(chunk)
+    return bytes(buf)
+
+
+async def _read_chunked_body(
+    reader: asyncio.StreamReader,
+    *,
+    max_bytes: int = _MAX_BODY_BYTES,
+) -> bytes:
+    """Decode an HTTP/1.1 ``Transfer-Encoding: chunked`` request body strictly."""
+    body = bytearray()
+    while True:
+        try:
+            raw_size_line = await asyncio.wait_for(
+                reader.readline(),
+                timeout=_BODY_READ_TIMEOUT,
+            )
+        except TimeoutError as exc:
+            raise _ProxyHttpError(
+                408,
+                "Request Timeout",
+                "Timed out reading chunked transfer-encoding size line.",
+            ) from exc
+
+        if not raw_size_line or not raw_size_line.endswith(b"\n"):
+            raise _ProxyHttpError(
+                400,
+                "Bad Request",
+                "Truncated chunked transfer-encoding size line.",
+            )
+        size_token = (
+            raw_size_line.decode("latin-1").rstrip("\r\n").split(";", 1)[0].strip()
+        )
+        if not size_token or not all(c in "0123456789abcdefABCDEF" for c in size_token):
+            raise _ProxyHttpError(
+                400,
+                "Bad Request",
+                f"Invalid chunked transfer-encoding size: {size_token!r}.",
+            )
+        chunk_size = int(size_token, 16)
+        if chunk_size == 0:
+            trailer_bytes = 0
+            while True:
+                try:
+                    trailer = await asyncio.wait_for(
+                        reader.readline(),
+                        timeout=_HEADER_READ_TIMEOUT,
+                    )
+                except TimeoutError as exc:
+                    raise _ProxyHttpError(
+                        408,
+                        "Request Timeout",
+                        "Timed out reading chunked transfer-encoding trailer.",
+                    ) from exc
+                if not trailer:
+                    raise _ProxyHttpError(
+                        400,
+                        "Bad Request",
+                        "Truncated chunked transfer-encoding trailer.",
+                    )
+                trailer_bytes += len(trailer)
+                if trailer_bytes > _MAX_HEADER_BYTES:
+                    raise _ProxyHttpError(
+                        400,
+                        "Bad Request",
+                        "Chunked transfer-encoding trailers exceed maximum allowed size.",
+                    )
+                if trailer in (b"\r\n", b"\n"):
+                    break
+            break
+
+        if len(body) + chunk_size > max_bytes:
+            raise _ProxyHttpError(
+                413,
+                "Content Too Large",
+                f"Chunked request body exceeds maximum allowed size ({max_bytes} bytes).",
+            )
+
+        try:
+            chunk_data = await asyncio.wait_for(
+                reader.readexactly(chunk_size),
+                timeout=_BODY_READ_TIMEOUT,
+            )
+            crlf = await asyncio.wait_for(
+                reader.readexactly(2),
+                timeout=_HEADER_READ_TIMEOUT,
+            )
+        except TimeoutError as exc:
+            raise _ProxyHttpError(
+                408,
+                "Request Timeout",
+                "Timed out reading chunked transfer-encoding payload.",
+            ) from exc
+        except asyncio.IncompleteReadError as exc:
+            raise _ProxyHttpError(
+                400,
+                "Bad Request",
+                "Truncated chunked transfer-encoding payload.",
+            ) from exc
+
+        if crlf != b"\r\n":
+            raise _ProxyHttpError(
+                400,
+                "Bad Request",
+                "Missing CRLF delimiter after chunk payload.",
+            )
+        body.extend(chunk_data)
+
+    return bytes(body)
 
 
 async def _send_http_error(
@@ -480,6 +747,8 @@ class LocalNetworkProxy:
                 await self._handle_connect(reader, writer, target)
             else:
                 await self._handle_http(reader, writer, method, target, version, headers)
+        except _ProxyHttpError as exc:
+            await _send_http_error(writer, exc.status_code, exc.status_text, exc.message)
         except ValueError as exc:
             await _send_http_error(writer, 400, "Bad Request", str(exc))
         except (OSError, ConnectionError, asyncio.CancelledError):
@@ -540,7 +809,13 @@ class LocalNetworkProxy:
         version: str,
         headers: list[tuple[str, str]],
     ) -> None:
-        header_map = {name.lower(): value for name, value in headers}
+        host_values = [value.strip() for name, value in headers if name.lower() == "host"]
+        if len({val.lower() for val in host_values if val}) > 1:
+            await _send_http_error(writer, 400, "Bad Request", "Conflicting Host headers.")
+            return
+
+        framing_mode, content_length = _parse_body_framing(headers)
+
         split = urlsplit(target)
         if split.scheme and split.netloc:
             parsed = _parse_authority(
@@ -551,7 +826,7 @@ class LocalNetworkProxy:
             if split.query:
                 origin_path = f"{origin_path}?{split.query}"
         else:
-            host_header = header_map.get("host", "")
+            host_header = host_values[0] if host_values else ""
             parsed = _parse_authority(host_header, default_port=80)
             origin_path = target if target.startswith("/") else f"/{target}"
 
@@ -568,6 +843,12 @@ class LocalNetworkProxy:
             await _send_http_error(writer, 403, "Forbidden", reason)
             return
 
+        request_body = b""
+        if framing_mode == "content-length":
+            request_body = await _read_fixed_body(reader, content_length)
+        elif framing_mode == "chunked":
+            request_body = await _read_chunked_body(reader)
+
         try:
             upstream_reader, upstream_writer = await self._open_upstream(
                 resolved_ips,
@@ -582,7 +863,12 @@ class LocalNetworkProxy:
             has_host = False
             for name, value in headers:
                 lower = name.lower()
-                if lower in ("proxy-connection", "connection"):
+                if lower in (
+                    "proxy-connection",
+                    "connection",
+                    "content-length",
+                    "transfer-encoding",
+                ):
                     continue
                 if lower == "host":
                     has_host = True
@@ -592,28 +878,13 @@ class LocalNetworkProxy:
                     f"{target_host}:{target_port}" if target_port != 80 else target_host
                 )
                 outbound_headers.append(f"Host: {host_val}")
+            if framing_mode in ("content-length", "chunked"):
+                outbound_headers.append(f"Content-Length: {len(request_body)}")
             outbound_headers.append("Connection: close")
             head_bytes = ("\r\n".join(outbound_headers) + "\r\n\r\n").encode("latin-1")
             upstream_writer.write(head_bytes)
-
-            content_length_raw = header_map.get("content-length")
-            if content_length_raw is not None:
-                try:
-                    remaining = int(content_length_raw)
-                except ValueError:
-                    await _send_http_error(
-                        writer,
-                        400,
-                        "Bad Request",
-                        "Invalid Content-Length header.",
-                    )
-                    return
-                while remaining > 0:
-                    chunk = await reader.read(min(_PIPE_CHUNK_SIZE, remaining))
-                    if not chunk:
-                        break
-                    upstream_writer.write(chunk)
-                    remaining -= len(chunk)
+            if request_body:
+                upstream_writer.write(request_body)
 
             await upstream_writer.drain()
             await _pipe_stream(upstream_reader, writer)

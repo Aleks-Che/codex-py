@@ -80,7 +80,7 @@ def _matches_protected_prefix(relative: Path, protected: str) -> bool:
 
 
 class PathGuard:
-    """Enforces workspace confinement, sensitive-path denial, and hardlink write safety."""
+    """Enforces workspace confinement, writable roots, path denial, and hardlink write safety."""
 
     def __init__(
         self,
@@ -88,16 +88,62 @@ class PathGuard:
         *,
         read_only_paths: Sequence[str] = _DEFAULT_READ_ONLY_PATHS,
         denied_globs: Sequence[str] = _DEFAULT_DENIED_GLOBS,
+        writable_roots: Sequence[str | Path] | None = None,
     ) -> None:
         self._workspace_root = Path(os.path.realpath(workspace_root))
         self._root_norm = _norm_for_containment(self._workspace_root)
         self._read_only_paths = tuple(read_only_paths)
         self._denied_globs = tuple(denied_globs)
 
+        allow_all_writes = False
+        resolved_roots: list[Path] = []
+        resolved_norms: list[str] = []
+        seen_norms: set[str] = set()
+
+        if writable_roots is None:
+            resolved_roots.append(self._workspace_root)
+            resolved_norms.append(self._root_norm)
+        else:
+            for raw_root in writable_roots:
+                raw_str = str(raw_root).strip()
+                if not raw_str:
+                    continue
+                if raw_str == "*":
+                    allow_all_writes = True
+                    continue
+                root_obj = Path(raw_str)
+                candidate = (
+                    root_obj if root_obj.is_absolute() else (self._workspace_root / root_obj)
+                )
+                canonical = Path(os.path.realpath(candidate))
+                norm = _norm_for_containment(canonical)
+                if norm not in seen_norms:
+                    seen_norms.add(norm)
+                    resolved_roots.append(canonical)
+                    resolved_norms.append(norm)
+
+        self._allow_all_writes = allow_all_writes
+        self._writable_roots = tuple(resolved_roots)
+        self._writable_root_norms = tuple(resolved_norms)
+
     @property
     def workspace_root(self) -> Path:
         """Return the canonicalized workspace root path."""
         return self._workspace_root
+
+    @property
+    def writable_roots(self) -> tuple[Path, ...]:
+        """Return the canonicalized writable root paths (empty means read-only unless wildcard)."""
+        return self._writable_roots
+
+    @property
+    def allow_all_writes(self) -> bool:
+        """Return True when wildcard ``'*'`` writable root is active."""
+        return self._allow_all_writes
+
+    def ensure_writable(self, raw_path: str | Path) -> Path:
+        """Resolve and validate ``raw_path`` for writing under active permission rules."""
+        return self.resolve_checked(raw_path, write=True)
 
     def resolve_checked(self, raw_path: str | Path, *, write: bool = False) -> Path:
         """Resolve and validate ``raw_path`` against all workspace security invariants."""
@@ -154,6 +200,25 @@ class PathGuard:
                         )
 
         if write:
+            if not self._allow_all_writes:
+                if not self._writable_root_norms:
+                    raise PathSecurityError(
+                        f"Writing to '{raw_str}' is not permitted in read-only mode "
+                        "(no writable roots)."
+                    )
+                in_writable_root = False
+                for root_norm in self._writable_root_norms:
+                    try:
+                        if os.path.commonpath([root_norm, target_norm]) == root_norm:
+                            in_writable_root = True
+                            break
+                    except ValueError:
+                        continue
+                if not in_writable_root:
+                    raise PathSecurityError(
+                        f"Writing to '{raw_str}' is not permitted outside allowed writable roots."
+                    )
+
             try:
                 st = os.lstat(target)
             except FileNotFoundError:

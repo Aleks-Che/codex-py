@@ -12,7 +12,12 @@ from typing import Any
 import httpx
 
 from codex_core.interfaces import ModelChunk, ModelProvider
-from codex_core.providers import ProviderError, StreamIdleTimeoutError, create_provider
+from codex_core.providers import (
+    ProviderError,
+    ProviderStreamIncompleteError,
+    StreamIdleTimeoutError,
+    create_provider,
+)
 from codex_protocol import CodexConfig, ModelQueueEntry, ProviderCapabilities, ReasoningEffort
 
 _FAILOVER_STATUS_CODES: frozenset[int] = frozenset({401, 402, 429, 502, 503, 504, 529})
@@ -47,18 +52,35 @@ _FAILOVER_400_QUOTA_MARKERS: tuple[str, ...] = (
 )
 
 
+def is_semantic_chunk(chunk: ModelChunk) -> bool:
+    """Return True when ``chunk`` carries real semantic model output rather than a heartbeat."""
+    if chunk.is_heartbeat:
+        return False
+    return bool(
+        chunk.text_delta
+        or chunk.reasoning_delta
+        or chunk.tool_calls
+        or chunk.usage is not None
+        or chunk.finish_reason is not None
+    )
+
+
 def is_failover_eligible_error(exc: BaseException) -> bool:
     """Return True when ``exc`` warrants advancing to the next provider/model in the queue.
 
     Eligible errors include billing/quota exhaustion, rate limits, auth/missing-key errors,
-    upstream unavailability, stream idle timeouts, and transport/timeout failures.
-    Deterministic client payload errors (HTTP 400) do not trigger failover unless the error
-    message explicitly indicates quota, balance, billing, or credit exhaustion.
+    upstream unavailability, stream idle timeouts, retryable incomplete streams, and
+    transport/timeout failures. Deterministic client payload errors (HTTP 400) do not trigger
+    failover unless the error message explicitly indicates quota, balance, billing, or credit
+    exhaustion.
     """
     if not isinstance(exc, Exception):
         return False
 
     if isinstance(exc, (StreamIdleTimeoutError, httpx.TimeoutException, httpx.TransportError)):
+        return True
+
+    if isinstance(exc, ProviderStreamIncompleteError) and exc.retryable:
         return True
 
     msg = str(exc).lower()
@@ -270,7 +292,7 @@ class FailoverModelProvider(ModelProvider):
                 else reasoning_effort
             )
 
-            chunks_yielded = 0
+            emitted_output = False
             try:
                 provider = self._get_provider(entry.provider)
                 async for chunk in provider.stream(
@@ -279,14 +301,16 @@ class FailoverModelProvider(ModelProvider):
                     tools=tools,
                     reasoning_effort=target_effort,
                 ):
-                    chunks_yielded += 1
+                    if is_semantic_chunk(chunk):
+                        emitted_output = True
                     yield chunk
                 # Stream completed cleanly; clear any residual cooldown for this entry.
                 self._cooldown_until.pop(idx, None)
                 return
             except Exception as exc:
-                # Never silently fail over after partial output has already been yielded.
-                if chunks_yielded > 0 or not is_failover_eligible_error(exc):
+                # Never silently fail over after semantic output has already been yielded.
+                # Heartbeat-only chunks do not count as emitted output and remain failover-eligible.
+                if emitted_output or not is_failover_eligible_error(exc):
                     raise
 
                 cooldown_seconds = self._compute_cooldown_seconds(entry, exc)

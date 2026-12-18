@@ -108,6 +108,13 @@ class Codex:
         self._on_event = on_event
         self._approval_handler = approval_handler
 
+        self._callback_executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._callback_thread_ident: int | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._connected = False
+        self._closed = False
+
         async_on_event = self._wrap_event_callback(on_event)
         async_approval = self._wrap_approval_handler(approval_handler)
         self._async_client = AsyncCodex(
@@ -118,18 +125,26 @@ class Codex:
             approval_handler=async_approval,
         )
 
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._thread: threading.Thread | None = None
-        self._connected = False
-        self._closed = False
+    def _ensure_callback_executor(self) -> concurrent.futures.ThreadPoolExecutor:
+        if self._callback_executor is None:
+            self._callback_executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="codex-sdk-sync-cb",
+            )
+        return self._callback_executor
 
-    @staticmethod
-    def _wrap_event_callback(callback: SyncEventCallback | None) -> EventCallback | None:
+    def _wrap_event_callback(self, callback: SyncEventCallback | None) -> EventCallback | None:
         if callback is None:
             return None
 
-        async def _async_cb(event: ProtocolEvent) -> None:
+        def _invoke_in_worker(event: ProtocolEvent) -> None:
+            self._callback_thread_ident = threading.get_ident()
             callback(event)
+
+        async def _async_cb(event: ProtocolEvent) -> None:
+            loop = asyncio.get_running_loop()
+            executor = self._ensure_callback_executor()
+            await loop.run_in_executor(executor, _invoke_in_worker, event)
 
         return _async_cb
 
@@ -225,7 +240,7 @@ class Codex:
         return result
 
     def close(self) -> None:
-        """Close the client, transport, and background asyncio event-loop thread."""
+        """Close the client, transport, callback worker, and background asyncio loop thread."""
         if self._closed:
             return
         self._closed = True
@@ -233,18 +248,28 @@ class Codex:
 
         loop = self._loop
         thread = self._thread
-        self._loop = None
-        self._thread = None
 
         if loop is not None and not loop.is_closed():
             with contextlib.suppress(Exception):
                 future = asyncio.run_coroutine_threadsafe(self._async_client.close(), loop)
                 future.result(timeout=10.0)
+            self._loop = None
+            self._thread = None
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(loop.stop)
+        else:
+            self._loop = None
+            self._thread = None
 
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=5.0)
+
+        executor = self._callback_executor
+        self._callback_executor = None
+        if executor is not None:
+            wait = threading.get_ident() != self._callback_thread_ident
+            executor.shutdown(wait=wait, cancel_futures=True)
+        self._callback_thread_ident = None
 
     def config_read(self) -> CodexConfig:
         return self._run(self._async_client.config_read())
@@ -375,6 +400,7 @@ class Codex:
         provider: str | None = None,
         model: str | None = None,
         reasoning_effort: ReasoningEffort | None = None,
+        approval_policy: ApprovalPolicy | None = None,
         idempotency_key: str | None = None,
         output_schema: dict[str, Any] | None = None,
         goal_verify_command: str | None = None,
@@ -389,6 +415,7 @@ class Codex:
                 provider=provider,
                 model=model,
                 reasoning_effort=reasoning_effort,
+                approval_policy=approval_policy,
                 idempotency_key=idempotency_key,
                 output_schema=output_schema,
                 goal_verify_command=goal_verify_command,
@@ -407,6 +434,7 @@ class Codex:
         provider: str | None = None,
         model: str | None = None,
         reasoning_effort: ReasoningEffort | None = None,
+        approval_policy: ApprovalPolicy | None = None,
         idempotency_key: str | None = None,
         output_schema: dict[str, Any] | None = None,
         goal_verify_command: str | None = None,
@@ -421,6 +449,7 @@ class Codex:
                 provider=provider,
                 model=model,
                 reasoning_effort=reasoning_effort,
+                approval_policy=approval_policy,
                 idempotency_key=idempotency_key,
                 output_schema=output_schema,
                 goal_verify_command=goal_verify_command,

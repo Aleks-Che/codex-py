@@ -41,12 +41,15 @@ class ExecPolicyVerdict:
 
 
 def split_shell_chain(command: str) -> tuple[list[str], bool]:
-    """Split linear shell chains on ``&&``, ``||``, ``;``, ``|`` (and newlines).
+    """Split linear shell chains on ``&&``, ``||``, ``;``, ``|`` (and unsafe separators).
 
     Respects single/double quotes and backslash escapes. Returns
     ``(segments, has_unsafe_syntax)`` where ``has_unsafe_syntax`` is ``True`` if
-    the command contains backticks, ``$(...)``, process substitution ``<(...)``
-    or ``>(...)``, or unbalanced quotes / trailing escapes.
+    the command contains single ``&`` (background / Windows ``cmd.exe`` separator),
+    newlines (``\\n`` / ``\\r``) outside single quotes, redirections (``>``, ``>>``,
+    ``<``, ``<<``, ``>&``, ``<&``, etc.), subshell grouping (``(...)``), backticks,
+    command substitution ``$(...)``, process substitution ``<(...)`` or ``>(...)``,
+    ``|&``, or unbalanced quotes / trailing escapes.
     """
     segments: list[str] = []
     buf: list[str] = []
@@ -91,7 +94,10 @@ def split_shell_chain(command: str) -> tuple[list[str], bool]:
                 buf.append(ch)
                 i += 1
                 continue
-            if ch == "`" or (ch == "$" and i + 1 < n and command[i + 1] == "("):
+            if (
+                ch in ("`", "\n", "\r")
+                or (ch == "$" and i + 1 < n and command[i + 1] == "(")
+            ):
                 has_unsafe_syntax = True
             buf.append(ch)
             i += 1
@@ -119,23 +125,88 @@ def split_shell_chain(command: str) -> tuple[list[str], bool]:
             buf.append(ch)
             i += 1
             continue
-        if ch == "$" and i + 1 < n and command[i + 1] == "(":
+
+        two_char = command[i : i + 2]
+        three_char = command[i : i + 3]
+
+        if two_char == "$(":
             has_unsafe_syntax = True
-            buf.append(ch)
-            i += 1
+            buf.append(two_char)
+            i += 2
             continue
-        if ch in ("<", ">") and i + 1 < n and command[i + 1] == "(":
+        if two_char in ("<(", ">("):
+            has_unsafe_syntax = True
+            buf.append(two_char)
+            i += 2
+            continue
+
+        if two_char in ("&&", "||"):
+            _flush()
+            i += 2
+            continue
+        if two_char == "|&":
+            has_unsafe_syntax = True
+            _flush()
+            i += 2
+            continue
+
+        if three_char == "<<<":
+            has_unsafe_syntax = True
+            buf.append(three_char)
+            i += 3
+            continue
+        if two_char in (">>", "<<", ">&", "<&", "<>"):
+            has_unsafe_syntax = True
+            buf.append(two_char)
+            i += 2
+            continue
+        if ch in (">", "<"):
             has_unsafe_syntax = True
             buf.append(ch)
             i += 1
             continue
 
-        two_char = command[i : i + 2]
-        if two_char in ("&&", "||"):
+        if ch == "&":
+            # Single '&' is a background operator on POSIX and a command separator
+            # on Windows cmd.exe: always split AND escalate as unsafe syntax.
+            has_unsafe_syntax = True
             _flush()
-            i += 2
+            i += 1
             continue
-        if ch in (";", "|", "\n"):
+
+        if ch in ("\n", "\r"):
+            has_unsafe_syntax = True
+            _flush()
+            i += 1
+            continue
+
+        if ch in ("(", ")"):
+            # Subshell grouping outside quotes: flush so nested commands are still
+            # checked against FORBIDDEN rules while escalating to at least PROMPT.
+            has_unsafe_syntax = True
+            _flush()
+            i += 1
+            continue
+
+        if ch in ("{", "}"):
+            prev_ch = command[i - 1] if i > 0 else " "
+            next_ch = command[i + 1] if i + 1 < n else " "
+            if prev_ch in (" ", "\t", "\n", "\r", ";", "|", "&", "(") and next_ch in (
+                " ",
+                "\t",
+                "\n",
+                "\r",
+                ";",
+                "|",
+                "&",
+                ")",
+            ):
+                has_unsafe_syntax = True
+                _flush()
+                i += 1
+                continue
+
+        if ch in (";", "|"):
             _flush()
             i += 1
             continue
@@ -430,8 +501,9 @@ class ExecPolicyEngine:
 
         if elevated_by_unsafe:
             return (
-                "Command contains unsafe shell syntax (subshell, backticks, "
-                "process substitution, or unbalanced quotes) and requires approval."
+                "Command contains unsafe or ambiguous shell syntax (background '&', "
+                "newlines, redirection, subshell, backticks, process substitution, "
+                "or unbalanced quotes) and requires approval."
             )
 
         if overall == ExecDecision.PROMPT:

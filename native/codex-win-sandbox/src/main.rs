@@ -258,7 +258,41 @@ fn quote_windows_arg(arg: &str) -> String {
     out
 }
 
+fn is_cmd_exe(program: &str) -> bool {
+    let trimmed = program.trim().trim_matches('"');
+    let filename = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    filename.eq_ignore_ascii_case("cmd.exe") || filename.eq_ignore_ascii_case("cmd")
+}
+
 fn build_windows_command_line(program: &str, args: &[String]) -> String {
+    if is_cmd_exe(program) {
+        if let Some(cmd_flag_idx) = args
+            .iter()
+            .position(|arg| arg.eq_ignore_ascii_case("/c") || arg.eq_ignore_ascii_case("/k"))
+        {
+            if cmd_flag_idx + 1 < args.len() {
+                let mut parts = Vec::with_capacity(cmd_flag_idx + 3);
+                parts.push(quote_windows_arg(program));
+                for switch in &args[..=cmd_flag_idx] {
+                    parts.push(quote_windows_arg(switch));
+                }
+                let tail = &args[cmd_flag_idx + 1..];
+                // cmd.exe /s /c strips the outermost pair of double quotes and executes the
+                // inner raw command verbatim WITHOUT CRT backslash-escaping of inner quotes.
+                let raw_command = if tail.len() == 1 {
+                    tail[0].clone()
+                } else {
+                    tail.iter()
+                        .map(|arg| quote_windows_arg(arg))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                parts.push(format!("\"{raw_command}\""));
+                return parts.join(" ");
+            }
+        }
+    }
+
     let mut parts = Vec::with_capacity(1 + args.len());
     parts.push(quote_windows_arg(program));
     for arg in args {
@@ -985,6 +1019,140 @@ mod tests {
             build_windows_command_line("cmd.exe", &["/C".into(), "echo hi there".into()]),
             "cmd.exe /C \"echo hi there\""
         );
+    }
+
+    #[test]
+    fn cmd_exe_raw_command_line_rules() {
+        assert!(is_cmd_exe("cmd.exe"));
+        assert!(is_cmd_exe("CMD"));
+        assert!(is_cmd_exe("C:\\Windows\\System32\\cmd.exe"));
+        assert!(is_cmd_exe("/usr/bin/CMD.EXE"));
+        assert!(!is_cmd_exe("python.exe"));
+
+        // cmd.exe /d /s /c must NOT backslash-escape inner double quotes.
+        assert_eq!(
+            build_windows_command_line(
+                "cmd.exe",
+                &[
+                    "/d".into(),
+                    "/s".into(),
+                    "/c".into(),
+                    "type \"C:\\dir with space\\file.txt\"".into(),
+                ],
+            ),
+            "cmd.exe /d /s /c \"type \"C:\\dir with space\\file.txt\"\""
+        );
+
+        assert_eq!(
+            build_windows_command_line(
+                "C:\\Windows\\System32\\CMD.EXE",
+                &[
+                    "/d".into(),
+                    "/s".into(),
+                    "/k".into(),
+                    "echo \"hello\" > \"C:\\out dir\\out.txt\"".into(),
+                ],
+            ),
+            "C:\\Windows\\System32\\CMD.EXE /d /s /k \"echo \"hello\" > \"C:\\out dir\\out.txt\"\""
+        );
+
+        // Non-cmd programs keep CRT CommandLineToArgvW backslash-escaping.
+        assert_eq!(
+            build_windows_command_line(
+                "python.exe",
+                &["-c".into(), "print(\"hello\")".into()],
+            ),
+            "python.exe -c \"print(\\\"hello\\\")\""
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_run_sandboxed_cmd_quoted_paths_nested_quotes_and_redirection() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let base_dir = env::temp_dir().join(format!(
+            "codex win sandbox f4 {} {}",
+            std::process::id(),
+            nonce
+        ));
+        fs::create_dir_all(&base_dir).expect("create temp dir with spaces");
+
+        let input_path = base_dir.join("input file.txt");
+        let copied_path = base_dir.join("copied out.txt");
+        let nested_path = base_dir.join("nested quotes.txt");
+        let redir_path = base_dir.join("out.txt");
+        fs::write(&input_path, "quoted-path-payload-ok\r\n").expect("write input file");
+
+        // 1. Quoted path with spaces via `type "..." > "..."`
+        let copy_cmd = format!(
+            "type \"{}\" > \"{}\"",
+            input_path.display(),
+            copied_path.display()
+        );
+        let copy_cfg = RunConfig {
+            cwd: base_dir.clone(),
+            mode: SandboxMode::WorkspaceWrite,
+            timeout_ms: Some(10_000),
+            allow_fallback: false,
+            program: "cmd.exe".into(),
+            args: vec!["/d".into(), "/s".into(), "/c".into(), copy_cmd],
+        };
+        assert_eq!(
+            win32::run_sandboxed(&copy_cfg).expect("type with quoted path must succeed"),
+            0
+        );
+        let copied_text = fs::read_to_string(&copied_path).expect("read copied file");
+        assert!(
+            copied_text.contains("quoted-path-payload-ok"),
+            "unexpected copied content: {copied_text:?}"
+        );
+
+        // 2. Nested quotes / echo with quotes redirected to a quoted path with spaces
+        let nested_cmd = format!(
+            "echo \"alpha\" \"beta\" > \"{}\"",
+            nested_path.display()
+        );
+        let nested_cfg = RunConfig {
+            cwd: base_dir.clone(),
+            mode: SandboxMode::WorkspaceWrite,
+            timeout_ms: Some(10_000),
+            allow_fallback: false,
+            program: "cmd.exe".into(),
+            args: vec!["/d".into(), "/s".into(), "/c".into(), nested_cmd],
+        };
+        assert_eq!(
+            win32::run_sandboxed(&nested_cfg).expect("echo with nested quotes must succeed"),
+            0
+        );
+        let nested_text = fs::read_to_string(&nested_path).expect("read nested quotes file");
+        assert!(
+            nested_text.contains("\"alpha\" \"beta\""),
+            "unexpected nested quotes output: {nested_text:?}"
+        );
+
+        // 3. Simple redirection in cwd with spaces
+        let redir_cfg = RunConfig {
+            cwd: base_dir.clone(),
+            mode: SandboxMode::WorkspaceWrite,
+            timeout_ms: Some(10_000),
+            allow_fallback: false,
+            program: "cmd.exe".into(),
+            args: vec!["/d".into(), "/s".into(), "/c".into(), "echo hello > out.txt".into()],
+        };
+        assert_eq!(
+            win32::run_sandboxed(&redir_cfg).expect("redirection must succeed"),
+            0
+        );
+        let redir_text = fs::read_to_string(&redir_path).expect("read redirected file");
+        assert_eq!(redir_text.trim(), "hello");
+
+        let _ = fs::remove_dir_all(&base_dir);
     }
 
     #[cfg(windows)]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from typing import TYPE_CHECKING, Any
 
@@ -279,6 +280,72 @@ def _drop_oldest_group(body: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return body[start:]
 
 
+def _clone_json_value(value: Any) -> Any:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, dict):
+        return {str(k): _clone_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_clone_json_value(item) for item in value]
+    return str(value)
+
+
+def build_compaction_snapshot_messages(
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Produce a deterministic, JSON-serializable snapshot of post-compaction messages.
+
+    Preserves exact message ordering, roles, content, and tool call / tool output pairings so
+    replay reconstructs the exact prompt context produced by live compaction.
+    """
+    snapshot: list[dict[str, Any]] = []
+    for msg in messages:
+        cloned = _clone_json_value(dict(msg))
+        if isinstance(cloned, dict):
+            snapshot.append(cloned)
+    return snapshot
+
+
+def _build_compaction_item(
+    *,
+    summary: str,
+    tokens_before: int,
+    tokens_after: int,
+    snapshot_messages: list[dict[str, Any]],
+) -> ContextCompactionItem:
+    return ContextCompactionItem(
+        summary=summary,
+        tokens_before=tokens_before,
+        tokens_after=tokens_after,
+        snapshot_messages=build_compaction_snapshot_messages(snapshot_messages),
+        status=ItemStatus.COMPLETED,
+    )
+
+
+def restore_messages_from_compaction(
+    item: ContextCompactionItem,
+    prior_messages: list[dict[str, Any]] | None = None,
+    *,
+    keep_recent: int = 4,
+) -> list[dict[str, Any]]:
+    """Restore conversation messages from a persisted ``ContextCompactionItem``.
+
+    When ``item.snapshot_messages`` is present, restores the exact post-compaction messages
+    (preserving roles, content, and tool pairings identically to live compaction). For legacy
+    rollouts without ``snapshot_messages``, falls back to deterministic aligned-tail replay.
+    """
+    if item.snapshot_messages is not None:
+        return build_compaction_snapshot_messages(item.snapshot_messages)
+
+    base = list(prior_messages or [])
+    has_system = bool(base) and base[0].get("role") == "system"
+    system_messages = [copy.deepcopy(base[0])] if has_system else []
+    body = [copy.deepcopy(m) for m in (base[1:] if has_system else base)]
+    _older, recent = _align_recent_slice(body, max(0, keep_recent))
+    summary_msg: dict[str, Any] = {"role": "system", "content": item.summary}
+    return build_compaction_snapshot_messages([*system_messages, summary_msg, *recent])
+
+
 def is_context_overflow_error(exc: BaseException) -> bool:
     """Return True if an exception message indicates model context window overflow."""
     msg = str(exc).lower()
@@ -395,11 +462,11 @@ class ContextCompactor:
         """
         tokens_before = estimate_messages_tokens(messages)
         if not messages:
-            item = ContextCompactionItem(
+            item = _build_compaction_item(
                 summary="No messages to compact.",
                 tokens_before=tokens_before,
                 tokens_after=tokens_before,
-                status=ItemStatus.COMPLETED,
+                snapshot_messages=[],
             )
             return [], item
 
@@ -411,18 +478,18 @@ class ContextCompactor:
         )
 
         has_system = messages[0].get("role") == "system"
-        system_messages = [dict(messages[0])] if has_system else []
-        body = [dict(m) for m in (messages[1:] if has_system else messages)]
+        system_messages = [copy.deepcopy(messages[0])] if has_system else []
+        body = [copy.deepcopy(m) for m in (messages[1:] if has_system else messages)]
 
         resolved_keep = max(0, keep_recent)
         if len(body) <= resolved_keep and provider is None:
-            preserved = [*system_messages, *body]
+            preserved = build_compaction_snapshot_messages([*system_messages, *body])
             tokens_after = estimate_messages_tokens(preserved)
-            item = ContextCompactionItem(
+            item = _build_compaction_item(
                 summary="Conversation history within recent window; nothing compacted.",
                 tokens_before=tokens_before,
                 tokens_after=tokens_after,
-                status=ItemStatus.COMPLETED,
+                snapshot_messages=preserved,
             )
             return preserved, item
 
@@ -450,26 +517,28 @@ class ContextCompactor:
                     "role": "user",
                     "content": f"{_COMPACTION_SUMMARY_PREFIX}{effective_summary}",
                 }
-                new_messages = [*system_messages, *retained_users, summary_msg]
+                new_messages = build_compaction_snapshot_messages(
+                    [*system_messages, *retained_users, summary_msg]
+                )
                 tokens_after = estimate_messages_tokens(new_messages)
-                compaction_item = ContextCompactionItem(
+                compaction_item = _build_compaction_item(
                     summary=effective_summary,
                     tokens_before=tokens_before,
                     tokens_after=tokens_after,
-                    status=ItemStatus.COMPLETED,
+                    snapshot_messages=new_messages,
                 )
                 return new_messages, compaction_item
 
         # Deterministic fallback: align cut so we never strand an orphaned `tool` message
         older, recent = _align_recent_slice(body, resolved_keep)
         if not older:
-            preserved = [*system_messages, *body]
+            preserved = build_compaction_snapshot_messages([*system_messages, *body])
             tokens_after = estimate_messages_tokens(preserved)
-            item = ContextCompactionItem(
+            item = _build_compaction_item(
                 summary="Conversation history within recent window; nothing compacted.",
                 tokens_before=tokens_before,
                 tokens_after=tokens_after,
-                status=ItemStatus.COMPLETED,
+                snapshot_messages=preserved,
             )
             return preserved, item
 
@@ -480,13 +549,15 @@ class ContextCompactor:
             "role": "system",
             "content": summary_text,
         }
-        new_messages = [*system_messages, summary_message, *recent]
+        new_messages = build_compaction_snapshot_messages(
+            [*system_messages, summary_message, *recent]
+        )
         tokens_after = estimate_messages_tokens(new_messages)
 
-        compaction_item = ContextCompactionItem(
+        compaction_item = _build_compaction_item(
             summary=summary_text,
             tokens_before=tokens_before,
             tokens_after=tokens_after,
-            status=ItemStatus.COMPLETED,
+            snapshot_messages=new_messages,
         )
         return new_messages, compaction_item
