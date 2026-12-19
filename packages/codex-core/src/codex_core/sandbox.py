@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import fnmatch
 import hashlib
 import inspect
 import json
 import logging
+import math
 import os
 import shlex
 import shutil
@@ -17,10 +19,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, NoReturn, Protocol, runtime_checkable
+from typing import Any, Literal, NoReturn, Protocol, runtime_checkable
 from uuid import uuid4
 
 from codex_core.network_proxy import (
@@ -225,30 +228,159 @@ def _is_absolute_any_platform(raw_path: str) -> bool:
     )
 
 
-def _is_symlink_or_reparse_point(path: Path) -> bool:
-    """Return True iff ``path`` is a symlink, Windows NTFS junction, or reparse point (U7)."""
+def _inspect_reparse_point(path: Path) -> Literal["reparse", "regular", "missing"]:
+    """Classify ``path`` as ``'reparse'``, ``'regular'``, or ``'missing'`` (V6).
+
+    Returns ``'missing'`` ONLY on ``FileNotFoundError`` / ``NotADirectoryError``.
+    Raises ``SandboxUnavailableError`` immediately on any other inspection ``OSError``
+    (e.g. ``PermissionError`` during ``is_symlink()``, ``is_junction()``, or ``os.lstat()``).
+    """
     try:
         if path.is_symlink():
-            return True
-    except OSError:
-        pass
+            return "reparse"
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing"
+    except OSError as exc:
+        raise SandboxUnavailableError(
+            f"Failed to inspect path {path} for symlink/reparse status: {exc}"
+        ) from exc
+
     is_junction = getattr(path, "is_junction", None)
     if callable(is_junction):
         try:
             if bool(is_junction()):
-                return True
-        except OSError:
-            pass
+                return "reparse"
+        except (FileNotFoundError, NotADirectoryError):
+            return "missing"
+        except OSError as exc:
+            raise SandboxUnavailableError(
+                f"Failed to inspect path {path} for symlink/reparse status: {exc}"
+            ) from exc
+
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing"
+    except OSError as exc:
+        raise SandboxUnavailableError(
+            f"Failed to inspect path {path} for symlink/reparse status: {exc}"
+        ) from exc
+
+    if stat.S_ISLNK(st.st_mode):
+        return "reparse"
     if os.name == "nt":
-        try:
-            st = os.lstat(path)
-        except OSError:
-            return False
         file_attrs = int(getattr(st, "st_file_attributes", 0))
         reparse_flag = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
         if bool(file_attrs & reparse_flag):
-            return True
-    return False
+            return "reparse"
+    return "regular"
+
+
+def _is_symlink_or_reparse_point(path: Path) -> bool:
+    """Return True iff ``path`` is a symlink, Windows NTFS junction, or reparse point (U7).
+
+    Returns ``False`` only when ``path`` does not exist or is verified to be a non-reparse
+    regular entry. Any other inspection ``OSError`` (e.g. ``PermissionError``) fails closed
+    by returning ``True``.
+    """
+    try:
+        return _inspect_reparse_point(path) == "reparse"
+    except SandboxUnavailableError:
+        return True
+
+
+def _normalize_lexical_absolute_path(raw_path: Path) -> Path:
+    """Normalize ``.`` and ``..`` in an absolute path purely lexically without following links."""
+    return type(raw_path)(os.path.normpath(str(raw_path)))
+
+
+def _relative_parts_if_subpath(child: Path, parent: Path) -> tuple[str, ...] | None:
+    """Return ``child``'s path parts relative to ``parent`` (case-safe on Windows), or None."""
+    try:
+        return child.relative_to(parent).parts
+    except ValueError:
+        pass
+    if os.name == "nt":
+        child_norm = Path(os.path.normcase(str(child)))
+        parent_norm = Path(os.path.normcase(str(parent)))
+        try:
+            rel_len = len(child_norm.relative_to(parent_norm).parts)
+        except ValueError:
+            return None
+        if rel_len == 0:
+            return ()
+        return child.parts[-rel_len:]
+    return None
+
+
+def _validate_absolute_lexical_in_root_path(
+    raw_abs: Path,
+    raw_granted_roots: Sequence[Path],
+    resolved_granted_roots: Sequence[Path],
+    raw_spec: str,
+) -> None:
+    """Fail closed if an absolute in-root lexical path traverses an escaping link (U7)."""
+    candidate_roots: list[Path] = []
+    seen_roots: set[str] = set()
+    for root in (*raw_granted_roots, *resolved_granted_roots):
+        if root.is_absolute():
+            lex_root = _normalize_lexical_absolute_path(root)
+            key = _path_dedup_key(lex_root)
+            if key not in seen_roots:
+                seen_roots.add(key)
+                candidate_roots.append(lex_root)
+        with contextlib.suppress(OSError, ValueError):
+            res_root = root.resolve()
+            key = _path_dedup_key(res_root)
+            if key not in seen_roots:
+                seen_roots.add(key)
+                candidate_roots.append(res_root)
+
+    # 1. Check raw (pre-dotdot-collapse) prefix match so paths like
+    #    `<root>/escape/../.codex` cannot hide an escaping symlink/junction behind `..`.
+    for root_form in candidate_roots:
+        raw_rel = _relative_parts_if_subpath(raw_abs, root_form)
+        if raw_rel is not None:
+            _walk_and_validate_relative_path(
+                root_form,
+                raw_rel,
+                resolved_granted_roots,
+                raw_spec,
+                has_wildcard_root=False,
+            )
+
+    # 2. Check lexically normalized path (resolves `.` and `..` without following links)
+    #    so paths entering a granted root via `..` (or direct `<root>/escape/.codex`) are
+    #    validated component-by-component before `Path.resolve()`.
+    lexical_abs = _normalize_lexical_absolute_path(raw_abs)
+    for root_form in candidate_roots:
+        lex_rel = _relative_parts_if_subpath(lexical_abs, root_form)
+        if lex_rel is None:
+            continue
+        current = root_form
+        for part in lex_rel:
+            if not part or part == ".":
+                continue
+            nxt = current / part
+            nxt_kind = _inspect_reparse_point(nxt)
+            if nxt_kind == "reparse":
+                try:
+                    resolved_nxt = nxt.resolve()
+                except (OSError, ValueError) as exc:
+                    raise SandboxUnavailableError(
+                        f"read_only_path {raw_spec!r} traverses unreadable symlink/junction {nxt}: "
+                        f"{exc}"
+                    ) from exc
+                if not _is_within_granted_roots(resolved_nxt, resolved_granted_roots):
+                    raise SandboxUnavailableError(
+                        f"read_only_path {raw_spec!r} traverses symlink/junction {nxt} "
+                        "escaping granted roots."
+                    )
+                current = resolved_nxt
+                continue
+            if nxt_kind == "missing":
+                break
+            current = nxt
 
 
 def _split_os_relative_segments(cleaned_rel: str) -> list[str]:
@@ -281,7 +413,7 @@ def _walk_and_validate_relative_path(
         if (
             not has_wildcard_root
             and _is_within_granted_roots(current, allowed_roots)
-            and _is_symlink_or_reparse_point(nxt)
+            and _inspect_reparse_point(nxt) == "reparse"
         ):
             try:
                 resolved_nxt = nxt.resolve()
@@ -317,7 +449,8 @@ def _check_resolved_chain_symlink_escapes(
         if not part or part == ".":
             continue
         nxt = current / part
-        if _is_symlink_or_reparse_point(nxt):
+        nxt_kind = _inspect_reparse_point(nxt)
+        if nxt_kind == "reparse":
             try:
                 resolved_nxt = nxt.resolve()
             except (OSError, ValueError) as exc:
@@ -332,7 +465,7 @@ def _check_resolved_chain_symlink_escapes(
                 )
             current = resolved_nxt
             continue
-        if not nxt.exists():
+        if nxt_kind == "missing":
             break
         current = nxt
 
@@ -394,6 +527,13 @@ def _resolve_in_root_read_only_paths(
             if not raw_abs.is_absolute():
                 # Foreign-platform absolute path cannot lie inside local roots.
                 continue
+            if not has_wildcard_root:
+                _validate_absolute_lexical_in_root_path(
+                    raw_abs,
+                    granted_roots,
+                    resolved_granted,
+                    protected,
+                )
             candidate_paths.append(raw_abs)
         else:
             segments = _split_os_relative_segments(cleaned)
@@ -509,6 +649,13 @@ def _resolve_placeholder_targets(
             if not raw_abs.is_absolute():
                 # Foreign-platform absolute path cannot lie inside local writable roots.
                 continue
+            if not has_wildcard_root:
+                _validate_absolute_lexical_in_root_path(
+                    raw_abs,
+                    writable_roots,
+                    resolved_bases,
+                    protected,
+                )
             try:
                 resolved_abs = raw_abs.resolve()
             except (OSError, ValueError) as exc:
@@ -518,6 +665,13 @@ def _resolve_placeholder_targets(
             matched_base = False
             for base in resolved_bases:
                 if _is_subpath(resolved_abs, base):
+                    if not has_wildcard_root:
+                        _check_resolved_chain_symlink_escapes(
+                            base,
+                            resolved_abs,
+                            resolved_bases,
+                            protected,
+                        )
                     _record_target(base, resolved_abs)
                     matched_base = True
             if not matched_base and has_wildcard_root and resolved_abs.anchor:
@@ -590,7 +744,11 @@ def _prepare_read_only_placeholders(
         current = base
         for idx, part in enumerate(parts):
             nxt = current / part
-            if _is_symlink_or_reparse_point(nxt):
+            try:
+                nxt_kind = _inspect_reparse_point(nxt)
+            except SandboxUnavailableError as exc:
+                _rollback_and_fail(candidate, exc)
+            if nxt_kind == "reparse":
                 try:
                     resolved_nxt = nxt.resolve()
                 except (OSError, ValueError) as exc:
@@ -608,7 +766,7 @@ def _prepare_read_only_placeholders(
                 current = nxt
                 continue
 
-            if nxt.exists():
+            if nxt_kind == "regular":
                 try:
                     resolved_nxt = nxt.resolve()
                 except (OSError, ValueError) as exc:
@@ -640,7 +798,11 @@ def _prepare_read_only_placeholders(
             except FileExistsError:
                 # Another process created it concurrently; verify it is usable and do not
                 # claim ownership for teardown.
-                if _is_symlink_or_reparse_point(nxt):
+                try:
+                    concurrent_kind = _inspect_reparse_point(nxt)
+                except SandboxUnavailableError as exc:
+                    _rollback_and_fail(candidate, exc)
+                if concurrent_kind == "reparse":
                     _rollback_and_fail(
                         candidate,
                         ValueError(f"concurrently created symlink/junction at {nxt}"),
@@ -675,10 +837,42 @@ def _cleanup_placeholder_dirs(created_dirs: Sequence[Path]) -> None:
             )
 
 
+_MAX_PORTABLE_PID = 0x7FFF_FFFF
+_MAX_IDENTITY_INT = (1 << 128) - 1
+
+
+def _is_valid_pid(value: object) -> bool:
+    """Return True iff ``value`` is a non-bool positive int within portable 32-bit PID range."""
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 0 < value <= _MAX_PORTABLE_PID
+    )
+
+
+def _parse_finite_timestamp(value: object) -> float | None:
+    """Convert numeric ``value`` to a finite ``float`` without raising ``OverflowError``."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        ts = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return ts if math.isfinite(ts) else None
+
+
 def _is_pid_alive(pid: int) -> bool:
-    """Return True if process ``pid`` appears alive on the current host OS."""
+    """Return True if process ``pid`` appears alive on the current host OS.
+
+    Defensive fail-closed behavior (P12-1): out-of-range / unconvertible PIDs
+    (``pid > _MAX_PORTABLE_PID`` or ``OverflowError``) are NEVER classified as dead.
+    """
+    if isinstance(pid, bool) or not isinstance(pid, int):
+        return True
     if pid <= 0:
         return False
+    if pid > _MAX_PORTABLE_PID:
+        return True
     if pid == os.getpid():
         return True
     if sys.platform != "win32":
@@ -687,6 +881,8 @@ def _is_pid_alive(pid: int) -> bool:
         except ProcessLookupError:
             return False
         except PermissionError:
+            return True
+        except OverflowError:
             return True
         except OSError:
             return False
@@ -700,7 +896,10 @@ def _is_pid_alive(pid: int) -> bool:
     kernel32 = windll.kernel32
     process_query_limited_info = 0x1000
     still_active = 259
-    handle = kernel32.OpenProcess(process_query_limited_info, False, int(pid))
+    try:
+        handle = kernel32.OpenProcess(process_query_limited_info, False, int(pid))
+    except OverflowError:
+        return True
     if not handle:
         return False
     try:
@@ -810,17 +1009,383 @@ def _resolve_placeholder_state_root(state_dir: Path | None = None) -> Path:
     return root
 
 
-def _query_dir_identity(path: Path) -> list[int] | None:
-    """Return ``[st_dev, st_ino]`` for a real non-symlink/non-junction directory, else ``None``."""
-    if _is_symlink_or_reparse_point(path):
+PlaceholderRemoveStatus = Literal[
+    "removed",
+    "quarantined",
+    "not_found",
+    "replaced",
+    "not_empty",
+    "rollback_failed",
+    "error",
+]
+
+_WIN_GENERIC_WRITE = 0x40000000
+_WIN_DELETE = 0x00010000
+_WIN_FILE_READ_ATTRIBUTES = 0x0080
+_WIN_FILE_SHARE_READ = 0x00000001
+_WIN_FILE_SHARE_WRITE = 0x00000002
+_WIN_FILE_SHARE_DELETE = 0x00000004
+_WIN_OPEN_EXISTING = 3
+_WIN_FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+_WIN_FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+_WIN_FILE_ATTRIBUTE_DIRECTORY = 0x00000010
+_WIN_FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+_WIN_FILE_DISPOSITION_INFO_CLASS = 4
+_WIN_ERROR_INVALID_FUNCTION = 1
+_WIN_ERROR_FILE_NOT_FOUND = 2
+_WIN_ERROR_PATH_NOT_FOUND = 3
+_WIN_ERROR_ACCESS_DENIED = 5
+_WIN_ERROR_NOT_SAME_DEVICE = 17
+_WIN_ERROR_WRITE_PROTECT = 19
+_WIN_ERROR_CRC = 23
+_WIN_ERROR_SHARING_VIOLATION = 32
+_WIN_ERROR_NOT_SUPPORTED = 50
+_WIN_ERROR_FILE_EXISTS = 80
+_WIN_ERROR_DISK_FULL = 112
+_WIN_ERROR_DIR_NOT_EMPTY = 145
+_WIN_ERROR_ALREADY_EXISTS = 183
+_WIN_ERROR_IO_DEVICE = 1117
+
+_LINUX_AT_FDCWD = -100
+_LINUX_RENAME_NOREPLACE = 1
+_DARWIN_AT_FDCWD = -2
+_DARWIN_RENAME_EXCL = 4
+
+_WIN32_KERNEL32_LOCK = threading.Lock()
+_WIN32_KERNEL32_CACHE: Any | None = None
+_POSIX_LIBC_LOCK = threading.Lock()
+_POSIX_LIBC_CACHE: Any | None = None
+
+
+def _get_win32_kernel32() -> Any | None:
+    """Return a configured ``kernel32`` ``WinDLL(use_last_error=True)`` handle on Windows."""
+    global _WIN32_KERNEL32_CACHE
+    if _WIN32_KERNEL32_CACHE is not None:
+        return _WIN32_KERNEL32_CACHE
+
+    import ctypes
+
+    win_dll_cls = getattr(ctypes, "WinDLL", None)
+    if win_dll_cls is None:
         return None
+    with _WIN32_KERNEL32_LOCK:
+        if _WIN32_KERNEL32_CACHE is not None:
+            return _WIN32_KERNEL32_CACHE
+        kernel32 = win_dll_cls("kernel32", use_last_error=True)
+        kernel32.CreateFileW.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        ]
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        kernel32.GetFileInformationByHandle.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        kernel32.GetFileInformationByHandle.restype = ctypes.c_int
+        kernel32.SetFileInformationByHandle.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        ]
+        kernel32.SetFileInformationByHandle.restype = ctypes.c_int
+        kernel32.MoveFileExW.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+        ]
+        kernel32.MoveFileExW.restype = ctypes.c_int
+        kernel32.FlushFileBuffers.argtypes = [ctypes.c_void_p]
+        kernel32.FlushFileBuffers.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        _WIN32_KERNEL32_CACHE = kernel32
+        return kernel32
+
+
+def _get_posix_libc() -> Any | None:
+    """Return a configured ``libc`` ``CDLL(None, use_errno=True)`` handle on POSIX."""
+    global _POSIX_LIBC_CACHE
+    if _POSIX_LIBC_CACHE is not None:
+        return _POSIX_LIBC_CACHE
+
+    import ctypes
+
+    with _POSIX_LIBC_LOCK:
+        if _POSIX_LIBC_CACHE is not None:
+            return _POSIX_LIBC_CACHE
+        libc = ctypes.CDLL(None, use_errno=True)
+        if sys.platform.startswith("linux"):
+            fn = getattr(libc, "renameat2", None)
+            if fn is not None:
+                fn.argtypes = [
+                    ctypes.c_int,
+                    ctypes.c_char_p,
+                    ctypes.c_int,
+                    ctypes.c_char_p,
+                    ctypes.c_uint,
+                ]
+                fn.restype = ctypes.c_int
+        elif sys.platform == "darwin":
+            fn = getattr(libc, "renameatx_np", None)
+            if fn is not None:
+                fn.argtypes = [
+                    ctypes.c_int,
+                    ctypes.c_char_p,
+                    ctypes.c_int,
+                    ctypes.c_char_p,
+                    ctypes.c_uint,
+                ]
+                fn.restype = ctypes.c_int
+        _POSIX_LIBC_CACHE = libc
+        return libc
+
+
+def _raise_posix_rename_errno(err: int, src: Path, dst: Path) -> NoReturn:
+    """Map POSIX ``errno`` from atomic no-replace rename to the appropriate ``OSError``."""
+    msg = os.strerror(err) if err > 0 else f"rename failed (errno={err})"
+    if err == errno.EEXIST:
+        raise FileExistsError(err, msg, str(src))
+    if err == errno.ENOENT:
+        raise FileNotFoundError(err, msg, str(src))
+    if err in (errno.EACCES, errno.EPERM):
+        raise PermissionError(err, msg, str(src))
+    raise OSError(err, f"{msg} ({src} -> {dst})", str(src))
+
+
+def _rename_noreplace(
+    src: Path,
+    dst: Path,
+    *,
+    src_dir_fd: int | None = None,
+    dst_dir_fd: int | None = None,
+) -> None:
+    """Atomically rename ``src`` to ``dst`` without replacing an existing destination (V3).
+
+    Fails with ``FileExistsError`` if ``dst`` exists, never overwrites an existing destination,
+    and never falls back to destructive ``os.rename()``.
+    """
+    if os.name == "nt":
+        if src_dir_fd is not None or dst_dir_fd is not None:
+            raise OSError(errno.ENOSYS, "dir_fd is not supported for Windows MoveFileExW")
+        kernel32 = _get_win32_kernel32()
+        if kernel32 is None:
+            raise OSError(errno.ENOSYS, "Windows kernel32 MoveFileExW unavailable")
+        if not kernel32.MoveFileExW(
+            _win32_path_str(src),
+            _win32_path_str(dst),
+            0,
+        ):
+            err = _win32_last_error()
+            if err in (_WIN_ERROR_ALREADY_EXISTS, _WIN_ERROR_FILE_EXISTS):
+                raise FileExistsError(
+                    errno.EEXIST,
+                    f"Destination already exists (winerror={err})",
+                    str(src),
+                )
+            if err in (_WIN_ERROR_FILE_NOT_FOUND, _WIN_ERROR_PATH_NOT_FOUND):
+                raise FileNotFoundError(
+                    errno.ENOENT,
+                    f"Path not found (winerror={err})",
+                    str(src),
+                )
+            if err == _WIN_ERROR_NOT_SAME_DEVICE:
+                raise OSError(
+                    errno.EXDEV,
+                    f"Cross-device rename not supported (winerror={err})",
+                    str(src),
+                )
+            if err == _WIN_ERROR_ACCESS_DENIED:
+                raise PermissionError(
+                    errno.EACCES,
+                    f"Access denied (winerror={err})",
+                    str(src),
+                )
+            raise OSError(
+                0,
+                f"MoveFileExW failed (winerror={err})",
+                str(src),
+            )
+        return
+
+    import ctypes
+
+    if sys.platform.startswith("linux"):
+        libc = _get_posix_libc()
+        renameat2 = getattr(libc, "renameat2", None) if libc is not None else None
+        if renameat2 is None:
+            raise OSError(errno.ENOSYS, "atomic no-replace rename (renameat2) unavailable")
+        sfd = _LINUX_AT_FDCWD if src_dir_fd is None else int(src_dir_fd)
+        dfd = _LINUX_AT_FDCWD if dst_dir_fd is None else int(dst_dir_fd)
+        ctypes.set_errno(0)
+        rc = int(renameat2(sfd, os.fsencode(src), dfd, os.fsencode(dst), _LINUX_RENAME_NOREPLACE))
+        if rc != 0:
+            _raise_posix_rename_errno(int(ctypes.get_errno()), src, dst)
+        return
+
+    if sys.platform == "darwin":
+        libc = _get_posix_libc()
+        renameatx_np = getattr(libc, "renameatx_np", None) if libc is not None else None
+        if renameatx_np is None:
+            raise OSError(errno.ENOSYS, "atomic no-replace rename (renameatx_np) unavailable")
+        sfd = _DARWIN_AT_FDCWD if src_dir_fd is None else int(src_dir_fd)
+        dfd = _DARWIN_AT_FDCWD if dst_dir_fd is None else int(dst_dir_fd)
+        ctypes.set_errno(0)
+        rc = int(renameatx_np(sfd, os.fsencode(src), dfd, os.fsencode(dst), _DARWIN_RENAME_EXCL))
+        if rc != 0:
+            _raise_posix_rename_errno(int(ctypes.get_errno()), src, dst)
+        return
+
+    raise OSError(errno.ENOSYS, "atomic no-replace rename unavailable")
+
+
+def _win32_last_error() -> int:
+    """Return ``ctypes.get_last_error()`` safely across platforms."""
+    import ctypes
+
+    get_last_error = getattr(ctypes, "get_last_error", None)
+    return int(get_last_error()) if callable(get_last_error) else 0
+
+
+def _win32_path_str(path: Path) -> str:
+    """Return a Win32 path string, applying extended-length prefix only when needed."""
+    raw = str(path)
+    if len(raw) >= 248 and not raw.startswith("\\\\?\\"):
+        if raw.startswith("\\\\"):
+            return "\\\\?\\UNC\\" + raw[2:]
+        return "\\\\?\\" + raw
+    return raw
+
+
+def _is_dir_not_empty_error(exc: OSError) -> bool:
+    """Return True if ``exc`` indicates a directory is not empty (POSIX or Windows)."""
+    if exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
+        return True
+    return getattr(exc, "winerror", None) == _WIN_ERROR_DIR_NOT_EMPTY
+
+
+DirIdentityStatus = Literal["ok", "missing", "not_dir_or_reparse", "error"]
+StateLoadStatus = Literal["ok", "missing", "invalid", "error"]
+_QUARANTINE_ROOTS_FILENAME = "quarantine_roots.json"
+_QUARANTINE_ROOTS_LOCK_FILENAME = "quarantine_roots.lock"
+_QUARANTINE_RECOVERY_LOCK_FILENAME = "quarantine_recovery.lock"
+_PENDING_DISPOSALS_FILENAME = "pending_disposals.state"
+_PENDING_DISPOSALS_LOCK_FILENAME = "pending_disposals.lock"
+
+
+def _query_dir_identity_windows_checked(
+    path: Path,
+) -> tuple[DirIdentityStatus, list[int] | None]:
+    """Query ``[dwVolumeSerialNumber, file_index]`` via handle-based Win32 API (U2a/N4)."""
+    import ctypes
+
+    try:
+        reparse_kind = _inspect_reparse_point(path)
+    except SandboxUnavailableError:
+        return ("error", None)
+    if reparse_kind == "missing":
+        return ("missing", None)
+    if reparse_kind == "reparse":
+        return ("not_dir_or_reparse", None)
+
+    kernel32 = _get_win32_kernel32()
+    if kernel32 is None:
+        return ("error", None)
+
+    class _WinFileTime(ctypes.Structure):
+        _fields_ = [
+            ("dwLowDateTime", ctypes.c_uint32),
+            ("dwHighDateTime", ctypes.c_uint32),
+        ]
+
+    class _WinByHandleFileInfo(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", ctypes.c_uint32),
+            ("ftCreationTime", _WinFileTime),
+            ("ftLastAccessTime", _WinFileTime),
+            ("ftLastWriteTime", _WinFileTime),
+            ("dwVolumeSerialNumber", ctypes.c_uint32),
+            ("nFileSizeHigh", ctypes.c_uint32),
+            ("nFileSizeLow", ctypes.c_uint32),
+            ("nNumberOfLinks", ctypes.c_uint32),
+            ("nFileIndexHigh", ctypes.c_uint32),
+            ("nFileIndexLow", ctypes.c_uint32),
+        ]
+
+    invalid_handle = ctypes.c_void_p(-1).value
+    handle = kernel32.CreateFileW(
+        _win32_path_str(path),
+        _WIN_FILE_READ_ATTRIBUTES,
+        _WIN_FILE_SHARE_READ | _WIN_FILE_SHARE_WRITE | _WIN_FILE_SHARE_DELETE,
+        None,
+        _WIN_OPEN_EXISTING,
+        _WIN_FILE_FLAG_BACKUP_SEMANTICS | _WIN_FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    )
+    if not handle or handle == invalid_handle:
+        err = _win32_last_error()
+        if err in (_WIN_ERROR_FILE_NOT_FOUND, _WIN_ERROR_PATH_NOT_FOUND):
+            return ("missing", None)
+        return ("error", None)
+    try:
+        info = _WinByHandleFileInfo()
+        if not kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            return ("error", None)
+        attrs = int(info.dwFileAttributes)
+        if (attrs & _WIN_FILE_ATTRIBUTE_REPARSE_POINT) or not (
+            attrs & _WIN_FILE_ATTRIBUTE_DIRECTORY
+        ):
+            return ("not_dir_or_reparse", None)
+        vol = int(info.dwVolumeSerialNumber)
+        file_index = (int(info.nFileIndexHigh) << 32) | int(info.nFileIndexLow)
+        if vol == 0 and file_index == 0:
+            return ("error", None)
+        return ("ok", [vol, file_index])
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _query_dir_identity_windows(path: Path) -> list[int] | None:
+    """Query ``[dwVolumeSerialNumber, file_index]`` via handle-based Win32 API (U2a)."""
+    status, identity = _query_dir_identity_windows_checked(path)
+    return identity if status == "ok" else None
+
+
+def _query_dir_identity_checked(path: Path) -> tuple[DirIdentityStatus, list[int] | None]:
+    """Return structured ``(status, [dev/vol, ino/file_index] | None)`` for ``path`` (N4).
+
+    Distinguishes confirmed missing entries (``'missing'``), confirmed non-directory /
+    symlink / reparse points (``'not_dir_or_reparse'``), and transient inspection
+    ``OSError`` failures such as ``PermissionError`` (``'error'``), so transient errors
+    can never be misclassified as directory replacement.
+    """
+    if os.name == "nt":
+        return _query_dir_identity_windows_checked(path)
+    try:
+        reparse_kind = _inspect_reparse_point(path)
+    except SandboxUnavailableError:
+        return ("error", None)
+    if reparse_kind == "missing":
+        return ("missing", None)
+    if reparse_kind == "reparse":
+        return ("not_dir_or_reparse", None)
     try:
         st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return ("missing", None)
     except OSError:
-        return None
+        return ("error", None)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        return None
-    return [int(st.st_dev), int(st.st_ino)]
+        return ("not_dir_or_reparse", None)
+    return ("ok", [int(st.st_dev), int(st.st_ino)])
+
+
+def _query_dir_identity(path: Path) -> list[int] | None:
+    """Return ``[dev/vol, ino/file_index]`` for a real non-reparse directory, else ``None``."""
+    status, identity = _query_dir_identity_checked(path)
+    return identity if status == "ok" else None
 
 
 def _placeholder_state_files(state_root: Path, canonical_path: Path) -> tuple[Path, Path]:
@@ -832,14 +1397,224 @@ def _placeholder_state_files(state_root: Path, canonical_path: Path) -> tuple[Pa
     )
 
 
-def _load_single_placeholder_state(state_path: Path) -> dict[str, object] | None:
-    """Load per-placeholder lease state ``{path, managed, identity, leases}``."""
-    if not state_path.is_file():
-        return None
+def _raise_win32_dir_flush_error(err: int, directory: Path, *, op: str) -> NoReturn:
+    """Raise ``OSError`` with preserved POSIX ``errno`` and ``winerror`` for Win32 dir flush."""
+    if err in (_WIN_ERROR_FILE_NOT_FOUND, _WIN_ERROR_PATH_NOT_FOUND):
+        exc: OSError = FileNotFoundError(
+            errno.ENOENT,
+            f"{op} failed on directory (winerror={err})",
+            str(directory),
+        )
+    elif err == _WIN_ERROR_ACCESS_DENIED:
+        exc = PermissionError(
+            errno.EACCES,
+            f"{op} failed on directory: access denied (winerror={err})",
+            str(directory),
+        )
+    elif err == _WIN_ERROR_DISK_FULL:
+        exc = OSError(
+            errno.ENOSPC,
+            f"{op} failed on directory: disk full (winerror={err})",
+            str(directory),
+        )
+    elif err == _WIN_ERROR_WRITE_PROTECT:
+        exc = OSError(
+            errno.EROFS,
+            f"{op} failed on directory: write protected (winerror={err})",
+            str(directory),
+        )
+    else:
+        exc = OSError(
+            errno.EIO,
+            f"{op} failed on directory (winerror={err})",
+            str(directory),
+        )
+    if sys.platform == "win32":
+        with contextlib.suppress(AttributeError):
+            exc.winerror = err
+    raise exc
+
+
+def _fsync_directory_durable(directory: Path) -> None:
+    """Durably flush parent directory metadata updates after atomic replace (P8-8/P9-4/P10-1).
+
+    Allowlists strictly unsupported-filesystem errors (``EINVAL``/``ENOTSUP``/``EOPNOTSUPP`` on
+    POSIX; ``ERROR_INVALID_FUNCTION``/``ERROR_NOT_SUPPORTED`` on Windows) and propagates
+    permission, I/O, or storage failures such as ``EACCES``, ``EIO``, ``ENOSPC``, and ``EROFS``.
+    """
+    if os.name == "nt":
+        import ctypes
+
+        kernel32 = _get_win32_kernel32()
+        if kernel32 is None:
+            raise OSError(
+                errno.ENOSYS,
+                "Windows kernel32 FlushFileBuffers unavailable",
+                str(directory),
+            )
+        invalid_handle = ctypes.c_void_p(-1).value
+        handle = kernel32.CreateFileW(
+            _win32_path_str(directory),
+            _WIN_GENERIC_WRITE,
+            _WIN_FILE_SHARE_READ | _WIN_FILE_SHARE_WRITE | _WIN_FILE_SHARE_DELETE,
+            None,
+            _WIN_OPEN_EXISTING,
+            _WIN_FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+        if not handle or handle == invalid_handle:
+            err = _win32_last_error()
+            if err in (
+                _WIN_ERROR_INVALID_FUNCTION,
+                _WIN_ERROR_NOT_SUPPORTED,
+            ):
+                return
+            _raise_win32_dir_flush_error(err, directory, op="CreateFileW")
+        try:
+            if not kernel32.FlushFileBuffers(handle):
+                err = _win32_last_error()
+                if err in (
+                    _WIN_ERROR_INVALID_FUNCTION,
+                    _WIN_ERROR_NOT_SUPPORTED,
+                ):
+                    return
+                _raise_win32_dir_flush_error(err, directory, op="FlushFileBuffers")
+        finally:
+            kernel32.CloseHandle(handle)
+        return
+
+    unsupported_errnos = {
+        errno.EINVAL,
+        getattr(errno, "ENOTSUP", errno.EINVAL),
+        getattr(errno, "EOPNOTSUPP", errno.EINVAL),
+    }
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    fd: int | None = None
     try:
-        raw = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        fd = os.open(str(directory), dir_flags)
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno in unsupported_errnos:
+            return
+        raise
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _atomic_replace_json_no_dir_fsync(target_path: Path, payload: object) -> None:
+    """Atomically write ``0o600`` temp JSON, ``fsync`` file contents, and ``os.replace``."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(payload, sort_keys=True)
+    tmp_path = target_path.parent / f".{target_path.name}.{os.getpid()}.{uuid4().hex[:8]}.tmp"
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        handle = os.fdopen(fd, "w", encoding="utf-8")
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
+    try:
+        with handle:
+            handle.write(serialized)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
+
+
+def _atomic_write_json_durable(target_path: Path, payload: object) -> None:
+    """Atomically write JSON with ``0o600`` mode, file ``fsync``, and durable dir flush (P9-4)."""
+    _atomic_replace_json_no_dir_fsync(target_path, payload)
+    _fsync_directory_durable(target_path.parent)
+
+
+def _parse_atomic_temp_pid(filename: str) -> int | None:
+    """Extract owning ``<pid>`` from ``[.<name>|<name>].<pid>.<hex8>.tmp``, or return None."""
+    parts = filename.split(".")
+    if len(parts) < 4 or parts[-1] != "tmp":
         return None
+    if not any(part for part in parts[:-3]):
+        return None
+    hex_part = parts[-2]
+    pid_part = parts[-3]
+    if len(hex_part) != 8 or not all(ch in "0123456789abcdefABCDEF" for ch in hex_part):
+        return None
+    if not pid_part.isdigit() or len(pid_part) > 10:
+        return None
+    pid = int(pid_part)
+    return pid if _is_valid_pid(pid) else None
+
+
+def _reconcile_stale_temp_files(directory: Path) -> int:
+    """Remove abandoned dead-PID ``*.tmp`` staging files inside ``directory`` (P8-8)."""
+    removed = 0
+    try:
+        if _inspect_reparse_point(directory) != "regular":
+            return 0
+        with os.scandir(directory) as entries:
+            candidates = [Path(entry.path) for entry in entries if entry.name.endswith(".tmp")]
+    except (OSError, SandboxUnavailableError):
+        return 0
+
+    for candidate in candidates:
+        pid = _parse_atomic_temp_pid(candidate.name)
+        if pid is None or _is_pid_alive(pid):
+            continue
+        try:
+            if _inspect_reparse_point(candidate) != "regular":
+                continue
+            st = os.lstat(candidate)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                continue
+            candidate.unlink()
+            removed += 1
+        except (OSError, SandboxUnavailableError):
+            continue
+    return removed
+
+
+def _extract_state_forbidden_roots(state: dict[str, object] | None) -> list[Path]:
+    """Extract persisted ``forbidden_roots`` paths from a placeholder lease ``state`` (P8-6)."""
+    if state is None:
+        return []
+    raw = state.get("forbidden_roots")
+    if not isinstance(raw, list):
+        return []
+    return [Path(item) for item in raw if isinstance(item, str) and item]
+
+
+def _extract_state_wildcard_writable(state: dict[str, object] | None) -> bool:
+    """Return True iff placeholder lease ``state`` marks wildcard ``'*'`` writable root (P9-3)."""
+    return bool(state is not None and state.get("wildcard_writable") is True)
+
+
+def _merge_forbidden_root_strings(
+    primary: Sequence[Path],
+    secondary: Sequence[Path] = (),
+) -> list[str]:
+    """Return deduplicated string representations of ``primary`` + ``secondary`` roots (P8-6)."""
+    merged: list[str] = []
+    seen: set[str] = set()
+    for root in (*primary, *secondary):
+        raw = str(root)
+        if not raw:
+            continue
+        key = _path_dedup_key(root)
+        if key not in seen:
+            seen.add(key)
+            merged.append(raw)
+    return merged
+
+
+def _validate_placeholder_state_payload(raw: object) -> dict[str, object] | None:
+    """Strictly validate and canonicalize a per-placeholder lease state dict (P10-2/P11-1/P12)."""
     if not isinstance(raw, dict):
         return None
     raw_path = raw.get("path")
@@ -848,50 +1623,223 @@ def _load_single_placeholder_state(state_path: Path) -> dict[str, object] | None
     raw_leases = raw.get("leases")
     if (
         not isinstance(raw_path, str)
+        or not raw_path
+        or "\x00" in raw_path
+        or not Path(raw_path).is_absolute()
         or not isinstance(raw_managed, bool)
         or not isinstance(raw_identity, list)
         or len(raw_identity) != 2
-        or not all(isinstance(v, int) and not isinstance(v, bool) for v in raw_identity)
+        or not all(
+            isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= _MAX_IDENTITY_INT
+            for v in raw_identity
+        )
         or not isinstance(raw_leases, list)
     ):
         return None
     cleaned_leases: list[list[int | str]] = []
     for entry in raw_leases:
         if (
-            isinstance(entry, list)
-            and len(entry) == 2
-            and isinstance(entry[0], int)
-            and not isinstance(entry[0], bool)
-            and isinstance(entry[1], str)
+            not isinstance(entry, list)
+            or len(entry) != 2
+            or not _is_valid_pid(entry[0])
+            or not isinstance(entry[1], str)
+            or not entry[1]
+            or "\x00" in entry[1]
         ):
-            cleaned_leases.append([entry[0], entry[1]])
-    return {
+            return None
+        cleaned_leases.append([entry[0], entry[1]])
+    loaded: dict[str, object] = {
         "path": raw_path,
         "managed": raw_managed,
         "identity": [int(raw_identity[0]), int(raw_identity[1])],
         "leases": cleaned_leases,
     }
+    if "quarantined_graveyards" in raw:
+        raw_graveyards = raw["quarantined_graveyards"]
+        if not isinstance(raw_graveyards, list):
+            return None
+        deduped_graveyards: list[str] = []
+        for g in raw_graveyards:
+            if not isinstance(g, str) or not g or "\x00" in g:
+                return None
+            if g not in deduped_graveyards:
+                deduped_graveyards.append(g)
+        if deduped_graveyards:
+            loaded["quarantined_graveyards"] = deduped_graveyards
+    if "last_graveyard" in raw:
+        raw_last_graveyard = raw["last_graveyard"]
+        if (
+            not isinstance(raw_last_graveyard, str)
+            or not raw_last_graveyard
+            or "\x00" in raw_last_graveyard
+        ):
+            return None
+        loaded["last_graveyard"] = raw_last_graveyard
+    if "pending_claim" in raw:
+        raw_pending_claim = raw["pending_claim"]
+        if not isinstance(raw_pending_claim, dict):
+            return None
+        pc_qpath = raw_pending_claim.get("quarantine_path")
+        pc_mpath = raw_pending_claim.get("manifest_path")
+        if (
+            not isinstance(pc_qpath, str)
+            or not pc_qpath
+            or "\x00" in pc_qpath
+            or not isinstance(pc_mpath, str)
+            or not pc_mpath
+            or "\x00" in pc_mpath
+        ):
+            return None
+        loaded["pending_claim"] = {
+            "quarantine_path": pc_qpath,
+            "manifest_path": pc_mpath,
+        }
+    if "forbidden_roots" in raw:
+        raw_forbidden = raw["forbidden_roots"]
+        if not isinstance(raw_forbidden, list):
+            return None
+        parsed_forbidden: list[Path] = []
+        for item in raw_forbidden:
+            if not isinstance(item, str) or not item or "\x00" in item:
+                return None
+            item_path = Path(item)
+            if not item_path.is_absolute():
+                return None
+            parsed_forbidden.append(item_path)
+        deduped_forbidden = _merge_forbidden_root_strings(parsed_forbidden)
+        if deduped_forbidden:
+            loaded["forbidden_roots"] = deduped_forbidden
+    if "wildcard_writable" in raw:
+        raw_wildcard = raw["wildcard_writable"]
+        if not isinstance(raw_wildcard, bool):
+            return None
+        if raw_wildcard:
+            loaded["wildcard_writable"] = True
+    return loaded
+
+
+def _load_single_placeholder_state_checked(
+    state_path: Path,
+) -> tuple[StateLoadStatus, dict[str, object] | None]:
+    """Load and validate a placeholder lease state, distinguishing missing/invalid/error (P13-3)."""
+    try:
+        reparse_kind = _inspect_reparse_point(state_path)
+    except SandboxUnavailableError:
+        return ("error", None)
+    if reparse_kind == "missing":
+        return ("missing", None)
+    if reparse_kind == "reparse":
+        return ("invalid", None)
+
+    try:
+        st = os.lstat(state_path)
+    except (FileNotFoundError, NotADirectoryError):
+        return ("missing", None)
+    except OSError:
+        return ("error", None)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return ("invalid", None)
+
+    try:
+        raw_text = state_path.read_text(encoding="utf-8")
+    except (FileNotFoundError, NotADirectoryError):
+        return ("missing", None)
+    except (IsADirectoryError, UnicodeDecodeError):
+        return ("invalid", None)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return ("invalid", None)
+        return ("error", None)
+
+    try:
+        raw = json.loads(raw_text)
+    except ValueError:
+        return ("invalid", None)
+
+    validated = _validate_placeholder_state_payload(raw)
+    if validated is None:
+        return ("invalid", None)
+    return ("ok", validated)
+
+
+def _load_single_placeholder_state(state_path: Path) -> dict[str, object] | None:
+    """Load per-placeholder lease state ``{path, managed, identity, leases}`` (P10-2/P11-1/P12)."""
+    status, loaded = _load_single_placeholder_state_checked(state_path)
+    return loaded if status == "ok" else None
+
+
+def _audit_placeholder_lease_states(state_root: Path) -> int:
+    """Count and warn on malformed or unreadable lease state files in ``state_root`` (P13-3)."""
+    if not state_root.is_dir():
+        return 0
+    try:
+        json_files = sorted(state_root.glob("*.json"))
+    except OSError as exc:
+        logger.warning("Failed to list placeholder lease states in %s: %s", state_root, exc)
+        return 1
+    errors = 0
+    for state_path in json_files:
+        if state_path.name == _QUARANTINE_ROOTS_FILENAME:
+            continue
+        st_status, _ = _load_single_placeholder_state_checked(state_path)
+        if st_status in ("invalid", "error"):
+            logger.warning(
+                "Detected %s placeholder lease state file %s (preserving bytes without mutation)",
+                st_status,
+                state_path,
+            )
+            errors += 1
+    return errors
+
+
+def _record_rollback_failure(state: dict[str, object] | None, graveyard: Path) -> None:
+    """Durably record an un-rolled-back graveyard path in placeholder ``state`` (V3)."""
+    if state is None:
+        return
+    graveyard_str = str(graveyard)
+    existing = state.get("quarantined_graveyards")
+    recorded: list[str] = (
+        [entry for entry in existing if isinstance(entry, str)]
+        if isinstance(existing, list)
+        else []
+    )
+    if graveyard_str not in recorded:
+        recorded.append(graveyard_str)
+    state["quarantined_graveyards"] = recorded
+    state["last_graveyard"] = graveyard_str
+
+
+def _has_tracked_graveyards(state: dict[str, object] | None) -> bool:
+    """Return True iff ``state`` records unrecovered graveyard or pending claim state (V3/P8-7)."""
+    if state is None:
+        return False
+    if isinstance(state.get("pending_claim"), dict):
+        return True
+    raw = state.get("quarantined_graveyards")
+    return isinstance(raw, list) and any(isinstance(entry, str) and bool(entry) for entry in raw)
 
 
 def _save_single_placeholder_state(
     state_path: Path,
     state: dict[str, object] | None,
+    *,
+    allow_empty_leases: bool = False,
 ) -> None:
-    """Atomically persist per-placeholder lease state or delete the state file when unleased."""
+    """Validate and durably persist placeholder lease state, or delete when unleased (P12-2)."""
     if state is None:
         with contextlib.suppress(OSError):
             state_path.unlink()
         return
-    leases = state.get("leases")
-    if not isinstance(leases, list) or not leases:
+    validated = _validate_placeholder_state_payload(state)
+    if validated is None:
+        raise OSError(errno.EINVAL, f"Malformed placeholder lease state for {state_path}")
+    leases = validated["leases"]
+    assert isinstance(leases, list)
+    if not leases and not allow_empty_leases:
         with contextlib.suppress(OSError):
             state_path.unlink()
         return
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = state_path.with_name(f"{state_path.name}.{os.getpid()}.{uuid4().hex[:8]}.tmp")
-    payload = json.dumps(state, sort_keys=True)
-    tmp_path.write_text(payload, encoding="utf-8")
-    os.replace(tmp_path, state_path)
+    _atomic_write_json_durable(state_path, validated)
 
 
 def _prune_single_placeholder_leases(
@@ -902,17 +1850,18 @@ def _prune_single_placeholder_leases(
     """Filter dead PIDs (and optional ``release_lease``) from a single placeholder state."""
     raw_leases = state.get("leases")
     if not isinstance(raw_leases, list):
-        return []
+        raise OSError(errno.EINVAL, "Malformed placeholder lease list")
     kept: list[list[int | str]] = []
     for entry in raw_leases:
         if (
             not isinstance(entry, list)
             or len(entry) != 2
-            or not isinstance(entry[0], int)
-            or isinstance(entry[0], bool)
+            or not _is_valid_pid(entry[0])
             or not isinstance(entry[1], str)
+            or not entry[1]
+            or "\x00" in entry[1]
         ):
-            continue
+            raise OSError(errno.EINVAL, "Malformed placeholder lease entry")
         pid, token = entry[0], entry[1]
         if release_lease is not None and (pid, token) == release_lease:
             continue
@@ -922,32 +1871,3015 @@ def _prune_single_placeholder_leases(
     return kept
 
 
-def _try_remove_managed_placeholder(path: Path, state: dict[str, object]) -> None:
-    """Remove ``path`` ONLY if ``managed=True`` and current ``lstat`` matches stored identity."""
-    if state.get("managed") is not True:
-        return
-    expected_identity = state.get("identity")
-    if not isinstance(expected_identity, list) or len(expected_identity) != 2:
-        return
-    actual_identity = _query_dir_identity(path)
-    if actual_identity is None or actual_identity != expected_identity:
-        # Directory was already deleted, replaced by another directory, or turned into a
-        # symlink/reparse point — preserve it and drop ownership cleanly (U1/U2).
-        return
+def _try_remove_managed_placeholder_windows(
+    path: Path,
+    expected_identity: list[int],
+    *,
+    _before_delete_hook: Callable[[Path], None] | None = None,
+) -> PlaceholderRemoveStatus:
+    """Handle-based atomic verify-and-delete on Windows with zero pathname TOCTOU (U2a/N4)."""
+    import ctypes
+
+    precheck_status, precheck_identity = _query_dir_identity_checked(path)
+    if precheck_status == "missing":
+        return "not_found"
+    if precheck_status == "error":
+        logger.warning(
+            "Failed to inspect temporary read-only placeholder directory %s",
+            path,
+        )
+        return "error"
+    if precheck_status == "not_dir_or_reparse" or precheck_identity != expected_identity:
+        return "replaced"
+
+    kernel32 = _get_win32_kernel32()
+    if kernel32 is None:
+        return "error"
+
+    class _WinFileTime(ctypes.Structure):
+        _fields_ = [
+            ("dwLowDateTime", ctypes.c_uint32),
+            ("dwHighDateTime", ctypes.c_uint32),
+        ]
+
+    class _WinByHandleFileInfo(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", ctypes.c_uint32),
+            ("ftCreationTime", _WinFileTime),
+            ("ftLastAccessTime", _WinFileTime),
+            ("ftLastWriteTime", _WinFileTime),
+            ("dwVolumeSerialNumber", ctypes.c_uint32),
+            ("nFileSizeHigh", ctypes.c_uint32),
+            ("nFileSizeLow", ctypes.c_uint32),
+            ("nNumberOfLinks", ctypes.c_uint32),
+            ("nFileIndexHigh", ctypes.c_uint32),
+            ("nFileIndexLow", ctypes.c_uint32),
+        ]
+
+    class _WinFileDispositionInfo(ctypes.Structure):
+        _fields_ = [("DeleteFile", ctypes.c_ubyte)]
+
+    invalid_handle = ctypes.c_void_p(-1).value
+    win_path = _win32_path_str(path)
+    access = _WIN_DELETE | _WIN_FILE_READ_ATTRIBUTES
+    flags = _WIN_FILE_FLAG_BACKUP_SEMANTICS | _WIN_FILE_FLAG_OPEN_REPARSE_POINT
+
+    # Exclude FILE_SHARE_DELETE so no external handle with DELETE access can coexist
+    # or cancel delete-pending after SetFileInformationByHandle (V5).
+    handle = kernel32.CreateFileW(
+        win_path,
+        access,
+        _WIN_FILE_SHARE_READ | _WIN_FILE_SHARE_WRITE,
+        None,
+        _WIN_OPEN_EXISTING,
+        flags,
+        None,
+    )
+    if not handle or handle == invalid_handle:
+        err = _win32_last_error()
+        if err in (_WIN_ERROR_FILE_NOT_FOUND, _WIN_ERROR_PATH_NOT_FOUND):
+            return "not_found"
+        if err == _WIN_ERROR_SHARING_VIOLATION:
+            logger.warning(
+                "Deferring removal of temporary read-only placeholder directory %s: "
+                "external handle holds delete/sharing access (winerror=%s)",
+                path,
+                err,
+            )
+            return "error"
+        logger.warning(
+            "Failed to open temporary read-only placeholder directory %s (winerror=%s)",
+            path,
+            err,
+        )
+        return "error"
+
     try:
-        path.rmdir()
-    except FileNotFoundError:
+        info = _WinByHandleFileInfo()
+        if not kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            err = _win32_last_error()
+            logger.warning(
+                "Failed to inspect handle for placeholder directory %s (winerror=%s)",
+                path,
+                err,
+            )
+            return "error"
+
+        attrs = int(info.dwFileAttributes)
+        if (attrs & _WIN_FILE_ATTRIBUTE_REPARSE_POINT) or not (
+            attrs & _WIN_FILE_ATTRIBUTE_DIRECTORY
+        ):
+            return "replaced"
+
+        actual_identity = [
+            int(info.dwVolumeSerialNumber),
+            (int(info.nFileIndexHigh) << 32) | int(info.nFileIndexLow),
+        ]
+        if actual_identity != expected_identity:
+            return "replaced"
+
+        if _before_delete_hook is not None:
+            _before_delete_hook(path)
+
+        disp = _WinFileDispositionInfo(1)
+        if not kernel32.SetFileInformationByHandle(
+            handle,
+            _WIN_FILE_DISPOSITION_INFO_CLASS,
+            ctypes.byref(disp),
+            ctypes.sizeof(disp),
+        ):
+            err = _win32_last_error()
+            if err == _WIN_ERROR_DIR_NOT_EMPTY:
+                return "not_empty"
+            if err in (_WIN_ERROR_FILE_NOT_FOUND, _WIN_ERROR_PATH_NOT_FOUND):
+                return "not_found"
+            logger.warning(
+                "Failed to mark temporary read-only placeholder directory %s for deletion "
+                "(winerror=%s)",
+                path,
+                err,
+            )
+            return "error"
+        return "removed"
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _prepare_quarantine_dir(quarantine_dir: Path) -> Path:
+    """Create and verify a private ``0o700`` non-symlink quarantine directory (V2)."""
+    quarantine_dir.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(quarantine_dir, 0o700)
+    st = os.lstat(quarantine_dir)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise OSError(
+            errno.ENOTDIR,
+            f"Quarantine directory {quarantine_dir} is not a real directory",
+        )
+    if os.name == "nt":
+        file_attrs = int(getattr(st, "st_file_attributes", 0))
+        reparse_flag = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
+        if bool(file_attrs & reparse_flag):
+            raise OSError(
+                errno.ENOTDIR,
+                f"Quarantine directory {quarantine_dir} is a reparse point",
+            )
+    getuid = getattr(os, "getuid", None)
+    if os.name != "nt" and callable(getuid):
+        uid = int(getuid())
+        if st.st_uid != uid:
+            raise OSError(
+                errno.EPERM,
+                f"Quarantine directory {quarantine_dir} is owned by uid {st.st_uid}, "
+                f"expected {uid}",
+            )
+        if (st.st_mode & 0o077) != 0:
+            os.chmod(quarantine_dir, 0o700)
+    return quarantine_dir
+
+
+def _quarantine_uid_tag() -> str:
+    """Return a stable per-user suffix for private same-filesystem quarantine directories."""
+    getuid = getattr(os, "getuid", None)
+    if os.name != "nt" and callable(getuid):
+        return str(int(getuid()))
+    return "local"
+
+
+ManifestLoadStatus = Literal["ok", "missing", "invalid", "error"]
+ManifestRemoveStatus = Literal["removed", "unlink_error", "fsync_error"]
+_VALID_QUARANTINE_PHASES: frozenset[str] = frozenset(
+    {
+        "pending_claim",
+        "verified_quarantined",
+        "rollback_failed",
+        "disappeared_after_claim",
+    }
+)
+
+
+def _load_quarantine_roots_checked(
+    roots_path: Path,
+) -> tuple[Literal["ok", "missing", "invalid", "error"], list[str]]:
+    """Load and validate ``quarantine_roots.json`` without swallowing corruption/errors (P10-3)."""
+    try:
+        reparse_kind = _inspect_reparse_point(roots_path)
+    except SandboxUnavailableError:
+        return ("error", [])
+    if reparse_kind == "missing":
+        return ("missing", [])
+    if reparse_kind == "reparse":
+        return ("invalid", [])
+
+    try:
+        st = os.lstat(roots_path)
+    except (FileNotFoundError, NotADirectoryError):
+        return ("missing", [])
+    except OSError:
+        return ("error", [])
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return ("invalid", [])
+
+    try:
+        raw_text = roots_path.read_text(encoding="utf-8")
+    except (FileNotFoundError, NotADirectoryError):
+        return ("missing", [])
+    except (IsADirectoryError, UnicodeDecodeError):
+        return ("invalid", [])
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return ("invalid", [])
+        return ("error", [])
+
+    try:
+        raw = json.loads(raw_text)
+    except ValueError:
+        return ("invalid", [])
+    if not isinstance(raw, dict):
+        return ("invalid", [])
+    raw_roots = raw.get("roots")
+    if not isinstance(raw_roots, list):
+        return ("invalid", [])
+
+    existing: list[str] = []
+    seen: set[str] = set()
+    for item in raw_roots:
+        if not isinstance(item, str) or not item or "\x00" in item:
+            return ("invalid", [])
+        item_path = Path(item)
+        if not item_path.is_absolute():
+            return ("invalid", [])
+        key = _path_dedup_key(item_path)
+        if key not in seen:
+            seen.add(key)
+            existing.append(item)
+    return ("ok", existing)
+
+
+def _register_quarantine_root(state_root: Path, quarantine_dir: Path) -> None:
+    """Durably register a non-default same-fs quarantine root for recovery (N3/P8-3/P8-8/P10-3)."""
+    default_qdir = state_root / "quarantine"
+    if _path_dedup_key(quarantine_dir) == _path_dedup_key(default_qdir):
         return
+    with contextlib.suppress(OSError, ValueError):
+        if _path_dedup_key(quarantine_dir.resolve()) == _path_dedup_key(default_qdir.resolve()):
+            return
+
+    state_root.mkdir(parents=True, exist_ok=True)
+    roots_path = state_root / _QUARANTINE_ROOTS_FILENAME
+    lock_path = state_root / _QUARANTINE_ROOTS_LOCK_FILENAME
+    with _placeholder_lock(lock_path):
+        reg_status, existing = _load_quarantine_roots_checked(roots_path)
+        if reg_status == "invalid":
+            raise OSError(
+                errno.EIO,
+                f"Quarantine roots registry {roots_path} is corrupted; refusing to overwrite",
+                str(roots_path),
+            )
+        if reg_status == "error":
+            raise OSError(
+                errno.EIO,
+                f"Failed to read quarantine roots registry {roots_path}",
+                str(roots_path),
+            )
+        seen = {_path_dedup_key(Path(item)) for item in existing}
+        qdir_key = _path_dedup_key(quarantine_dir)
+        if qdir_key not in seen:
+            existing.append(str(quarantine_dir))
+            _atomic_write_json_durable(roots_path, {"roots": existing})
+
+
+def _list_quarantine_roots_checked(state_root: Path) -> tuple[list[Path], bool]:
+    """Return ``(quarantine_roots, registry_failed)`` for default + registered roots (P10-3)."""
+    roots: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(candidate: Path) -> None:
+        key = _path_dedup_key(candidate)
+        if key not in seen:
+            seen.add(key)
+            roots.append(candidate)
+
+    _add(state_root / "quarantine")
+    roots_path = state_root / _QUARANTINE_ROOTS_FILENAME
+    reg_status, loaded_roots = _load_quarantine_roots_checked(roots_path)
+    registry_failed = reg_status in ("invalid", "error")
+    if reg_status == "ok":
+        for item in loaded_roots:
+            _add(Path(item))
+    return (roots, registry_failed)
+
+
+def _list_quarantine_roots(state_root: Path) -> list[Path]:
+    """Return default quarantine dir plus all registered same-fs quarantine roots (N1/N3)."""
+    roots, _ = _list_quarantine_roots_checked(state_root)
+    return roots
+
+
+def _build_forbidden_root_forms(forbidden_roots: Sequence[Path]) -> list[Path]:
+    """Collect normalized lexical and resolved path forms for ``forbidden_roots`` (P8-6)."""
+    forms: list[Path] = []
+    seen: set[str] = set()
+    for froot in forbidden_roots:
+        if froot.is_absolute():
+            lex = _normalize_lexical_absolute_path(froot)
+            lkey = _path_dedup_key(lex)
+            if lkey not in seen:
+                seen.add(lkey)
+                forms.append(lex)
+        with contextlib.suppress(OSError, ValueError):
+            res = froot.resolve()
+            rkey = _path_dedup_key(res)
+            if rkey not in seen:
+                seen.add(rkey)
+                forms.append(res)
+    return forms
+
+
+def _is_path_inside_forbidden_roots(candidate: Path, forbidden_forms: Sequence[Path]) -> bool:
+    """Return True iff ``candidate`` (lexical or resolved) lies inside any ``forbidden_forms``."""
+    if not forbidden_forms:
+        return False
+    lex_cand = (
+        _normalize_lexical_absolute_path(candidate) if candidate.is_absolute() else candidate
+    )
+    for froot in forbidden_forms:
+        if _relative_parts_if_subpath(lex_cand, froot) is not None:
+            return True
+    try:
+        res_cand = candidate.resolve()
+    except (OSError, ValueError):
+        return True
+    return any(_relative_parts_if_subpath(res_cand, froot) is not None for froot in forbidden_forms)
+
+
+def _select_same_fs_quarantine_dir(
+    target_path: Path,
+    state_root: Path,
+    *,
+    exclude_dirs: set[Path] | None = None,
+    forbidden_roots: Sequence[Path] = (),
+    has_wildcard_root: bool = False,
+) -> Path | None:
+    """Select and prepare a verified private ``0o700`` quarantine dir on ``target_path``'s mount.
+
+    Candidate order (skipping ``exclude_dirs`` and any path equal to or nested inside
+    ``forbidden_roots`` or ``target_path.parent``):
+    1. ``state_root / "quarantine"`` (if on the same ``st_dev`` as ``target_path.parent``).
+    2. Fail closed (return ``None``) before ANY non-default selection if ``has_wildcard_root`` is
+       True or concrete ``forbidden_roots`` are unavailable (e.g. legacy lease state) (P9-3).
+    3. ``home / ".cache" / f"codex-py-placeholder-quarantine-{uid_tag}"`` (if home exists on the
+       same ``st_dev``, is writable, and lies strictly outside ``forbidden_roots``).
+    4. Strict ancestors of ``target_path.parent`` on the same ``st_dev`` that lie strictly outside
+       ``forbidden_roots`` (never ``target_path.parent`` or any writable workspace directory).
+
+    Mandatorily and durably registers any chosen non-default quarantine root in
+    ``state_root / "quarantine_roots.json"`` before returning; registration failure rejects the
+    candidate (N1/N3/P8-3/P8-6/P9-3).
+    """
+    try:
+        target_parent = target_path.parent
+        target_dev = os.stat(target_parent).st_dev
+    except OSError:
+        return None
+
+    excluded_keys: set[str] = set()
+    if exclude_dirs:
+        for ex in exclude_dirs:
+            excluded_keys.add(_path_dedup_key(ex))
+            with contextlib.suppress(OSError, ValueError):
+                excluded_keys.add(_path_dedup_key(ex.resolve()))
+
+    target_key = _path_dedup_key(target_path)
+    concrete_forbidden_forms = _build_forbidden_root_forms(forbidden_roots)
+    forbidden_forms = _build_forbidden_root_forms((*forbidden_roots, target_parent, target_path))
+
+    def _is_excluded(candidate: Path) -> bool:
+        if _path_dedup_key(candidate) in excluded_keys:
+            return True
+        if _path_dedup_key(candidate) == target_key:
+            return True
+        with contextlib.suppress(OSError, ValueError):
+            if _path_dedup_key(candidate.resolve()) in excluded_keys:
+                return True
+        return False
+
+    def _is_forbidden(candidate: Path) -> bool:
+        return _is_path_inside_forbidden_roots(candidate, forbidden_forms)
+
+    def _try_candidate(candidate: Path, *, register: bool) -> Path | None:
+        if _is_excluded(candidate) or _is_forbidden(candidate):
+            return None
+        existed_before = candidate.exists()
+        try:
+            prepared = _prepare_quarantine_dir(candidate)
+            st = os.lstat(prepared)
+        except OSError:
+            return None
+        if _is_forbidden(prepared) or st.st_dev != target_dev:
+            if not existed_before:
+                with contextlib.suppress(OSError):
+                    prepared.rmdir()
+            return None
+        if not os.access(prepared, os.W_OK | os.X_OK):
+            return None
+        if register:
+            try:
+                _register_quarantine_root(state_root, prepared)
+            except OSError as exc:
+                logger.warning(
+                    "Failed to durably register same-filesystem quarantine root %s in %s: %s",
+                    prepared,
+                    state_root,
+                    exc,
+                )
+                if not existed_before:
+                    with contextlib.suppress(OSError):
+                        prepared.rmdir()
+                return None
+        return prepared
+
+    uid_tag = _quarantine_uid_tag()
+
+    # 1. Default state_root/quarantine if on the same st_dev and outside forbidden_roots.
+    default_qdir = state_root / "quarantine"
+    if not _is_excluded(default_qdir) and not _is_forbidden(default_qdir):
+        state_dev: int | None = None
+        try:
+            state_root.mkdir(parents=True, exist_ok=True)
+            state_dev = os.stat(state_root).st_dev
+        except OSError:
+            state_dev = None
+        if state_dev == target_dev:
+            chosen = _try_candidate(default_qdir, register=False)
+            if chosen is not None:
+                return chosen
+
+    # P9-3: Never guess workspace boundaries from target.parent or $HOME when concrete writable
+    # roots are unknown (legacy/no-root state) or wildcard "*" writable access is active.
+    if has_wildcard_root or not concrete_forbidden_forms:
+        return None
+
+    # 2. User home cache directory if on the same st_dev, writable, and outside forbidden_roots.
+    home_dir = _resolve_home_dir()
+    if home_dir is not None:
+        resolved_home: Path | None = None
+        home_st: os.stat_result | None = None
+        try:
+            resolved_home = home_dir.resolve()
+            home_st = os.stat(resolved_home)
+        except (OSError, ValueError):
+            resolved_home = None
+            home_st = None
+        if (
+            resolved_home is not None
+            and home_st is not None
+            and stat.S_ISDIR(home_st.st_mode)
+            and home_st.st_dev == target_dev
+        ):
+            cache_dir = resolved_home / ".cache"
+            cache_ok = True
+            try:
+                cache_kind = _inspect_reparse_point(cache_dir)
+                if cache_kind == "reparse":
+                    cache_ok = False
+                elif cache_kind == "regular":
+                    cache_st = os.stat(cache_dir)
+                    if not stat.S_ISDIR(cache_st.st_mode) or cache_st.st_dev != target_dev:
+                        cache_ok = False
+            except (OSError, SandboxUnavailableError):
+                cache_ok = False
+            if cache_ok:
+                home_candidate = cache_dir / f"codex-py-placeholder-quarantine-{uid_tag}"
+                chosen = _try_candidate(home_candidate, register=True)
+                if chosen is not None:
+                    return chosen
+
+    # 3. Walk ONLY strict ancestors of target_path.parent on the same st_dev that lie strictly
+    #    outside forbidden_roots (never target_path.parent or inside writable workspace roots).
+    same_fs_strict_ancestors: list[Path] = []
+    cur = target_parent.parent
+    visited_anc: set[str] = {_path_dedup_key(target_parent)}
+    while True:
+        cur_key = _path_dedup_key(cur)
+        if cur_key in visited_anc:
+            break
+        visited_anc.add(cur_key)
+        try:
+            anc_st = os.stat(cur)
+        except OSError:
+            break
+        if anc_st.st_dev != target_dev:
+            break
+        same_fs_strict_ancestors.append(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+
+    qname = f".codex-py-quarantine-{uid_tag}"
+    for ancestor in same_fs_strict_ancestors:
+        if _is_forbidden(ancestor):
+            continue
+        chosen = _try_candidate(ancestor / qname, register=True)
+        if chosen is not None:
+            return chosen
+
+    return None
+
+
+def _write_quarantine_manifest(manifest_path: Path, payload: dict[str, object]) -> None:
+    """Durably and atomically write a staged quarantine manifest JSON file (N1/P8-8)."""
+    _atomic_write_json_durable(manifest_path, payload)
+
+
+def _load_quarantine_manifest_checked(
+    manifest_path: Path,
+) -> tuple[ManifestLoadStatus, dict[str, object] | None]:
+    """Load and validate a quarantine manifest, distinguishing transient read errors (P8-7)."""
+    try:
+        reparse_kind = _inspect_reparse_point(manifest_path)
+    except SandboxUnavailableError:
+        return ("error", None)
+    if reparse_kind == "missing":
+        return ("missing", None)
+    if reparse_kind == "reparse":
+        return ("invalid", None)
+
+    try:
+        st = os.lstat(manifest_path)
+    except (FileNotFoundError, NotADirectoryError):
+        return ("missing", None)
+    except OSError:
+        return ("error", None)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return ("invalid", None)
+
+    try:
+        raw_text = manifest_path.read_text(encoding="utf-8")
+    except (FileNotFoundError, NotADirectoryError):
+        return ("missing", None)
+    except (IsADirectoryError, UnicodeDecodeError):
+        return ("invalid", None)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return ("invalid", None)
+        return ("error", None)
+
+    try:
+        raw = json.loads(raw_text)
+    except ValueError:
+        return ("invalid", None)
+    if not isinstance(raw, dict):
+        return ("invalid", None)
+    orig_path = raw.get("original_path")
+    q_path = raw.get("quarantine_path")
+    raw_id = raw.get("identity")
+    if (
+        not isinstance(orig_path, str)
+        or not orig_path
+        or "\x00" in orig_path
+        or not isinstance(q_path, str)
+        or not q_path
+        or "\x00" in q_path
+        or not isinstance(raw_id, list)
+        or len(raw_id) != 2
+        or not all(
+            isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= _MAX_IDENTITY_INT
+            for v in raw_id
+        )
+    ):
+        return ("invalid", None)
+    if "phase" in raw:
+        raw_phase = raw["phase"]
+        if not isinstance(raw_phase, str) or raw_phase not in _VALID_QUARANTINE_PHASES:
+            return ("invalid", None)
+        phase = raw_phase
+    else:
+        phase = "verified_quarantined"
+    loaded: dict[str, object] = {
+        "phase": phase,
+        "original_path": orig_path,
+        "quarantine_path": q_path,
+        "identity": [int(raw_id[0]), int(raw_id[1])],
+    }
+    if "pid" in raw:
+        raw_pid = raw["pid"]
+        if not _is_valid_pid(raw_pid):
+            return ("invalid", None)
+        assert isinstance(raw_pid, int)
+        loaded["pid"] = raw_pid
+    for ts_key in ("created_at", "verified_at", "updated_at"):
+        if ts_key in raw:
+            parsed_ts = _parse_finite_timestamp(raw[ts_key])
+            if parsed_ts is None:
+                return ("invalid", None)
+            loaded[ts_key] = parsed_ts
+    if "error" in raw:
+        raw_err = raw["error"]
+        if not isinstance(raw_err, str) or not raw_err or "\x00" in raw_err:
+            return ("invalid", None)
+        loaded["error"] = raw_err
+    return ("ok", loaded)
+
+
+_VALID_DISPOSAL_KINDS: frozenset[str] = frozenset(
+    {
+        "pruned",
+        "disposed",
+        "cleaned_stale_pending",
+        "unused_claim",
+    }
+)
+_VALID_DISPOSAL_STATUSES: frozenset[str] = frozenset({"pending", "completing"})
+DisposalCompleteStatus = Literal[
+    "completed",
+    "completed_flush_error",
+    "already_completed",
+]
+
+
+def _validate_pending_disposal_entry(entry: object) -> dict[str, object] | None:
+    """Strictly validate a single durable pending-disposal tracking record (P13-1/P14-2)."""
+    if not isinstance(entry, dict):
+        return None
+    raw_orig = entry.get("original_path")
+    raw_qpath = entry.get("quarantine_path")
+    raw_mpath = entry.get("manifest_path")
+    raw_qdir = entry.get("quarantine_dir")
+    raw_kind = entry.get("kind")
+    raw_pid = entry.get("pid")
+    raw_dir_flush = entry.get("needs_dir_flush")
+    raw_state_flush = entry.get("needs_state_dir_flush")
+    if "status" in entry:
+        raw_status = entry["status"]
+        if not isinstance(raw_status, str) or raw_status not in _VALID_DISPOSAL_STATUSES:
+            return None
+        status = raw_status
+    else:
+        status = "pending"
+    if (
+        not isinstance(raw_orig, str)
+        or not isinstance(raw_qpath, str)
+        or not isinstance(raw_mpath, str)
+        or not isinstance(raw_qdir, str)
+        or not isinstance(raw_kind, str)
+        or raw_kind not in _VALID_DISPOSAL_KINDS
+        or not _is_valid_pid(raw_pid)
+        or not isinstance(raw_dir_flush, bool)
+        or not isinstance(raw_state_flush, bool)
+    ):
+        return None
+    orig_p = _is_clean_normalized_abs_path(raw_orig)
+    q_p = _is_clean_normalized_abs_path(raw_qpath)
+    m_p = _is_clean_normalized_abs_path(raw_mpath)
+    qdir_p = _is_clean_normalized_abs_path(raw_qdir)
+    if orig_p is None or q_p is None or m_p is None or qdir_p is None:
+        return None
+    if (
+        m_p.suffix != ".json"
+        or m_p.stem != q_p.name
+        or _path_dedup_key(m_p.parent) != _path_dedup_key(qdir_p)
+        or _path_dedup_key(q_p.parent) != _path_dedup_key(qdir_p)
+    ):
+        return None
+    assert isinstance(raw_pid, int)
+    return {
+        "original_path": str(orig_p),
+        "quarantine_path": str(q_p),
+        "manifest_path": str(m_p),
+        "quarantine_dir": str(qdir_p),
+        "kind": raw_kind,
+        "pid": raw_pid,
+        "needs_dir_flush": raw_dir_flush,
+        "needs_state_dir_flush": raw_state_flush,
+        "status": status,
+    }
+
+
+def _make_pending_disposal_record(
+    orig_path: Path,
+    qpath: Path,
+    manifest_path: Path,
+    *,
+    kind: str,
+    needs_dir_flush: bool = False,
+    needs_state_dir_flush: bool = False,
+    status: str = "pending",
+) -> dict[str, object]:
+    """Construct a normalized durable pending-disposal tracking record (P13-1/P14-2)."""
+    norm_orig = _normalize_lexical_absolute_path(orig_path)
+    norm_qpath = _normalize_lexical_absolute_path(qpath)
+    norm_mpath = _normalize_lexical_absolute_path(manifest_path)
+    norm_qdir = _normalize_lexical_absolute_path(manifest_path.parent)
+    return {
+        "original_path": str(norm_orig),
+        "quarantine_path": str(norm_qpath),
+        "manifest_path": str(norm_mpath),
+        "quarantine_dir": str(norm_qdir),
+        "kind": kind,
+        "pid": os.getpid(),
+        "needs_dir_flush": needs_dir_flush,
+        "needs_state_dir_flush": needs_state_dir_flush,
+        "status": status,
+    }
+
+
+def _load_pending_disposals_checked(
+    disposals_path: Path,
+) -> tuple[StateLoadStatus, list[dict[str, object]]]:
+    """Load and validate ``pending_disposals.state`` without swallowing corruption/errors."""
+    try:
+        reparse_kind = _inspect_reparse_point(disposals_path)
+    except SandboxUnavailableError:
+        return ("error", [])
+    if reparse_kind == "missing":
+        return ("missing", [])
+    if reparse_kind == "reparse":
+        return ("invalid", [])
+
+    try:
+        st = os.lstat(disposals_path)
+    except (FileNotFoundError, NotADirectoryError):
+        return ("missing", [])
+    except OSError:
+        return ("error", [])
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return ("invalid", [])
+
+    try:
+        raw_text = disposals_path.read_text(encoding="utf-8")
+    except (FileNotFoundError, NotADirectoryError):
+        return ("missing", [])
+    except (IsADirectoryError, UnicodeDecodeError):
+        return ("invalid", [])
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return ("invalid", [])
+        return ("error", [])
+
+    try:
+        raw = json.loads(raw_text)
+    except ValueError:
+        return ("invalid", [])
+    if not isinstance(raw, dict):
+        return ("invalid", [])
+    raw_items = raw.get("disposals")
+    if not isinstance(raw_items, list):
+        return ("invalid", [])
+
+    parsed: list[dict[str, object]] = []
+    seen_manifests: set[str] = set()
+    for item in raw_items:
+        valid = _validate_pending_disposal_entry(item)
+        if valid is None:
+            return ("invalid", [])
+        mkey = _path_dedup_key(Path(str(valid["manifest_path"])))
+        if mkey not in seen_manifests:
+            seen_manifests.add(mkey)
+            parsed.append(valid)
+    return ("ok", parsed)
+
+
+def _upsert_pending_disposal(
+    state_root: Path,
+    record: dict[str, object],
+    *,
+    update_only_if_present: bool = False,
+) -> bool:
+    """Durably upsert ``record`` in ``state_root / pending_disposals.state`` (P13-1/P14-1).
+
+    When ``update_only_if_present=True``, updates the entry only if it still exists (avoiding
+    resurrecting a record already completed by a concurrent worker) and returns whether an
+    existing entry was updated.
+    """
+    valid = _validate_pending_disposal_entry(record)
+    if valid is None:
+        raise OSError(errno.EINVAL, "Malformed pending disposal record")
+    state_root.mkdir(parents=True, exist_ok=True)
+    disposals_path = state_root / _PENDING_DISPOSALS_FILENAME
+    lock_path = state_root / _PENDING_DISPOSALS_LOCK_FILENAME
+    target_key = _path_dedup_key(Path(str(valid["manifest_path"])))
+    with _placeholder_lock(lock_path):
+        st_status, existing = _load_pending_disposals_checked(disposals_path)
+        if st_status == "invalid":
+            raise OSError(
+                errno.EIO,
+                f"Pending disposals state {disposals_path} is corrupted; refusing to overwrite",
+                str(disposals_path),
+            )
+        if st_status == "error":
+            raise OSError(
+                errno.EIO,
+                f"Failed to read pending disposals state {disposals_path}",
+                str(disposals_path),
+            )
+        updated: list[dict[str, object]] = []
+        replaced = False
+        for item in existing:
+            if _path_dedup_key(Path(str(item["manifest_path"]))) == target_key:
+                updated.append(valid)
+                replaced = True
+            else:
+                updated.append(item)
+        if not replaced:
+            if update_only_if_present:
+                return False
+            updated.append(valid)
+        _atomic_write_json_durable(disposals_path, {"disposals": updated})
+        return True
+
+
+def _remove_pending_disposal(state_root: Path, manifest_path: Path) -> bool:
+    """Atomically claim and remove the pending-disposal record for ``manifest_path`` (P14-1).
+
+    Returns ``True`` iff this caller actually removed an existing record (atomic completion
+    winner), or ``False`` if the record was already completed and removed by another worker.
+    """
+    disposals_path = state_root / _PENDING_DISPOSALS_FILENAME
+    lock_path = state_root / _PENDING_DISPOSALS_LOCK_FILENAME
+    target_key = _path_dedup_key(manifest_path)
+    with _placeholder_lock(lock_path):
+        st_status, existing = _load_pending_disposals_checked(disposals_path)
+        if st_status == "missing":
+            return False
+        if st_status == "invalid":
+            raise OSError(
+                errno.EIO,
+                f"Pending disposals state {disposals_path} is corrupted; refusing to overwrite",
+                str(disposals_path),
+            )
+        if st_status == "error":
+            raise OSError(
+                errno.EIO,
+                f"Failed to read pending disposals state {disposals_path}",
+                str(disposals_path),
+            )
+        remaining = [
+            item
+            for item in existing
+            if _path_dedup_key(Path(str(item["manifest_path"]))) != target_key
+        ]
+        if len(remaining) == len(existing):
+            return False
+        if remaining:
+            _atomic_write_json_durable(disposals_path, {"disposals": remaining})
+        else:
+            _atomic_write_json_durable(disposals_path, {"disposals": []})
+            with contextlib.suppress(FileNotFoundError):
+                disposals_path.unlink()
+            _fsync_directory_durable(state_root)
+        return True
+
+
+def _compact_empty_terminal_disposals_journal(state_root: Path) -> bool:
+    """Retry directory flush and unlink an empty terminal ``pending_disposals.state`` (P14-2).
+
+    Returns ``True`` iff cleanly removed or no longer empty/present; ``False`` on ``OSError``.
+    """
+    disposals_path = state_root / _PENDING_DISPOSALS_FILENAME
+    lock_path = state_root / _PENDING_DISPOSALS_LOCK_FILENAME
+    try:
+        with _placeholder_lock(lock_path):
+            st_status, existing = _load_pending_disposals_checked(disposals_path)
+            if st_status == "missing":
+                return True
+            if st_status in ("invalid", "error"):
+                return False
+            if existing:
+                return True
+            # Flush the prior empty-terminal replacement first, then unlink & flush removal.
+            _fsync_directory_durable(state_root)
+            with contextlib.suppress(FileNotFoundError):
+                disposals_path.unlink()
+            _fsync_directory_durable(state_root)
+            return True
     except OSError as exc:
         logger.warning(
-            "Failed to remove temporary read-only placeholder directory %s: %s",
+            "Failed to flush/remove empty terminal pending disposals journal %s: %s",
+            disposals_path,
+            exc,
+        )
+        return False
+
+
+def _complete_pending_disposal(
+    state_root: Path,
+    manifest_path: Path,
+) -> DisposalCompleteStatus:
+    """Execute the 3-step durable terminal completion protocol for ``manifest_path`` (P14-2).
+
+    Step 1 (durable terminal commit): atomically mark record ``status="completing"`` and flush
+    ``state_root``. Pre-replace or post-replace flush failure raises ``OSError`` while the record
+    remains on disk (``pending`` or ``completing``) so the next retry finishes and claims the
+    single completion counter.
+    Step 2 (durable compaction): atomically rewrite ``pending_disposals.state`` to
+    ``{"disposals": remaining}`` (even when ``remaining == []``) and flush ``state_root``. If
+    the post-replace flush fails, returns ``"completed_flush_error"`` (completion is committed
+    and awarded once, error is surfaced, and empty terminal ``{"disposals": []}`` or remaining
+    records stay on disk for the next run to flush).
+    Step 3 (empty terminal unlink): only after ``{"disposals": []}`` is durably flushed in Step 2,
+    unlink ``pending_disposals.state`` and flush ``state_root``; a post-unlink flush error
+    returns ``"completed_flush_error"`` while crash resurrection can only restore empty
+    ``{"disposals": []}`` (zero resurrected disposal records).
+    """
+    disposals_path = state_root / _PENDING_DISPOSALS_FILENAME
+    lock_path = state_root / _PENDING_DISPOSALS_LOCK_FILENAME
+    target_key = _path_dedup_key(manifest_path)
+    with _placeholder_lock(lock_path):
+        st_status, existing = _load_pending_disposals_checked(disposals_path)
+        if st_status == "missing":
+            return "already_completed"
+        if st_status == "invalid":
+            raise OSError(
+                errno.EIO,
+                f"Pending disposals state {disposals_path} is corrupted; refusing to overwrite",
+                str(disposals_path),
+            )
+        if st_status == "error":
+            raise OSError(
+                errno.EIO,
+                f"Failed to read pending disposals state {disposals_path}",
+                str(disposals_path),
+            )
+
+        target_idx: int | None = None
+        for idx, item in enumerate(existing):
+            if _path_dedup_key(Path(str(item["manifest_path"]))) == target_key:
+                target_idx = idx
+                break
+        if target_idx is None:
+            return "already_completed"
+
+        # Step 1: Durable terminal mark ("completing") + parent dir flush.
+        if existing[target_idx].get("status") != "completing":
+            marked = [dict(item) for item in existing]
+            marked[target_idx]["status"] = "completing"
+            _atomic_replace_json_no_dir_fsync(disposals_path, {"disposals": marked})
+        _fsync_directory_durable(state_root)
+
+        # Step 2: Durable compaction to remaining records (or explicit empty terminal journal).
+        remaining = [item for idx, item in enumerate(existing) if idx != target_idx]
+        _atomic_replace_json_no_dir_fsync(disposals_path, {"disposals": remaining})
+        try:
+            _fsync_directory_durable(state_root)
+        except OSError as exc:
+            logger.warning(
+                "Pending disposal %s compacted out of %s, but post-replace directory flush "
+                "failed (terminal journal retained for flush retry): %s",
+                manifest_path,
+                disposals_path,
+                exc,
+            )
+            return "completed_flush_error"
+
+        # Step 3: Only after empty terminal {"disposals": []} is durably flushed, unlink it.
+        if not remaining:
+            with contextlib.suppress(FileNotFoundError):
+                disposals_path.unlink()
+            try:
+                _fsync_directory_durable(state_root)
+            except OSError as exc:
+                logger.warning(
+                    "Empty terminal pending disposals journal %s unlinked after durable commit, "
+                    "but post-unlink directory flush failed: %s",
+                    disposals_path,
+                    exc,
+                )
+                return "completed_flush_error"
+        return "completed"
+
+
+def _remove_quarantine_manifest_checked(
+    manifest_path: Path,
+    *,
+    entry_removed: bool = False,
+) -> ManifestRemoveStatus:
+    """Unlink ``manifest_path`` and durably flush its parent dir (P11-2/P12-3/P13-2).
+
+    Returns:
+    - ``"removed"``: manifest unlinked (or already ``FileNotFoundError``) AND parent directory
+      ``_fsync_directory_durable()`` succeeded.
+    - ``"unlink_error"``: ``unlink()`` raised a non-``ENOENT`` ``OSError``; manifest remains on
+      disk, so callers must increment ``errors``, suppress clean counters, and retain
+      ``pending_claim`` for the next run to rediscover.
+    - ``"fsync_error"``: manifest is confirmed absent from the directory (unlinked or already
+      ``FileNotFoundError``), but ``_fsync_directory_durable()`` failed; callers must increment
+      ``errors``, suppress clean counters, reconcile ``pending_claim`` out of lease state, and
+      retain durable pending-disposal tracking so the next retry completes the directory flush.
+    """
+    try:
+        manifest_path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        if entry_removed:
+            logger.warning(
+                "Partial quarantine cleanup: entry was removed, but failed to unlink manifest %s "
+                "(retaining manifest and pending_claim for next run): %s",
+                manifest_path,
+                exc,
+            )
+        else:
+            logger.warning("Failed to unlink quarantine manifest %s: %s", manifest_path, exc)
+        return "unlink_error"
+    try:
+        _fsync_directory_durable(manifest_path.parent)
+    except OSError as exc:
+        logger.warning(
+            "Manifest %s is absent/unlinked, but failed to durably flush parent directory "
+            "(reconciling pending_claim and retaining retry flush tracking): %s",
+            manifest_path,
+            exc,
+        )
+        return "fsync_error"
+    return "removed"
+
+
+def _load_quarantine_manifest(manifest_path: Path) -> dict[str, object] | None:
+    """Load and validate a quarantine manifest JSON file, returning None unless valid (N1)."""
+    status, loaded = _load_quarantine_manifest_checked(manifest_path)
+    return loaded if status == "ok" else None
+
+
+def _sync_failed_pending_claim(
+    state: dict[str, object] | None,
+    *,
+    state_root: Path | None = None,
+    suppress_missing_manifest_graveyard: bool = False,
+) -> None:
+    """Reconcile ``pending_claim`` in ``state`` without phantom graveyards (P8-1/P14-1)."""
+    if state is None:
+        return
+    raw_pc = state.get("pending_claim")
+    if not isinstance(raw_pc, dict):
+        return
+    qpath_str = raw_pc.get("quarantine_path")
+    mpath_str = raw_pc.get("manifest_path")
+    if (
+        not isinstance(qpath_str, str)
+        or not qpath_str
+        or not isinstance(mpath_str, str)
+        or not mpath_str
+    ):
+        return
+
+    load_status, manifest = _load_quarantine_manifest_checked(Path(mpath_str))
+    if load_status in ("error", "invalid"):
+        # Transient read error or unreadable/corrupt manifest: preserve pending_claim & state.
+        return
+    if load_status == "missing":
+        # P14-1: Check pending_disposals.state FIRST! When the journal is corrupt/unreadable,
+        # holds a matching active disposal record, or is an unflushed empty terminal journal,
+        # preserve pending_claim untouched so transient faults NEVER create phantom graveyards.
+        if state_root is not None:
+            disp_status, disposals = _load_pending_disposals_checked(
+                state_root / _PENDING_DISPOSALS_FILENAME
+            )
+            if disp_status in ("invalid", "error"):
+                return
+            if disp_status == "ok":
+                if not disposals:
+                    return
+                mkey = _path_dedup_key(Path(mpath_str))
+                if any(
+                    _path_dedup_key(Path(str(d["manifest_path"]))) == mkey for d in disposals
+                ):
+                    return
+
+        # Belt-and-suspenders (P8-1): only treat missing manifest as pre-claim cleanup if
+        # orig_path still exists at its original workspace path with matching identity.
+        raw_orig = state.get("path")
+        if isinstance(raw_orig, str) and raw_orig:
+            orig_status, orig_id = _query_dir_identity_checked(Path(raw_orig))
+            if orig_status == "ok" and orig_id == state.get("identity"):
+                state.pop("pending_claim", None)
+                return
+            if orig_status == "error":
+                return
+
+        if suppress_missing_manifest_graveyard:
+            # Recovery encountered errors during this sweep; suppress legacy missing-manifest
+            # graveyard heuristic until recovery converges cleanly (P14-1).
+            return
+
+        # Inspection errors on quarantine_path MUST fail closed without mutating metadata.
+        try:
+            _inspect_reparse_point(Path(qpath_str))
+        except SandboxUnavailableError:
+            return
+        _record_rollback_failure(state, Path(qpath_str))
+        state.pop("pending_claim", None)
+        return
+
+    assert manifest is not None
+    phase = manifest.get("phase")
+    if phase in ("rollback_failed", "disappeared_after_claim"):
+        _record_rollback_failure(state, Path(qpath_str))
+        state.pop("pending_claim", None)
+    elif phase == "verified_quarantined":
+        state.pop("pending_claim", None)
+    # When phase == "pending_claim" (live PID or unrecovered), keep pending_claim in state.
+
+
+def _reconcile_disposed_pending_claim_locked(
+    state_path: Path,
+    manifest_path: Path,
+    *,
+    in_memory_state: dict[str, object] | None = None,
+) -> tuple[bool, bool]:
+    """Reconcile matching ``pending_claim`` on disk under ``state_path``'s lock (P13-1/P14-2).
+
+    Returns ``(reconciled_ok, wrote_disk)``. Always reads ``state_path`` from disk rather than
+    relying solely on ``in_memory_state``, fails closed on read/parse/save errors, and keeps
+    ``in_memory_state`` synchronized with confirmed on-disk state.
+    """
+    st_status, disk_state = _load_single_placeholder_state_checked(state_path)
+    if st_status == "missing":
+        if in_memory_state is not None:
+            in_memory_state.pop("pending_claim", None)
+        return (True, False)
+    if st_status in ("invalid", "error") or disk_state is None:
+        logger.warning(
+            "Cannot clear disposed pending_claim in %s (%s lease state)",
+            state_path,
+            st_status,
+        )
+        return (False, False)
+
+    manifest_key = _path_dedup_key(manifest_path)
+    raw_pc = disk_state.get("pending_claim")
+    if (
+        isinstance(raw_pc, dict)
+        and isinstance(raw_pc.get("manifest_path"), str)
+        and _path_dedup_key(Path(str(raw_pc["manifest_path"]))) == manifest_key
+    ):
+        if in_memory_state is not None:
+            in_memory_state["pending_claim"] = raw_pc
+        updated_state = {k: v for k, v in disk_state.items() if k != "pending_claim"}
+        try:
+            _save_single_placeholder_state(
+                state_path,
+                updated_state,
+                allow_empty_leases=True,
+            )
+        except OSError as exc:
+            logger.warning(
+                "Failed to clear disposed pending_claim in %s for %s: %s",
+                state_path,
+                manifest_path,
+                exc,
+            )
+            post_status, post_disk = _load_single_placeholder_state_checked(state_path)
+            if (
+                in_memory_state is not None
+                and post_status == "ok"
+                and post_disk is not None
+                and "pending_claim" not in post_disk
+            ):
+                in_memory_state.pop("pending_claim", None)
+            return (False, False)
+        if in_memory_state is not None:
+            in_memory_state.pop("pending_claim", None)
+        return (True, True)
+
+    if in_memory_state is not None and "pending_claim" in in_memory_state:
+        mem_pc = in_memory_state.get("pending_claim")
+        if (
+            isinstance(mem_pc, dict)
+            and isinstance(mem_pc.get("manifest_path"), str)
+            and _path_dedup_key(Path(str(mem_pc["manifest_path"]))) == manifest_key
+        ):
+            in_memory_state.pop("pending_claim", None)
+    return (True, False)
+
+
+def _clear_disposed_pending_claim(
+    state_root: Path,
+    orig_path: Path,
+    manifest_path: Path,
+    *,
+    flush_state_dir_if_absent: bool = False,
+) -> bool:
+    """Clear matching ``pending_claim`` from ``orig_path``'s lease state after confirmed unlink."""
+    candidate_paths: list[Path] = [orig_path]
+    with contextlib.suppress(OSError, ValueError):
+        resolved_orig = orig_path.resolve()
+        if _path_dedup_key(resolved_orig) != _path_dedup_key(orig_path):
+            candidate_paths.append(resolved_orig)
+
+    ok = True
+    wrote_any = False
+    for cand in candidate_paths:
+        lock_path, state_path = _placeholder_state_files(state_root, cand)
+        try:
+            pre_kind = _inspect_reparse_point(state_path)
+        except SandboxUnavailableError as exc:
+            logger.warning("Failed to inspect placeholder lease state %s: %s", state_path, exc)
+            ok = False
+            continue
+        if pre_kind == "missing":
+            continue
+        if pre_kind == "reparse":
+            logger.warning("Refusing symlink/reparse placeholder lease state %s", state_path)
+            ok = False
+            continue
+        try:
+            with _placeholder_lock(lock_path):
+                rec_ok, wrote_disk = _reconcile_disposed_pending_claim_locked(
+                    state_path,
+                    manifest_path,
+                )
+                if not rec_ok:
+                    ok = False
+                elif wrote_disk:
+                    wrote_any = True
+        except OSError as exc:
+            logger.warning(
+                "Failed to lock placeholder lease state %s for %s: %s",
+                state_path,
+                manifest_path,
+                exc,
+            )
+            ok = False
+    if ok and flush_state_dir_if_absent and not wrote_any and state_root.is_dir():
+        try:
+            _fsync_directory_durable(state_root)
+        except OSError as exc:
+            logger.warning(
+                "Failed to durably flush state directory %s after pending_claim reconciliation: %s",
+                state_root,
+                exc,
+            )
+            ok = False
+    return ok
+
+
+def _collect_retryable_pending_disposals_locked(
+    effective_state_root: Path,
+    report: dict[str, int],
+    disposals_to_finalize: list[tuple[dict[str, object], ManifestRemoveStatus, bool]],
+) -> None:
+    """Reconcile durable ``pending_disposals.state`` entries under recovery lock (P13-1)."""
+    disposals_path = effective_state_root / _PENDING_DISPOSALS_FILENAME
+    disp_status, saved_disposals = _load_pending_disposals_checked(disposals_path)
+    if disp_status in ("invalid", "error"):
+        logger.warning(
+            "Pending disposals state %s is %s; preserving without overwrite",
+            disposals_path,
+            disp_status,
+        )
+        report["errors"] += 1
+        return
+    if disp_status != "ok":
+        return
+
+    if not saved_disposals:
+        # Empty terminal journal {"disposals": []} left behind after a Step-2 post-replace
+        # flush failure or Step-3 crash resurrection: retry parent flush and unlink cleanly.
+        if not _compact_empty_terminal_disposals_journal(effective_state_root):
+            report["errors"] += 1
+        return
+
+    for rec_entry in saved_disposals:
+        owner_pid = rec_entry["pid"]
+        assert isinstance(owner_pid, int)
+        if owner_pid != os.getpid() and _is_pid_alive(owner_pid):
+            continue
+        m_path = Path(str(rec_entry["manifest_path"]))
+        q_path = Path(str(rec_entry["quarantine_path"]))
+        q_dir = Path(str(rec_entry["quarantine_dir"]))
+        try:
+            m_kind = _inspect_reparse_point(m_path)
+        except SandboxUnavailableError:
+            report["errors"] += 1
+            continue
+        if m_kind in ("regular", "reparse"):
+            # Manifest still exists (e.g. crashed before unlink): drop stale pre-unlink intent
+            # so normal manifest scanning processes it cleanly.
+            with contextlib.suppress(OSError):
+                _remove_pending_disposal(effective_state_root, m_path)
+            continue
+        try:
+            q_kind = _inspect_reparse_point(q_path)
+        except SandboxUnavailableError:
+            report["errors"] += 1
+            continue
+        if q_kind != "missing":
+            logger.warning(
+                "Pending disposal %s still observes quarantine entry state %r; preserving",
+                m_path,
+                q_kind,
+            )
+            report["errors"] += 1
+            continue
+        retry_rm_status: ManifestRemoveStatus = "removed"
+        if rec_entry.get("status") != "completing" or bool(rec_entry.get("needs_dir_flush", False)):
+            try:
+                _fsync_directory_durable(q_dir)
+            except OSError as exc:
+                logger.warning(
+                    "Retry directory flush failed for pending disposal %s in %s: %s",
+                    m_path,
+                    q_dir,
+                    exc,
+                )
+                retry_rm_status = "fsync_error"
+        disposals_to_finalize.append((dict(rec_entry), retry_rm_status, True))
+
+
+def _begin_manifest_disposal_locked(
+    effective_state_root: Path,
+    orig_path: Path,
+    qpath: Path,
+    manifest_path: Path,
+    *,
+    kind: str,
+    entry_removed: bool,
+    report: dict[str, int],
+    disposals_to_finalize: list[tuple[dict[str, object], ManifestRemoveStatus, bool]],
+) -> None:
+    """Persist durable disposal intent, unlink manifest, and queue post-lock finalization."""
+    disposal_record = _make_pending_disposal_record(
+        orig_path,
+        qpath,
+        manifest_path,
+        kind=kind,
+    )
+    try:
+        _upsert_pending_disposal(effective_state_root, disposal_record)
+    except OSError as exc:
+        logger.warning(
+            "Failed to record pending disposal for %s (retaining manifest): %s",
+            manifest_path,
+            exc,
+        )
+        report["errors"] += 1
+        return
+
+    rm_status = _remove_quarantine_manifest_checked(
+        manifest_path,
+        entry_removed=entry_removed,
+    )
+    if rm_status == "unlink_error":
+        with contextlib.suppress(OSError):
+            _remove_pending_disposal(effective_state_root, manifest_path)
+        report["errors"] += 1
+        return
+    if rm_status == "fsync_error":
+        disposal_record["needs_dir_flush"] = True
+        with contextlib.suppress(OSError):
+            _upsert_pending_disposal(effective_state_root, disposal_record)
+    disposals_to_finalize.append((disposal_record, rm_status, False))
+
+
+def _finalize_pending_disposals(
+    effective_state_root: Path,
+    disposals_to_finalize: list[tuple[dict[str, object], ManifestRemoveStatus, bool]],
+    report: dict[str, int],
+    *,
+    mode: Literal["recover", "prune"],
+) -> None:
+    """Clear ``pending_claim``, clear completed disposal tracking, and update counters (P13-1)."""
+    for disp_entry, rm_status, is_retry in disposals_to_finalize:
+        orig_p = Path(str(disp_entry["original_path"]))
+        man_p = Path(str(disp_entry["manifest_path"]))
+        kind = str(disp_entry["kind"])
+        need_state_flush = bool(disp_entry.get("needs_state_dir_flush", False)) or is_retry
+        state_ok = _clear_disposed_pending_claim(
+            effective_state_root,
+            orig_p,
+            man_p,
+            flush_state_dir_if_absent=need_state_flush,
+        )
+        if rm_status == "removed" and state_ok:
+            try:
+                complete_status = _complete_pending_disposal(effective_state_root, man_p)
+            except OSError as exc:
+                logger.warning(
+                    "Failed to durably commit completion for pending disposal %s: %s",
+                    man_p,
+                    exc,
+                )
+                report["errors"] += 1
+                continue
+            if complete_status == "already_completed":
+                # Another concurrent recovery/pruning worker already claimed and completed this
+                # disposal record; do not double-count scanned or clean completion counters (P14-1).
+                continue
+            if complete_status == "completed_flush_error":
+                # Record was durably marked "completing" and compacted out (terminal empty journal
+                # or remaining records retained on disk for flush retry), but the trailing dir flush
+                # failed: award the committed completion once AND surface the flush error (P14-2).
+                report["errors"] += 1
+            if mode == "prune" and kind == "pruned":
+                if is_retry:
+                    report["scanned"] += 1
+                report["pruned"] += 1
+            elif mode == "recover" and kind == "disposed":
+                if is_retry:
+                    report["scanned"] += 1
+                report["disposed"] += 1
+            elif mode == "recover" and kind in ("cleaned_stale_pending", "unused_claim"):
+                if is_retry:
+                    report["scanned"] += 1
+                report["cleaned_stale_pending"] += 1
+        else:
+            disp_entry["needs_dir_flush"] = rm_status == "fsync_error"
+            disp_entry["needs_state_dir_flush"] = not state_ok
+            with contextlib.suppress(OSError):
+                _upsert_pending_disposal(
+                    effective_state_root,
+                    disp_entry,
+                    update_only_if_present=is_retry,
+                )
+            if rm_status == "fsync_error":
+                report["errors"] += 1
+            if not state_ok:
+                report["errors"] += 1
+
+
+def _sync_retained_failed_claim_in_state(
+    state_root: Path,
+    orig_path: Path,
+    qpath: Path,
+    manifest_path: Path,
+    expected_id: list[int],
+) -> None:
+    """Record ``qpath`` in ``quarantined_graveyards`` and clear ``pending_claim`` on recovery."""
+    candidate_paths: list[Path] = [orig_path]
+    with contextlib.suppress(OSError, ValueError):
+        resolved_orig = orig_path.resolve()
+        if _path_dedup_key(resolved_orig) != _path_dedup_key(orig_path):
+            candidate_paths.append(resolved_orig)
+
+    manifest_key = _path_dedup_key(manifest_path)
+    for cand in candidate_paths:
+        lock_path, state_path = _placeholder_state_files(state_root, cand)
+        if not state_path.is_file():
+            continue
+        with contextlib.suppress(OSError), _placeholder_lock(lock_path):
+            state = _load_single_placeholder_state(state_path)
+            if state is None or state.get("managed") is not True:
+                continue
+            raw_pc = state.get("pending_claim")
+            pc_matches = False
+            if isinstance(raw_pc, dict):
+                pc_mpath = raw_pc.get("manifest_path")
+                if isinstance(pc_mpath, str) and _path_dedup_key(Path(pc_mpath)) == manifest_key:
+                    pc_matches = True
+            if pc_matches or state.get("identity") == expected_id:
+                _record_rollback_failure(state, qpath)
+                if pc_matches:
+                    state.pop("pending_claim", None)
+                _save_single_placeholder_state(state_path, state, allow_empty_leases=True)
+
+
+def _try_remove_managed_placeholder_posix_claim(
+    path: Path,
+    expected_identity: list[int],
+    *,
+    state: dict[str, object] | None = None,
+    state_root: Path | None = None,
+    state_path: Path | None = None,
+    quarantine_dir: Path | None = None,
+    forbidden_roots: Sequence[Path] = (),
+    has_wildcard_root: bool = False,
+    _after_precheck_hook: Callable[[Path], None] | None = None,
+    _after_write_ahead_hook: Callable[[Path, Path], None] | None = None,
+    _after_claim_hook: Callable[[Path, Path], None] | None = None,
+    _after_postclaim_hook: Callable[[Path], None] | None = None,
+    _after_manifest_verified_hook: Callable[[Path, Path], None] | None = None,
+) -> PlaceholderRemoveStatus:
+    """Atomic no-replace claim-and-quarantine placeholder removal without rmdir (V2/N1-N4/P8/P9)."""
+    if not path.name or path == path.parent:
+        return "replaced"
+
+    # 1. Pre-check symlink/reparse status, directory identity, and emptiness using structured
+    #    identity classification so transient inspection errors never become "replaced" (N4).
+    precheck_status, precheck_identity = _query_dir_identity_checked(path)
+    if precheck_status == "missing":
+        return "not_found"
+    if precheck_status == "error":
+        logger.warning(
+            "Failed to inspect temporary read-only placeholder directory %s",
+            path,
+        )
+        return "error"
+    if precheck_status == "not_dir_or_reparse" or precheck_identity != expected_identity:
+        return "replaced"
+
+    try:
+        with os.scandir(path) as entries:
+            if any(True for _ in entries):
+                return "not_empty"
+    except FileNotFoundError:
+        return "not_found"
+    except NotADirectoryError:
+        return "replaced"
+    except OSError as exc:
+        logger.warning(
+            "Failed to scan temporary read-only placeholder directory %s: %s",
             path,
             exc,
         )
+        return "error"
+
+    # 2. Optional deterministic fault-injection hook right after pre-check and before claim.
+    if _after_precheck_hook is not None:
+        _after_precheck_hook(path)
+
+    effective_forbidden_roots: tuple[Path, ...] = (
+        *forbidden_roots,
+        *_extract_state_forbidden_roots(state),
+    )
+    effective_wildcard = bool(has_wildcard_root or _extract_state_wildcard_writable(state))
+    forbidden_forms = _build_forbidden_root_forms(effective_forbidden_roots)
+
+    # 3. Resolve state root and initial private 0o700 quarantine directory strictly outside
+    #    forbidden_roots (with automatic same-filesystem EXDEV fallback below) (N3/P8-3/P8-6/P9-3).
+    try:
+        if state_root is not None:
+            effective_state_root = state_root
+        elif quarantine_dir is not None:
+            effective_state_root = quarantine_dir.parent
+        else:
+            effective_state_root = _resolve_placeholder_state_root()
+
+        if quarantine_dir is not None and not _is_path_inside_forbidden_roots(
+            quarantine_dir, forbidden_forms
+        ):
+            effective_quarantine_dir = _prepare_quarantine_dir(quarantine_dir)
+        else:
+            init_excluded = {quarantine_dir} if quarantine_dir is not None else None
+            selected_qdir = _select_same_fs_quarantine_dir(
+                path,
+                effective_state_root,
+                exclude_dirs=init_excluded,
+                forbidden_roots=effective_forbidden_roots,
+                has_wildcard_root=effective_wildcard,
+            )
+            if selected_qdir is None:
+                logger.warning(
+                    "No writable same-filesystem quarantine directory found for placeholder %s",
+                    path,
+                )
+                return "error"
+            effective_quarantine_dir = selected_qdir
+    except (OSError, SandboxUnavailableError) as exc:
+        logger.warning(
+            "Failed to prepare quarantine directory for placeholder %s: %s",
+            path,
+            exc,
+        )
+        return "error"
+
+    use_dir_fd = (
+        os.name != "nt"
+        and os.open in os.supports_dir_fd
+        and os.lstat in os.supports_dir_fd
+    )
+    parent_fd: int | None = None
+    quarantine_fd: int | None = None
+    entry_name = ""
+    quarantine_entry = effective_quarantine_dir
+    manifest_path = effective_quarantine_dir / "pending.json"
+    claim_created_at = 0.0
+    wrote_manifest = False
+    attempted_state_pending_claim = False
+    wrote_state_pending_claim = False
+
+    def _clear_unused_pending_claim() -> ManifestRemoveStatus:
+        if (
+            not wrote_manifest
+            and not attempted_state_pending_claim
+            and not wrote_state_pending_claim
+        ):
+            return "removed"
+        disp_rec = _make_pending_disposal_record(
+            path,
+            quarantine_entry,
+            manifest_path,
+            kind="unused_claim",
+        )
+        try:
+            _upsert_pending_disposal(effective_state_root, disp_rec)
+        except OSError as exc:
+            logger.warning(
+                "Failed to record pending disposal for unused claim %s (retaining manifest): %s",
+                manifest_path,
+                exc,
+            )
+            return "unlink_error"
+
+        rm_status = _remove_quarantine_manifest_checked(manifest_path)
+        if rm_status == "unlink_error":
+            with contextlib.suppress(OSError):
+                _remove_pending_disposal(effective_state_root, manifest_path)
+            return "unlink_error"
+
+        # P14-2: After any attempted write to state_path, ALWAYS reconcile pending_claim directly
+        # against disk (never rely solely on whether caller-owned in-memory `state` has the key).
+        # If checked readback or save fails, fail closed and keep `pending_disposals.state`.
+        state_ok = True
+        need_state_reconcile = (
+            attempted_state_pending_claim
+            or wrote_state_pending_claim
+            or (state is not None and "pending_claim" in state)
+        )
+        if need_state_reconcile:
+            if state_path is not None:
+                state_ok, _wrote_disk = _reconcile_disposed_pending_claim_locked(
+                    state_path,
+                    manifest_path,
+                    in_memory_state=state,
+                )
+            elif state is not None:
+                state.pop("pending_claim", None)
+
+        if rm_status == "removed" and state_ok:
+            try:
+                complete_status = _complete_pending_disposal(effective_state_root, manifest_path)
+            except OSError as exc:
+                logger.warning(
+                    "Failed to durably complete unused-claim disposal record %s: %s",
+                    manifest_path,
+                    exc,
+                )
+                return "fsync_error"
+            if complete_status == "completed_flush_error":
+                return "fsync_error"
+            return "removed"
+
+        disp_rec["needs_dir_flush"] = rm_status == "fsync_error"
+        disp_rec["needs_state_dir_flush"] = not state_ok
+        with contextlib.suppress(OSError):
+            _upsert_pending_disposal(effective_state_root, disp_rec)
+        return "fsync_error"
+
+    def _persist_state_after_postclaim_failure() -> None:
+        _record_rollback_failure(state, quarantine_entry)
+        if state is not None:
+            state.pop("pending_claim", None)
+            if state_path is not None:
+                with contextlib.suppress(OSError):
+                    _save_single_placeholder_state(state_path, state, allow_empty_leases=True)
+
+    def _record_postclaim_disappearance() -> PlaceholderRemoveStatus:
+        """Handle post-claim disappearance durably without returning 'not_found' (N2)."""
+        _persist_state_after_postclaim_failure()
+        disappeared_payload: dict[str, object] = {
+            "phase": "disappeared_after_claim",
+            "original_path": str(path),
+            "quarantine_path": str(quarantine_entry),
+            "identity": list(expected_identity),
+            "pid": os.getpid(),
+            "created_at": claim_created_at,
+            "updated_at": time.time(),
+        }
+        with contextlib.suppress(OSError):
+            _write_quarantine_manifest(manifest_path, disappeared_payload)
+        logger.warning(
+            "Claimed placeholder directory %s disappeared from quarantine path %s "
+            "before verification completed; preserving durable tracking state",
+            path,
+            quarantine_entry,
+        )
+        return "rollback_failed"
+
+    def _record_postclaim_mismatch(
+        detail: str = "post-claim identity or type mismatch",
+    ) -> PlaceholderRemoveStatus:
+        """Retain claimed entry in quarantine without mutable-name rollback (P8-2/P9-1)."""
+        _persist_state_after_postclaim_failure()
+        mismatch_payload: dict[str, object] = {
+            "phase": "rollback_failed",
+            "original_path": str(path),
+            "quarantine_path": str(quarantine_entry),
+            "identity": list(expected_identity),
+            "pid": os.getpid(),
+            "created_at": claim_created_at,
+            "updated_at": time.time(),
+            "error": detail,
+        }
+        with contextlib.suppress(OSError):
+            _write_quarantine_manifest(manifest_path, mismatch_payload)
+        logger.warning(
+            "Refusing automatic rollback of quarantine entry %s to %s (%s); "
+            "retaining in quarantine with durable tracking",
+            quarantine_entry,
+            path,
+            detail,
+        )
+        return "rollback_failed"
+
+    def _record_postclaim_nonempty() -> PlaceholderRemoveStatus:
+        """Retain post-claim non-empty entry without mutable-name rollback (P9-1)."""
+        return _record_postclaim_mismatch(
+            "post-claim directory non-empty; retained in quarantine "
+            "without automatic mutable-name rollback"
+        )
+
+    def _record_postclaim_inspection_error(exc: BaseException | str) -> PlaceholderRemoveStatus:
+        """Refuse rollback on post-claim inspection error; retain tracking (P8-2/P9-1)."""
+        _persist_state_after_postclaim_failure()
+        err_payload: dict[str, object] = {
+            "phase": "rollback_failed",
+            "original_path": str(path),
+            "quarantine_path": str(quarantine_entry),
+            "identity": list(expected_identity),
+            "pid": os.getpid(),
+            "created_at": claim_created_at,
+            "updated_at": time.time(),
+            "error": f"post-claim inspection error: {exc}",
+        }
+        with contextlib.suppress(OSError):
+            _write_quarantine_manifest(manifest_path, err_payload)
+        logger.warning(
+            "Failed to inspect claimed placeholder directory %s at %s (%s); "
+            "retaining in quarantine and preserving durable tracking",
+            path,
+            quarantine_entry,
+            exc,
+        )
+        return "rollback_failed"
+
+    try:
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        qdir_flags = dir_flags | getattr(os, "O_NOFOLLOW", 0)
+        if use_dir_fd:
+            try:
+                parent_fd = os.open(str(path.parent), dir_flags)
+            except FileNotFoundError:
+                return "not_found"
+            except OSError as exc:
+                logger.warning(
+                    "Failed to open parent directory for placeholder %s: %s",
+                    path,
+                    exc,
+                )
+                return "error"
+
+        # 4. Mandatory durable root registration + write-ahead claim intent BEFORE
+        #    _rename_noreplace, with automatic same-fs EXDEV fallback (N1/N3/P8-3/P8-6/P9-3).
+        excluded_qdirs: set[Path] = set()
+        claimed = False
+        for _attempt in range(3):
+            if state_root is not None or quarantine_dir is None or _attempt > 0:
+                try:
+                    _register_quarantine_root(effective_state_root, effective_quarantine_dir)
+                except OSError as exc:
+                    logger.warning(
+                        "Failed to durably register quarantine root %s in %s for %s: %s",
+                        effective_quarantine_dir,
+                        effective_state_root,
+                        path,
+                        exc,
+                    )
+                    return "error"
+
+            entry_name = f"reap-{os.getpid()}-{uuid4().hex}"
+            quarantine_entry = effective_quarantine_dir / entry_name
+            manifest_path = effective_quarantine_dir / f"{entry_name}.json"
+            claim_created_at = time.time()
+
+            pending_payload: dict[str, object] = {
+                "phase": "pending_claim",
+                "original_path": str(path),
+                "quarantine_path": str(quarantine_entry),
+                "identity": list(expected_identity),
+                "pid": os.getpid(),
+                "created_at": claim_created_at,
+            }
+            wrote_manifest = False
+            attempted_state_pending_claim = False
+            wrote_state_pending_claim = False
+            try:
+                _write_quarantine_manifest(manifest_path, pending_payload)
+                wrote_manifest = True
+                if state is not None:
+                    pc_payload: dict[str, str] = {
+                        "quarantine_path": str(quarantine_entry),
+                        "manifest_path": str(manifest_path),
+                    }
+                    if state_path is not None:
+                        candidate_state = {**state, "pending_claim": pc_payload}
+                        attempted_state_pending_claim = True
+                        _save_single_placeholder_state(
+                            state_path,
+                            candidate_state,
+                            allow_empty_leases=True,
+                        )
+                    state["pending_claim"] = pc_payload
+                    wrote_state_pending_claim = True
+            except OSError as exc:
+                if state is not None and state_path is not None and attempted_state_pending_claim:
+                    disk_status, disk_state = _load_single_placeholder_state_checked(state_path)
+                    if (
+                        disk_status == "ok"
+                        and disk_state is not None
+                        and isinstance(disk_state.get("pending_claim"), dict)
+                    ):
+                        state["pending_claim"] = disk_state["pending_claim"]
+                        wrote_state_pending_claim = True
+                logger.warning(
+                    "Failed to write pending_claim intent for placeholder %s at %s: %s",
+                    path,
+                    manifest_path,
+                    exc,
+                )
+                _clear_unused_pending_claim()
+                return "error"
+
+            if _after_write_ahead_hook is not None:
+                _after_write_ahead_hook(manifest_path, quarantine_entry)
+
+            if use_dir_fd:
+                try:
+                    quarantine_fd = os.open(str(effective_quarantine_dir), qdir_flags)
+                except OSError as exc:
+                    logger.warning(
+                        "Failed to open quarantine directory %s for placeholder %s: %s",
+                        effective_quarantine_dir,
+                        path,
+                        exc,
+                    )
+                    _clear_unused_pending_claim()
+                    return "error"
+
+            try:
+                if use_dir_fd:
+                    _rename_noreplace(
+                        Path(path.name),
+                        Path(entry_name),
+                        src_dir_fd=parent_fd,
+                        dst_dir_fd=quarantine_fd,
+                    )
+                else:
+                    _rename_noreplace(path, quarantine_entry)
+                claimed = True
+                break
+            except FileNotFoundError:
+                if _clear_unused_pending_claim() != "removed":
+                    return "error"
+                return "not_found"
+            except OSError as exc:
+                clear_status = _clear_unused_pending_claim()
+                if quarantine_fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(quarantine_fd)
+                    quarantine_fd = None
+                if clear_status != "removed":
+                    return "error"
+                if exc.errno == errno.EXDEV:
+                    excluded_qdirs.add(effective_quarantine_dir)
+                    fallback_qdir = _select_same_fs_quarantine_dir(
+                        path,
+                        effective_state_root,
+                        exclude_dirs=excluded_qdirs,
+                        forbidden_roots=effective_forbidden_roots,
+                        has_wildcard_root=effective_wildcard,
+                    )
+                    if fallback_qdir is not None:
+                        effective_quarantine_dir = fallback_qdir
+                        continue
+                logger.warning(
+                    "Failed to quarantine temporary read-only placeholder directory %s: %s",
+                    path,
+                    exc,
+                )
+                return "error"
+
+        if not claimed:
+            return "error"
+
+        if _after_claim_hook is not None:
+            _after_claim_hook(manifest_path, quarantine_entry)
+
+        # 5. Immediately verify claimed identity and emptiness (N2 / P8-2 / P9-1: NEVER perform
+        #    automatic mutable-name rollback into workspace; retain post-claim non-empty or
+        #    mismatched entries as phase="rollback_failed" for offline inspection).
+        if use_dir_fd:
+            entry_flags = dir_flags | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                entry_fd = os.open(entry_name, entry_flags, dir_fd=quarantine_fd)
+            except FileNotFoundError:
+                return _record_postclaim_disappearance()
+            except OSError as exc:
+                if exc.errno in (errno.ENOTDIR, errno.ELOOP):
+                    return _record_postclaim_mismatch()
+                return _record_postclaim_inspection_error(exc)
+
+            try:
+                claimed_st = os.fstat(entry_fd)
+                if (
+                    not stat.S_ISDIR(claimed_st.st_mode)
+                    or [int(claimed_st.st_dev), int(claimed_st.st_ino)] != expected_identity
+                ):
+                    claimed_ok = False
+                    is_nonempty = False
+                else:
+                    claimed_ok = True
+                    if os.listdir in os.supports_fd:
+                        is_nonempty = bool(os.listdir(entry_fd))
+                    else:
+                        with os.scandir(quarantine_entry) as entries:
+                            is_nonempty = any(True for _ in entries)
+            except FileNotFoundError:
+                return _record_postclaim_disappearance()
+            except NotADirectoryError:
+                return _record_postclaim_mismatch()
+            except OSError as exc:
+                return _record_postclaim_inspection_error(exc)
+            finally:
+                with contextlib.suppress(OSError):
+                    os.close(entry_fd)
+
+            if not claimed_ok:
+                return _record_postclaim_mismatch()
+        else:
+            claimed_status, claimed_identity = _query_dir_identity_checked(quarantine_entry)
+            if claimed_status == "missing":
+                return _record_postclaim_disappearance()
+            if claimed_status == "error":
+                return _record_postclaim_inspection_error("identity query error")
+            if claimed_status == "not_dir_or_reparse" or claimed_identity != expected_identity:
+                return _record_postclaim_mismatch()
+
+            try:
+                with os.scandir(quarantine_entry) as entries:
+                    is_nonempty = any(True for _ in entries)
+            except FileNotFoundError:
+                return _record_postclaim_disappearance()
+            except NotADirectoryError:
+                return _record_postclaim_mismatch()
+            except OSError as exc:
+                return _record_postclaim_inspection_error(exc)
+
+        # 6. Optional deterministic fault-injection hook right after post-claim verification.
+        if _after_postclaim_hook is not None:
+            _after_postclaim_hook(quarantine_entry)
+
+        if is_nonempty:
+            return _record_postclaim_nonempty()
+
+        # 7. Never call rmdir() on the mutable quarantine entry during automated cleanup; promote
+        #    the write-ahead manifest atomically to phase="verified_quarantined" (V2 + N1).
+        verified_payload: dict[str, object] = {
+            "phase": "verified_quarantined",
+            "original_path": str(path),
+            "quarantine_path": str(quarantine_entry),
+            "identity": list(expected_identity),
+            "pid": os.getpid(),
+            "created_at": claim_created_at,
+            "verified_at": time.time(),
+        }
+        try:
+            _write_quarantine_manifest(manifest_path, verified_payload)
+        except OSError as exc:
+            logger.warning(
+                "Failed to finalize quarantine metadata for placeholder %s at %s: %s",
+                path,
+                quarantine_entry,
+                exc,
+            )
+            _record_rollback_failure(state, quarantine_entry)
+            return "error"
+
+        if state is not None:
+            state.pop("pending_claim", None)
+
+        if _after_manifest_verified_hook is not None:
+            _after_manifest_verified_hook(manifest_path, quarantine_entry)
+        return "quarantined"
+    finally:
+        if quarantine_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(quarantine_fd)
+        if parent_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(parent_fd)
+
+
+def _validate_quarantine_root_dir(
+    qdir: Path,
+    expected_uid: int | None,
+) -> tuple[Literal["ok", "skip", "error"], Path | None, os.stat_result | None]:
+    """Validate that ``qdir`` is a regular, private ``0o700``, uid-owned directory (P8-4)."""
+    try:
+        reparse_kind = _inspect_reparse_point(qdir)
+    except SandboxUnavailableError as exc:
+        logger.warning("Failed to inspect quarantine root %s: %s", qdir, exc)
+        return ("error", None, None)
+    if reparse_kind == "missing":
+        return ("skip", None, None)
+    if reparse_kind == "reparse":
+        logger.warning("Refusing symlink/reparse quarantine root %s", qdir)
+        return ("error", None, None)
+
+    try:
+        qdir_st = os.lstat(qdir)
+    except (FileNotFoundError, NotADirectoryError):
+        return ("skip", None, None)
+    except OSError as exc:
+        logger.warning("Failed to lstat quarantine root %s: %s", qdir, exc)
+        return ("error", None, None)
+
+    if stat.S_ISLNK(qdir_st.st_mode) or not stat.S_ISDIR(qdir_st.st_mode):
+        logger.warning("Refusing non-directory quarantine root %s", qdir)
+        return ("error", None, None)
+
+    if expected_uid is not None and (
+        qdir_st.st_uid != expected_uid or (qdir_st.st_mode & 0o077) != 0
+    ):
+        logger.warning(
+            "Refusing non-private quarantine directory %s (uid=%s, mode=%s)",
+            qdir,
+            qdir_st.st_uid,
+            oct(qdir_st.st_mode & 0o777),
+        )
+        return ("error", None, None)
+
+    try:
+        resolved_qdir = qdir.resolve()
+        if _inspect_reparse_point(resolved_qdir) != "regular":
+            return ("error", None, None)
+    except (OSError, ValueError, SandboxUnavailableError) as exc:
+        logger.warning("Failed to resolve quarantine root %s: %s", qdir, exc)
+        return ("error", None, None)
+
+    return ("ok", resolved_qdir, qdir_st)
+
+
+def _is_clean_normalized_abs_path(
+    raw_str: str,
+    *,
+    path_cls: type[Path] = Path,
+) -> Path | None:
+    """Return ``path_cls(raw_str)`` iff ``raw_str`` is absolute with no NUL, ``.`` or ``..``."""
+    if not raw_str or "\x00" in raw_str:
+        return None
+    sep_norm = (
+        raw_str.replace("\\", "/") if (os.name == "nt" or sys.platform == "win32") else raw_str
+    )
+    raw_segments = [seg for seg in sep_norm.split("/") if seg]
+    if any(seg in (".", "..") for seg in raw_segments):
+        return None
+    candidate = path_cls(raw_str)
+    if not candidate.is_absolute() or not candidate.name or candidate == candidate.parent:
+        return None
+    if _normalize_lexical_absolute_path(candidate) != candidate:
+        return None
+    return candidate
+
+
+def _validate_manifest_paths_and_containment(
+    manifest_path: Path,
+    resolved_qdir: Path,
+    manifest: dict[str, object],
+) -> tuple[bool, Path | None, Path | None]:
+    """Verify manifest paths are normalized absolute and ``qpath`` is owned by ``resolved_qdir``."""
+    if manifest_path.suffix != ".json" or not manifest_path.stem:
+        return (False, None, None)
+    try:
+        if _inspect_reparse_point(manifest_path) != "regular":
+            return (False, None, None)
+        if _path_dedup_key(manifest_path.parent.resolve()) != _path_dedup_key(resolved_qdir):
+            return (False, None, None)
+    except (OSError, ValueError, SandboxUnavailableError):
+        return (False, None, None)
+
+    orig_raw = manifest.get("original_path")
+    qpath_raw = manifest.get("quarantine_path")
+    if not isinstance(orig_raw, str) or not isinstance(qpath_raw, str):
+        return (False, None, None)
+    path_cls = type(manifest_path)
+    orig_path = _is_clean_normalized_abs_path(orig_raw, path_cls=path_cls)
+    qpath = _is_clean_normalized_abs_path(qpath_raw, path_cls=path_cls)
+    if orig_path is None or qpath is None:
+        return (False, None, None)
+
+    if qpath.name != manifest_path.stem:
+        return (False, None, None)
+
+    try:
+        if _inspect_reparse_point(qpath.parent) != "regular":
+            return (False, None, None)
+        resolved_qparent = qpath.parent.resolve()
+    except (OSError, ValueError, SandboxUnavailableError):
+        return (False, None, None)
+    if _path_dedup_key(resolved_qparent) != _path_dedup_key(resolved_qdir):
+        return (False, None, None)
+
+    return (True, orig_path, qpath)
+
+
+def _is_strict_subpath_of_any_root(candidate: Path, root_forms: Sequence[Path]) -> bool:
+    """Return True iff ``candidate`` and its non-symlink ancestry lie strictly in ``root_forms``."""
+    if not root_forms or not candidate.is_absolute() or not candidate.name:
+        return False
+    root_keys = {_path_dedup_key(froot) for froot in root_forms}
+    try:
+        resolved_parent = candidate.parent.resolve()
+    except (OSError, ValueError):
+        return False
+    resolved_cand = resolved_parent / candidate.name
+    if not any(bool(_relative_parts_if_subpath(resolved_cand, froot)) for froot in root_forms):
+        return False
+
+    cur = candidate.parent
+    visited: set[str] = set()
+    while True:
+        cur_key = _path_dedup_key(cur)
+        if cur_key in visited:
+            return False
+        visited.add(cur_key)
+        if cur_key in root_keys:
+            return True
+        try:
+            if _inspect_reparse_point(cur) == "reparse":
+                return False
+            res_cur = cur.resolve()
+        except (OSError, ValueError, SandboxUnavailableError):
+            return False
+        if _path_dedup_key(res_cur) in root_keys:
+            return True
+        if cur.parent == cur:
+            return False
+        cur = cur.parent
+
+
+def _authorize_manifest_original_path(
+    effective_state_root: Path,
+    manifest_path: Path,
+    orig_path: Path,
+    qpath: Path,
+    expected_id: list[int],
+) -> bool:
+    """Verify ``orig_path`` is backed by a matching managed lease state & persisted roots (P9-2)."""
+    candidate_paths: list[Path] = [orig_path]
+    with contextlib.suppress(OSError, ValueError):
+        resolved_orig = orig_path.resolve()
+        if _path_dedup_key(resolved_orig) != _path_dedup_key(orig_path):
+            candidate_paths.append(resolved_orig)
+
+    manifest_key = _path_dedup_key(manifest_path)
+    qpath_key = _path_dedup_key(qpath)
+    orig_keys = {_path_dedup_key(cand) for cand in candidate_paths}
+
+    for cand in candidate_paths:
+        _, state_path = _placeholder_state_files(effective_state_root, cand)
+        try:
+            if _inspect_reparse_point(state_path) != "regular":
+                continue
+        except SandboxUnavailableError:
+            return False
+        lease_state = _load_single_placeholder_state(state_path)
+        if lease_state is None or lease_state.get("managed") is not True:
+            continue
+
+        raw_state_path = lease_state.get("path")
+        if not isinstance(raw_state_path, str) or not raw_state_path:
+            continue
+        state_target_keys = {_path_dedup_key(Path(raw_state_path))}
+        with contextlib.suppress(OSError, ValueError):
+            state_target_keys.add(_path_dedup_key(Path(raw_state_path).resolve()))
+        if not (state_target_keys & orig_keys):
+            continue
+
+        id_matches = lease_state.get("identity") == expected_id
+        claim_matches = False
+        raw_pc = lease_state.get("pending_claim")
+        if isinstance(raw_pc, dict):
+            pc_mpath = raw_pc.get("manifest_path")
+            pc_qpath = raw_pc.get("quarantine_path")
+            if (
+                isinstance(pc_mpath, str)
+                and _path_dedup_key(Path(pc_mpath)) == manifest_key
+            ) or (
+                isinstance(pc_qpath, str)
+                and _path_dedup_key(Path(pc_qpath)) == qpath_key
+            ):
+                claim_matches = True
+        raw_graveyards = lease_state.get("quarantined_graveyards")
+        if isinstance(raw_graveyards, list) and any(
+            isinstance(g, str) and _path_dedup_key(Path(g)) == qpath_key
+            for g in raw_graveyards
+        ):
+            claim_matches = True
+
+        if not (id_matches or claim_matches):
+            continue
+
+        if _extract_state_wildcard_writable(lease_state):
+            return False
+        persisted_roots = _extract_state_forbidden_roots(lease_state)
+        if not persisted_roots:
+            return False
+        root_forms = _build_forbidden_root_forms(persisted_roots)
+        return _is_strict_subpath_of_any_root(orig_path, root_forms)
+
+    return False
+
+
+def _inspect_quarantine_entry_via_dir_fd(
+    qdir_fd: int,
+    entry_name: str,
+    qpath: Path,
+    expected_id: list[int],
+) -> tuple[DirIdentityStatus, list[int] | None, bool | None]:
+    """Inspect ``entry_name`` relative to ``qdir_fd`` for identity and emptiness (P8-2/P8-4)."""
+    try:
+        lst = os.lstat(entry_name, dir_fd=qdir_fd)
+    except (FileNotFoundError, NotADirectoryError):
+        return ("missing", None, None)
+    except OSError:
+        return ("error", None, None)
+
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+        return ("not_dir_or_reparse", None, None)
+
+    nofollow_flags = (
+        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    )
+    entry_fd: int | None = None
+    try:
+        entry_fd = os.open(entry_name, nofollow_flags, dir_fd=qdir_fd)
+        entry_st = os.fstat(entry_fd)
+        if not stat.S_ISDIR(entry_st.st_mode):
+            return ("not_dir_or_reparse", None, None)
+        actual_id = [int(entry_st.st_dev), int(entry_st.st_ino)]
+        if actual_id != expected_id:
+            return ("ok", actual_id, None)
+        if os.listdir in os.supports_fd:
+            is_nonempty = bool(os.listdir(entry_fd))
+        else:
+            with os.scandir(qpath) as entries:
+                is_nonempty = any(True for _ in entries)
+        return ("ok", actual_id, is_nonempty)
+    except FileNotFoundError:
+        return ("missing", None, None)
+    except NotADirectoryError:
+        return ("not_dir_or_reparse", None, None)
+    except OSError as exc:
+        if exc.errno in (errno.ENOTDIR, errno.ELOOP):
+            return ("not_dir_or_reparse", None, None)
+        return ("error", None, None)
+    finally:
+        if entry_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(entry_fd)
+
+
+def recover_quarantined_placeholders(state_root: Path | None = None) -> dict[str, int]:
+    """Reconcile staged quarantine manifests across default and same-fs roots (N1/N3/P8/P9).
+
+    For every validated manifest whose owning ``pid`` is no longer alive:
+    - ``pending_claim``:
+      - Requires ``original_path`` to match an authorized managed lease state with confirmed
+        non-empty concrete ``forbidden_roots`` (rejecting malformed fields, legacy states without
+        ``forbidden_roots``, and wildcard-writable states) before any state transition (P9-2/P10-2).
+      - If ``quarantine_path`` is missing, deletes the stale manifest ONLY when ``original_path``
+        still exists with matching ``identity`` (pre-claim crash); otherwise promotes the manifest
+        durably to ``disappeared_after_claim`` (P8-1).
+      - If ``quarantine_path`` exists with matching ``identity`` and is empty, promotes atomically
+        to ``verified_quarantined`` (and irrevocably disposes via handle-based delete on Windows).
+      - If ``quarantine_path`` exists and is non-empty, or has a mismatched identity or
+        type/reparse, NEVER moves it back into ``original_path``; promotes durably to
+        ``rollback_failed`` for offline operator inspection (P8-2/P9-1).
+    - ``verified_quarantined``: irrevocably disposes via handle-based delete on Windows; on POSIX
+      leaves conservatively quarantined until offline ``prune_quarantined_placeholders()``.
+    - ``rollback_failed`` / ``disappeared_after_claim``: retained durably for inspection.
+    """
+    report: dict[str, int] = {
+        "scanned": 0,
+        "promoted": 0,
+        "rolled_back": 0,
+        "disposed": 0,
+        "cleaned_stale_pending": 0,
+        "retained_quarantined": 0,
+        "retained_failed": 0,
+        "skipped_alive": 0,
+        "errors": 0,
+    }
+    try:
+        effective_state_root = _resolve_placeholder_state_root(state_root)
+    except SandboxUnavailableError:
+        report["errors"] += 1
+        return report
+
+    use_dir_fd = (
+        os.name != "nt"
+        and os.open in os.supports_dir_fd
+        and os.lstat in os.supports_dir_fd
+    )
+    nofollow_dir_flags = (
+        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    )
+    disposals_to_finalize: list[tuple[dict[str, object], ManifestRemoveStatus, bool]] = []
+    failed_claims: list[tuple[Path, Path, Path, list[int]]] = []
+
+    lock_path = effective_state_root / _QUARANTINE_RECOVERY_LOCK_FILENAME
+    try:
+        with _placeholder_lock(lock_path):
+            _collect_retryable_pending_disposals_locked(
+                effective_state_root,
+                report,
+                disposals_to_finalize,
+            )
+            qroots, registry_failed = _list_quarantine_roots_checked(effective_state_root)
+            if registry_failed:
+                logger.warning(
+                    "Failed to load quarantine roots registry in %s; "
+                    "non-default quarantine roots may be unreachable",
+                    effective_state_root,
+                )
+                report["errors"] += 1
+            getuid = getattr(os, "getuid", None)
+            expected_uid = int(getuid()) if (os.name != "nt" and callable(getuid)) else None
+
+            for qdir in qroots:
+                root_status, resolved_qdir, qdir_st = _validate_quarantine_root_dir(
+                    qdir, expected_uid
+                )
+                if root_status == "skip":
+                    continue
+                if root_status == "error" or resolved_qdir is None or qdir_st is None:
+                    report["errors"] += 1
+                    continue
+
+                _reconcile_stale_temp_files(qdir)
+
+                qdir_fd: int | None = None
+                try:
+                    if use_dir_fd:
+                        try:
+                            qdir_fd = os.open(str(qdir), nofollow_dir_flags)
+                            fd_qst = os.fstat(qdir_fd)
+                            if (
+                                not stat.S_ISDIR(fd_qst.st_mode)
+                                or [int(fd_qst.st_dev), int(fd_qst.st_ino)]
+                                != [int(qdir_st.st_dev), int(qdir_st.st_ino)]
+                                or (
+                                    expected_uid is not None
+                                    and (
+                                        fd_qst.st_uid != expected_uid
+                                        or (fd_qst.st_mode & 0o077) != 0
+                                    )
+                                )
+                            ):
+                                report["errors"] += 1
+                                continue
+                        except OSError:
+                            report["errors"] += 1
+                            continue
+
+                    try:
+                        manifest_files = sorted(qdir.glob("*.json"))
+                    except OSError:
+                        report["errors"] += 1
+                        continue
+
+                    for manifest_path in manifest_files:
+                        load_status, manifest = _load_quarantine_manifest_checked(manifest_path)
+                        if load_status == "missing":
+                            continue
+                        if load_status in ("invalid", "error") or manifest is None:
+                            report["errors"] += 1
+                            continue
+                        report["scanned"] += 1
+
+                        valid_paths, orig_path, qpath = _validate_manifest_paths_and_containment(
+                            manifest_path,
+                            resolved_qdir,
+                            manifest,
+                        )
+                        if not valid_paths or orig_path is None or qpath is None:
+                            report["errors"] += 1
+                            continue
+
+                        raw_pid = manifest.get("pid")
+                        if isinstance(raw_pid, int) and _is_pid_alive(raw_pid):
+                            report["skipped_alive"] += 1
+                            continue
+
+                        phase = str(manifest.get("phase", "verified_quarantined"))
+                        raw_id = manifest["identity"]
+                        assert isinstance(raw_id, list)
+                        expected_id = [int(raw_id[0]), int(raw_id[1])]
+
+                        if phase == "pending_claim":
+                            if not _authorize_manifest_original_path(
+                                effective_state_root,
+                                manifest_path,
+                                orig_path,
+                                qpath,
+                                expected_id,
+                            ):
+                                logger.warning(
+                                    "Refusing pending_claim recovery for %s: original_path %s "
+                                    "lacks authorized managed lease state in %s",
+                                    manifest_path,
+                                    orig_path,
+                                    effective_state_root,
+                                )
+                                report["errors"] += 1
+                                continue
+
+                            is_nonempty: bool | None = None
+                            if use_dir_fd and qdir_fd is not None:
+                                id_status, actual_id, is_nonempty = (
+                                    _inspect_quarantine_entry_via_dir_fd(
+                                        qdir_fd,
+                                        qpath.name,
+                                        qpath,
+                                        expected_id,
+                                    )
+                                )
+                            else:
+                                id_status, actual_id = _query_dir_identity_checked(qpath)
+
+                            if id_status == "missing":
+                                orig_status, orig_id = _query_dir_identity_checked(orig_path)
+                                if orig_status == "ok" and orig_id == expected_id:
+                                    _begin_manifest_disposal_locked(
+                                        effective_state_root,
+                                        orig_path,
+                                        qpath,
+                                        manifest_path,
+                                        kind="cleaned_stale_pending",
+                                        entry_removed=False,
+                                        report=report,
+                                        disposals_to_finalize=disposals_to_finalize,
+                                    )
+                                elif orig_status == "error":
+                                    report["errors"] += 1
+                                else:
+                                    manifest["phase"] = "disappeared_after_claim"
+                                    manifest["updated_at"] = time.time()
+                                    try:
+                                        _write_quarantine_manifest(manifest_path, manifest)
+                                    except OSError:
+                                        report["errors"] += 1
+                                    else:
+                                        failed_claims.append(
+                                            (orig_path, qpath, manifest_path, expected_id)
+                                        )
+                                        report["retained_failed"] += 1
+                                continue
+
+                            if id_status == "error":
+                                report["errors"] += 1
+                                continue
+
+                            if id_status == "not_dir_or_reparse" or actual_id != expected_id:
+                                # P8-2: NEVER move an unverified / mismatched entry into workspace!
+                                manifest["phase"] = "rollback_failed"
+                                manifest["error"] = "post-claim identity or type mismatch"
+                                manifest["updated_at"] = time.time()
+                                try:
+                                    _write_quarantine_manifest(manifest_path, manifest)
+                                except OSError:
+                                    report["errors"] += 1
+                                else:
+                                    failed_claims.append(
+                                        (orig_path, qpath, manifest_path, expected_id)
+                                    )
+                                    report["retained_failed"] += 1
+                                continue
+
+                            if is_nonempty is None:
+                                try:
+                                    with os.scandir(qpath) as entries:
+                                        is_nonempty = any(True for _ in entries)
+                                except FileNotFoundError:
+                                    manifest["phase"] = "disappeared_after_claim"
+                                    manifest["updated_at"] = time.time()
+                                    try:
+                                        _write_quarantine_manifest(manifest_path, manifest)
+                                    except OSError:
+                                        report["errors"] += 1
+                                    else:
+                                        failed_claims.append(
+                                            (orig_path, qpath, manifest_path, expected_id)
+                                        )
+                                        report["retained_failed"] += 1
+                                    continue
+                                except NotADirectoryError:
+                                    manifest["phase"] = "rollback_failed"
+                                    manifest["error"] = "post-claim identity or type mismatch"
+                                    manifest["updated_at"] = time.time()
+                                    try:
+                                        _write_quarantine_manifest(manifest_path, manifest)
+                                    except OSError:
+                                        report["errors"] += 1
+                                    else:
+                                        failed_claims.append(
+                                            (orig_path, qpath, manifest_path, expected_id)
+                                        )
+                                        report["retained_failed"] += 1
+                                    continue
+                                except OSError:
+                                    report["errors"] += 1
+                                    continue
+
+                            if is_nonempty:
+                                # P9-1: NEVER perform automatic mutable-name rollback into
+                                # original_path; retain durably as rollback_failed!
+                                manifest["phase"] = "rollback_failed"
+                                manifest["error"] = (
+                                    "post-claim directory non-empty; retained in quarantine "
+                                    "without automatic mutable-name rollback"
+                                )
+                                manifest["updated_at"] = time.time()
+                                try:
+                                    _write_quarantine_manifest(manifest_path, manifest)
+                                except OSError:
+                                    report["errors"] += 1
+                                else:
+                                    failed_claims.append(
+                                        (orig_path, qpath, manifest_path, expected_id)
+                                    )
+                                    report["retained_failed"] += 1
+                                continue
+
+                            # Verified empty & matching identity: promote atomically.
+                            manifest["phase"] = "verified_quarantined"
+                            manifest["verified_at"] = time.time()
+                            try:
+                                _write_quarantine_manifest(manifest_path, manifest)
+                            except OSError:
+                                report["errors"] += 1
+                                continue
+                            report["promoted"] += 1
+
+                            if os.name == "nt":
+                                win_status = _try_remove_managed_placeholder_windows(
+                                    qpath,
+                                    expected_id,
+                                )
+                                if win_status in ("removed", "not_found"):
+                                    _begin_manifest_disposal_locked(
+                                        effective_state_root,
+                                        orig_path,
+                                        qpath,
+                                        manifest_path,
+                                        kind="disposed",
+                                        entry_removed=(win_status == "removed"),
+                                        report=report,
+                                        disposals_to_finalize=disposals_to_finalize,
+                                    )
+                                else:
+                                    report["retained_quarantined"] += 1
+                            else:
+                                report["retained_quarantined"] += 1
+                            continue
+
+                        if phase == "verified_quarantined":
+                            if os.name == "nt":
+                                win_status = _try_remove_managed_placeholder_windows(
+                                    qpath,
+                                    expected_id,
+                                )
+                                if win_status in ("removed", "not_found"):
+                                    _begin_manifest_disposal_locked(
+                                        effective_state_root,
+                                        orig_path,
+                                        qpath,
+                                        manifest_path,
+                                        kind="disposed",
+                                        entry_removed=(win_status == "removed"),
+                                        report=report,
+                                        disposals_to_finalize=disposals_to_finalize,
+                                    )
+                                else:
+                                    report["retained_quarantined"] += 1
+                            else:
+                                # POSIX: never run check-then-rmdir during automatic sweeps.
+                                report["retained_quarantined"] += 1
+                            continue
+
+                        # rollback_failed / disappeared_after_claim / unknown: retain durably.
+                        report["retained_failed"] += 1
+                finally:
+                    if qdir_fd is not None:
+                        with contextlib.suppress(OSError):
+                            os.close(qdir_fd)
+    except OSError as exc:
+        logger.warning("Failed to run quarantine recovery in %s: %s", effective_state_root, exc)
+        report["errors"] += 1
+
+    for orig_p, qpath_p, man_p, exp_id in failed_claims:
+        _sync_retained_failed_claim_in_state(effective_state_root, orig_p, qpath_p, man_p, exp_id)
+    _finalize_pending_disposals(
+        effective_state_root,
+        disposals_to_finalize,
+        report,
+        mode="recover",
+    )
+    report["errors"] += _audit_placeholder_lease_states(effective_state_root)
+
+    return report
+
+
+def prune_quarantined_placeholders(
+    state_root: Path | None = None,
+    *,
+    min_age_seconds: float = 0.0,
+    allow_posix_rmdir: bool = False,
+) -> dict[str, int]:
+    """Offline maintenance consumer to prune ``verified_quarantined`` entries (N1/P8-4/P8-5).
+
+    - Only processes validated manifests in ``phase == "verified_quarantined"`` older than
+      ``min_age_seconds`` whose ``quarantine_path`` is a direct child matching ``<manifest_stem>``
+      inside a verified non-symlink, private ``0o700``, uid-owned quarantine root.
+    - On Windows, handle-bound deletion via ``SetFileInformationByHandle`` without
+      ``FILE_SHARE_DELETE`` is kernel-atomic and always safe.
+    - Because POSIX (``Linux``/``macOS``) provides no kernel ``frmdir(fd)`` syscall, calling
+      ``os.rmdir(name, dir_fd=qdir_fd)`` after ``fstat(entry_fd)`` + ``close(entry_fd)`` cannot
+      prevent a concurrent same-UID process from swapping ``name`` inside ``qdir`` between
+      ``close`` and ``rmdir``. Therefore ``allow_posix_rmdir`` defaults to ``False`` (retaining
+      POSIX quarantine entries safely and incrementing ``skipped_policy``).
+    - Passing ``allow_posix_rmdir=True`` is strictly an **offline operator maintenance action**
+      that MUST only be run during a maintenance pause when no untrusted or concurrent same-UID
+      writers are active.
+    """
+    report: dict[str, int] = {
+        "scanned": 0,
+        "pruned": 0,
+        "skipped_phase": 0,
+        "skipped_age": 0,
+        "skipped_mismatch": 0,
+        "skipped_not_empty": 0,
+        "skipped_policy": 0,
+        "errors": 0,
+    }
+    try:
+        effective_state_root = _resolve_placeholder_state_root(state_root)
+    except SandboxUnavailableError:
+        report["errors"] += 1
+        return report
+
+    disposals_to_finalize: list[tuple[dict[str, object], ManifestRemoveStatus, bool]] = []
+    lock_path = effective_state_root / _QUARANTINE_RECOVERY_LOCK_FILENAME
+    now = time.time()
+    try:
+        with _placeholder_lock(lock_path):
+            _collect_retryable_pending_disposals_locked(
+                effective_state_root,
+                report,
+                disposals_to_finalize,
+            )
+            qroots, registry_failed = _list_quarantine_roots_checked(effective_state_root)
+            if registry_failed:
+                logger.warning(
+                    "Failed to load quarantine roots registry in %s; "
+                    "non-default quarantine roots may be unreachable",
+                    effective_state_root,
+                )
+                report["errors"] += 1
+            getuid = getattr(os, "getuid", None)
+            expected_uid = int(getuid()) if (os.name != "nt" and callable(getuid)) else None
+
+            for qdir in qroots:
+                root_status, resolved_qdir, qdir_st = _validate_quarantine_root_dir(
+                    qdir, expected_uid
+                )
+                if root_status == "skip":
+                    continue
+                if root_status == "error" or resolved_qdir is None or qdir_st is None:
+                    report["errors"] += 1
+                    continue
+
+                _reconcile_stale_temp_files(qdir)
+
+                try:
+                    manifest_files = sorted(qdir.glob("*.json"))
+                except OSError:
+                    report["errors"] += 1
+                    continue
+
+                for manifest_path in manifest_files:
+                    load_status, manifest = _load_quarantine_manifest_checked(manifest_path)
+                    if load_status == "missing":
+                        continue
+                    if load_status in ("invalid", "error") or manifest is None:
+                        report["errors"] += 1
+                        continue
+                    report["scanned"] += 1
+
+                    # P8-4: Validate containment and stem relation BEFORE any phase logic!
+                    valid_paths, orig_path, qpath = _validate_manifest_paths_and_containment(
+                        manifest_path,
+                        resolved_qdir,
+                        manifest,
+                    )
+                    if not valid_paths or orig_path is None or qpath is None:
+                        report["skipped_mismatch"] += 1
+                        continue
+
+                    if manifest.get("phase") != "verified_quarantined":
+                        report["skipped_phase"] += 1
+                        continue
+
+                    ts = manifest.get("verified_at") or manifest.get("created_at")
+                    if not isinstance(ts, (int, float)):
+                        try:
+                            ts = manifest_path.stat().st_mtime
+                        except OSError:
+                            ts = now
+                    if min_age_seconds > 0.0 and (now - float(ts)) < min_age_seconds:
+                        report["skipped_age"] += 1
+                        continue
+
+                    raw_id = manifest["identity"]
+                    assert isinstance(raw_id, list)
+                    expected_id = [int(raw_id[0]), int(raw_id[1])]
+
+                    if os.name == "nt":
+                        win_status = _try_remove_managed_placeholder_windows(qpath, expected_id)
+                        if win_status in ("removed", "not_found"):
+                            _begin_manifest_disposal_locked(
+                                effective_state_root,
+                                orig_path,
+                                qpath,
+                                manifest_path,
+                                kind="pruned",
+                                entry_removed=(win_status == "removed"),
+                                report=report,
+                                disposals_to_finalize=disposals_to_finalize,
+                            )
+                        elif win_status == "replaced":
+                            report["skipped_mismatch"] += 1
+                        elif win_status == "not_empty":
+                            report["skipped_not_empty"] += 1
+                        else:
+                            report["errors"] += 1
+                        continue
+
+                    if not allow_posix_rmdir:
+                        report["skipped_policy"] += 1
+                        continue
+
+                    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                    nofollow_flags = dir_flags | getattr(os, "O_NOFOLLOW", 0)
+                    qdir_fd: int | None = None
+                    entry_fd: int | None = None
+                    try:
+                        qdir_fd = os.open(str(qdir), nofollow_flags)
+                        fd_qst = os.fstat(qdir_fd)
+                        if (
+                            not stat.S_ISDIR(fd_qst.st_mode)
+                            or [int(fd_qst.st_dev), int(fd_qst.st_ino)]
+                            != [int(qdir_st.st_dev), int(qdir_st.st_ino)]
+                            or (
+                                expected_uid is not None
+                                and (
+                                    fd_qst.st_uid != expected_uid
+                                    or (fd_qst.st_mode & 0o077) != 0
+                                )
+                            )
+                        ):
+                            report["errors"] += 1
+                            continue
+                        try:
+                            entry_fd = os.open(qpath.name, nofollow_flags, dir_fd=qdir_fd)
+                        except FileNotFoundError:
+                            _begin_manifest_disposal_locked(
+                                effective_state_root,
+                                orig_path,
+                                qpath,
+                                manifest_path,
+                                kind="pruned",
+                                entry_removed=False,
+                                report=report,
+                                disposals_to_finalize=disposals_to_finalize,
+                            )
+                            continue
+                        except OSError as exc:
+                            if exc.errno in (errno.ENOTDIR, errno.ELOOP):
+                                report["skipped_mismatch"] += 1
+                            else:
+                                report["errors"] += 1
+                            continue
+
+                        entry_st = os.fstat(entry_fd)
+                        if (
+                            not stat.S_ISDIR(entry_st.st_mode)
+                            or [int(entry_st.st_dev), int(entry_st.st_ino)] != expected_id
+                        ):
+                            report["skipped_mismatch"] += 1
+                            continue
+
+                        if os.listdir in os.supports_fd:
+                            is_nonempty = bool(os.listdir(entry_fd))
+                        else:
+                            with os.scandir(qpath) as entries:
+                                is_nonempty = any(True for _ in entries)
+                        if is_nonempty:
+                            report["skipped_not_empty"] += 1
+                            continue
+
+                        os.close(entry_fd)
+                        entry_fd = None
+
+                        entry_deleted = True
+                        try:
+                            if os.rmdir in os.supports_dir_fd:
+                                os.rmdir(qpath.name, dir_fd=qdir_fd)
+                            else:
+                                os.rmdir(qpath)
+                        except FileNotFoundError:
+                            entry_deleted = False
+                        except OSError as exc:
+                            if _is_dir_not_empty_error(exc):
+                                report["skipped_not_empty"] += 1
+                            else:
+                                report["errors"] += 1
+                            continue
+
+                        _begin_manifest_disposal_locked(
+                            effective_state_root,
+                            orig_path,
+                            qpath,
+                            manifest_path,
+                            kind="pruned",
+                            entry_removed=entry_deleted,
+                            report=report,
+                            disposals_to_finalize=disposals_to_finalize,
+                        )
+                    except OSError:
+                        report["errors"] += 1
+                    finally:
+                        if entry_fd is not None:
+                            with contextlib.suppress(OSError):
+                                os.close(entry_fd)
+                        if qdir_fd is not None:
+                            with contextlib.suppress(OSError):
+                                os.close(qdir_fd)
+    except OSError as exc:
+        logger.warning(
+            "Failed to prune quarantined placeholders in %s: %s",
+            effective_state_root,
+            exc,
+        )
+        report["errors"] += 1
+
+    _finalize_pending_disposals(
+        effective_state_root,
+        disposals_to_finalize,
+        report,
+        mode="prune",
+    )
+    report["errors"] += _audit_placeholder_lease_states(effective_state_root)
+
+    return report
+
+
+def _try_remove_managed_placeholder(
+    path: Path,
+    state: dict[str, object],
+    *,
+    quarantine_dir: Path | None = None,
+    state_root: Path | None = None,
+    state_path: Path | None = None,
+    forbidden_roots: Sequence[Path] = (),
+    has_wildcard_root: bool = False,
+    _before_delete_hook: Callable[[Path], None] | None = None,
+    _after_precheck_hook: Callable[[Path], None] | None = None,
+    _after_write_ahead_hook: Callable[[Path, Path], None] | None = None,
+    _after_claim_hook: Callable[[Path, Path], None] | None = None,
+    _after_postclaim_hook: Callable[[Path], None] | None = None,
+    _after_manifest_verified_hook: Callable[[Path, Path], None] | None = None,
+) -> PlaceholderRemoveStatus:
+    """Atomically remove ``path`` ONLY if ``managed=True`` and verified identity matches (U2a)."""
+    if state.get("managed") is not True:
+        return "replaced"
+    expected_identity = state.get("identity")
+    if (
+        not isinstance(expected_identity, list)
+        or len(expected_identity) != 2
+        or not all(isinstance(v, int) and not isinstance(v, bool) for v in expected_identity)
+    ):
+        return "replaced"
+    expected = [int(expected_identity[0]), int(expected_identity[1])]
+    if os.name == "nt":
+        return _try_remove_managed_placeholder_windows(
+            path,
+            expected,
+            _before_delete_hook=_before_delete_hook,
+        )
+    merged_forbidden: tuple[Path, ...] = (
+        *forbidden_roots,
+        *_extract_state_forbidden_roots(state),
+    )
+    effective_wildcard = bool(has_wildcard_root or _extract_state_wildcard_writable(state))
+    return _try_remove_managed_placeholder_posix_claim(
+        path,
+        expected,
+        state=state,
+        state_root=state_root,
+        state_path=state_path,
+        quarantine_dir=quarantine_dir,
+        forbidden_roots=merged_forbidden,
+        has_wildcard_root=effective_wildcard,
+        _after_precheck_hook=_after_precheck_hook,
+        _after_write_ahead_hook=_after_write_ahead_hook,
+        _after_claim_hook=_after_claim_hook,
+        _after_postclaim_hook=_after_postclaim_hook,
+        _after_manifest_verified_hook=_after_manifest_verified_hook,
+    )
+
+
+def _reap_unleased_managed_ancestors(
+    removed_path: Path,
+    state_root: Path,
+    *,
+    forbidden_roots: Sequence[Path] = (),
+    has_wildcard_root: bool = False,
+) -> None:
+    """Walk up ``removed_path``'s ancestors and reap unleased managed parents (U2b).
+
+    Must ONLY be called when no child placeholder lock is held, ensuring at most one
+    placeholder lock is acquired at a time (deadlock-free).
+    """
+    current = removed_path.parent
+    visited: set[str] = set()
+    while True:
+        cur_key = _path_dedup_key(current)
+        if cur_key in visited:
+            break
+        visited.add(cur_key)
+
+        lock_path, state_path = _placeholder_state_files(state_root, current)
+        if not state_path.is_file():
+            break
+
+        should_continue = False
+        try:
+            with _placeholder_lock(lock_path):
+                state = _load_single_placeholder_state(state_path)
+                if state is None or state.get("managed") is not True:
+                    break
+                _sync_failed_pending_claim(state, state_root=state_root)
+                kept = _prune_single_placeholder_leases(state)
+                if kept:
+                    _save_single_placeholder_state(state_path, state)
+                    break
+                if isinstance(state.get("pending_claim"), dict):
+                    _save_single_placeholder_state(state_path, state, allow_empty_leases=True)
+                    break
+                status = _try_remove_managed_placeholder(
+                    current,
+                    state,
+                    quarantine_dir=state_root / "quarantine",
+                    state_root=state_root,
+                    state_path=state_path,
+                    forbidden_roots=forbidden_roots,
+                    has_wildcard_root=has_wildcard_root or _extract_state_wildcard_writable(state),
+                )
+                if status in ("removed", "quarantined"):
+                    if _has_tracked_graveyards(state):
+                        _save_single_placeholder_state(state_path, state, allow_empty_leases=True)
+                    else:
+                        _save_single_placeholder_state(state_path, None)
+                    should_continue = True
+                elif status in ("not_found", "replaced"):
+                    if _has_tracked_graveyards(state):
+                        _save_single_placeholder_state(state_path, state, allow_empty_leases=True)
+                    else:
+                        _save_single_placeholder_state(state_path, None)
+                    break
+                else:
+                    # "not_empty", "rollback_failed", or transient "error":
+                    # keep pending managed ownership.
+                    _save_single_placeholder_state(state_path, state, allow_empty_leases=True)
+                    break
+        except OSError as exc:
+            logger.warning(
+                "Failed to inspect managed ancestor placeholder %s: %s",
+                current,
+                exc,
+            )
+            break
+
+        if not should_continue:
+            break
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
 
 
 def _sweep_stale_placeholder_states(state_root: Path) -> None:
-    """Opportunistically prune dead-PID-only placeholder state files deepest-first."""
+    """Reconcile quarantined manifests and prune dead-PID/unleased states deepest-first (U2b/N1)."""
+    recovery_report = recover_quarantined_placeholders(state_root)
+    recovery_had_errors = recovery_report["errors"] > 0
+    with (
+        contextlib.suppress(OSError),
+        _placeholder_lock(state_root / _QUARANTINE_ROOTS_LOCK_FILENAME),
+    ):
+        _reconcile_stale_temp_files(state_root)
+
     try:
         json_files = list(state_root.glob("*.json"))
     except OSError:
@@ -955,8 +4887,18 @@ def _sweep_stale_placeholder_states(state_root: Path) -> None:
 
     candidates: list[tuple[int, str, Path]] = []
     for state_path in json_files:
-        preview = _load_single_placeholder_state(state_path)
-        if preview is None:
+        if state_path.name == _QUARANTINE_ROOTS_FILENAME:
+            continue
+        preview_status, preview = _load_single_placeholder_state_checked(state_path)
+        if preview_status == "missing":
+            continue
+        if preview_status in ("invalid", "error") or preview is None:
+            logger.warning(
+                "Skipping %s placeholder lease state file %s during sweep "
+                "(preserving bytes without mutation)",
+                preview_status,
+                state_path,
+            )
             continue
         raw_path = preview.get("path")
         if not isinstance(raw_path, str):
@@ -967,8 +4909,8 @@ def _sweep_stale_placeholder_states(state_root: Path) -> None:
         has_live = any(
             isinstance(e, list)
             and len(e) == 2
+            and _is_valid_pid(e[0])
             and isinstance(e[0], int)
-            and not isinstance(e[0], bool)
             and _is_pid_alive(e[0])
             for e in raw_leases
         )
@@ -981,15 +4923,67 @@ def _sweep_stale_placeholder_states(state_root: Path) -> None:
         lock_path = state_path.with_suffix(".lock")
         try:
             with _placeholder_lock(lock_path):
-                state = _load_single_placeholder_state(state_path)
-                if state is None:
+                state_status, state = _load_single_placeholder_state_checked(state_path)
+                if state_status == "missing":
                     continue
+                if state_status in ("invalid", "error") or state is None:
+                    logger.warning(
+                        "Skipping %s placeholder lease state file %s under lock "
+                        "(preserving bytes without mutation)",
+                        state_status,
+                        state_path,
+                    )
+                    continue
+                _sync_failed_pending_claim(
+                    state,
+                    state_root=state_root,
+                    suppress_missing_manifest_graveyard=recovery_had_errors,
+                )
                 kept = _prune_single_placeholder_leases(state)
                 if not kept:
+                    if isinstance(state.get("pending_claim"), dict):
+                        _save_single_placeholder_state(
+                            state_path,
+                            state,
+                            allow_empty_leases=True,
+                        )
+                        continue
                     raw_path = state.get("path")
                     if isinstance(raw_path, str):
-                        _try_remove_managed_placeholder(Path(raw_path), state)
-                    _save_single_placeholder_state(state_path, None)
+                        status = _try_remove_managed_placeholder(
+                            Path(raw_path),
+                            state,
+                            quarantine_dir=state_root / "quarantine",
+                            state_root=state_root,
+                            state_path=state_path,
+                            forbidden_roots=_extract_state_forbidden_roots(state),
+                            has_wildcard_root=_extract_state_wildcard_writable(state),
+                        )
+                        if status in ("removed", "quarantined", "not_found", "replaced"):
+                            if _has_tracked_graveyards(state):
+                                _save_single_placeholder_state(
+                                    state_path,
+                                    state,
+                                    allow_empty_leases=True,
+                                )
+                            else:
+                                _save_single_placeholder_state(state_path, None)
+                        else:
+                            # Keep managed ownership on "not_empty", "rollback_failed",
+                            # or transient "error" (U2b / V3 / V5 / N2 / N4).
+                            _save_single_placeholder_state(
+                                state_path,
+                                state,
+                                allow_empty_leases=True,
+                            )
+                    elif _has_tracked_graveyards(state):
+                        _save_single_placeholder_state(
+                            state_path,
+                            state,
+                            allow_empty_leases=True,
+                        )
+                    else:
+                        _save_single_placeholder_state(state_path, None)
                 else:
                     _save_single_placeholder_state(state_path, state)
         except OSError as exc:
@@ -1067,17 +5061,60 @@ def _coordinated_read_only_placeholders(
     acquired_placeholders: list[tuple[Path, Path, Path]] = []
 
     def _release_all() -> None:
-        # Release deepest-first so leaf placeholders are rmdir'd before managed parents.
+        # Release deepest-first so leaf placeholders are removed before managed parents.
         for canonical_path, lock_path, state_path in reversed(acquired_placeholders):
+            removed_child = False
             try:
                 with _placeholder_lock(lock_path):
                     state = _load_single_placeholder_state(state_path)
                     if state is None:
                         continue
+                    _sync_failed_pending_claim(state, state_root=effective_state_dir)
                     kept = _prune_single_placeholder_leases(state, release_lease=lease_id)
                     if not kept:
-                        _try_remove_managed_placeholder(canonical_path, state)
-                        _save_single_placeholder_state(state_path, None)
+                        if isinstance(state.get("pending_claim"), dict):
+                            _save_single_placeholder_state(
+                                state_path,
+                                state,
+                                allow_empty_leases=True,
+                            )
+                            continue
+                        status = _try_remove_managed_placeholder(
+                            canonical_path,
+                            state,
+                            quarantine_dir=effective_state_dir / "quarantine",
+                            state_root=effective_state_dir,
+                            state_path=state_path,
+                            forbidden_roots=() if has_wildcard_root else _resolved_bases,
+                            has_wildcard_root=has_wildcard_root,
+                        )
+                        if status in ("removed", "quarantined"):
+                            if _has_tracked_graveyards(state):
+                                _save_single_placeholder_state(
+                                    state_path,
+                                    state,
+                                    allow_empty_leases=True,
+                                )
+                            else:
+                                _save_single_placeholder_state(state_path, None)
+                            removed_child = True
+                        elif status in ("not_found", "replaced"):
+                            if _has_tracked_graveyards(state):
+                                _save_single_placeholder_state(
+                                    state_path,
+                                    state,
+                                    allow_empty_leases=True,
+                                )
+                            else:
+                                _save_single_placeholder_state(state_path, None)
+                        else:
+                            # "not_empty", "rollback_failed", or transient "error": preserve
+                            # pending managed ownership with leases=[] (U2b / V3 / V5 / N2 / N4).
+                            _save_single_placeholder_state(
+                                state_path,
+                                state,
+                                allow_empty_leases=True,
+                            )
                     else:
                         _save_single_placeholder_state(state_path, state)
             except OSError as exc:
@@ -1085,6 +5122,14 @@ def _coordinated_read_only_placeholders(
                     "Failed to release coordinated read-only placeholder lock %s: %s",
                     lock_path,
                     exc,
+                    )
+            # Walk up managed ancestors ONLY after releasing the child lock (deadlock-free).
+            if removed_child:
+                _reap_unleased_managed_ancestors(
+                    canonical_path,
+                    effective_state_dir,
+                    forbidden_roots=() if has_wildcard_root else _resolved_bases,
+                    has_wildcard_root=has_wildcard_root,
                 )
         acquired_placeholders.clear()
 
@@ -1103,9 +5148,11 @@ def _coordinated_read_only_placeholders(
             with _placeholder_lock(lock_path):
                 state = _load_single_placeholder_state(state_path)
                 if state is not None:
+                    _sync_failed_pending_claim(state, state_root=effective_state_dir)
                     _prune_single_placeholder_leases(state)
 
-                if _is_symlink_or_reparse_point(nxt):
+                nxt_kind = _inspect_reparse_point(nxt)
+                if nxt_kind == "reparse":
                     try:
                         resolved_nxt = nxt.resolve()
                     except (OSError, ValueError) as exc:
@@ -1120,11 +5167,15 @@ def _coordinated_read_only_placeholders(
                             candidate,
                             ValueError(f"intermediate symlink/junction {nxt} is not a directory"),
                         )
-                    if state is not None and not state.get("leases"):
+                    if (
+                        state is not None
+                        and not state.get("leases")
+                        and not _has_tracked_graveyards(state)
+                    ):
                         _save_single_placeholder_state(state_path, None)
                     continue
 
-                if nxt.exists():
+                if nxt_kind == "regular":
                     try:
                         resolved_nxt = nxt.resolve()
                     except (OSError, ValueError) as exc:
@@ -1140,23 +5191,52 @@ def _coordinated_read_only_placeholders(
                             ValueError(f"intermediate path {nxt} is not a directory"),
                         )
                     if state is not None and state.get("managed") is True:
-                        actual_id = _query_dir_identity(nxt)
-                        if actual_id is not None and actual_id == state.get("identity"):
+                        id_status, actual_id = _query_dir_identity_checked(nxt)
+                        if id_status == "ok" and actual_id == state.get("identity"):
                             leases = state.get("leases")
                             if isinstance(leases, list):
                                 if not any(
                                     e[0] == lease_pid and e[1] == lease_token for e in leases
                                 ):
                                     leases.append([lease_pid, lease_token])
+                                if has_wildcard_root or _extract_state_wildcard_writable(state):
+                                    state["wildcard_writable"] = True
+                                else:
+                                    merged_fb = _merge_forbidden_root_strings(
+                                        _extract_state_forbidden_roots(state),
+                                        _resolved_bases,
+                                    )
+                                    if merged_fb:
+                                        state["forbidden_roots"] = merged_fb
                                 _save_single_placeholder_state(state_path, state)
                                 acquired_placeholders.append((nxt, lock_path, state_path))
-                        elif not state.get("leases"):
+                        elif id_status == "error":
+                            # N4: never delete managed ownership on transient inspection error.
+                            _fail_step(
+                                candidate,
+                                OSError(
+                                    f"failed to inspect managed placeholder identity for {nxt}"
+                                ),
+                            )
+                        elif not state.get("leases") and not _has_tracked_graveyards(state):
                             # Replacement dir with no remaining live leases: drop stale ownership.
                             _save_single_placeholder_state(state_path, None)
                     continue
 
-                # Directory does not exist yet: drop any stale state for deleted dir.
-                if state is not None and not state.get("leases"):
+                # Directory does not exist yet: preserve tracked graveyards / unresolved
+                # pending_claim if any, else drop stale state.
+                carried_graveyards: object | None = None
+                carried_last_graveyard: object | None = None
+                carried_pending_claim: object | None = None
+                carried_forbidden_roots: list[Path] = []
+                carried_wildcard_writable = False
+                if state is not None and _has_tracked_graveyards(state):
+                    carried_graveyards = state.get("quarantined_graveyards")
+                    carried_last_graveyard = state.get("last_graveyard")
+                    carried_pending_claim = state.get("pending_claim")
+                    carried_forbidden_roots = _extract_state_forbidden_roots(state)
+                    carried_wildcard_writable = _extract_state_wildcard_writable(state)
+                elif state is not None and not state.get("leases"):
                     _save_single_placeholder_state(state_path, None)
                     state = None
 
@@ -1174,7 +5254,7 @@ def _coordinated_read_only_placeholders(
                 try:
                     nxt.mkdir(exist_ok=False)
                 except FileExistsError:
-                    if _is_symlink_or_reparse_point(nxt):
+                    if _inspect_reparse_point(nxt) == "reparse":
                         _fail_step(
                             candidate,
                             ValueError(f"concurrently created symlink/junction at {nxt}"),
@@ -1187,14 +5267,23 @@ def _coordinated_read_only_placeholders(
                     reloaded = _load_single_placeholder_state(state_path)
                     if reloaded is not None and reloaded.get("managed") is True:
                         _prune_single_placeholder_leases(reloaded)
-                        actual_id = _query_dir_identity(nxt)
-                        if actual_id is not None and actual_id == reloaded.get("identity"):
+                        id_status, actual_id = _query_dir_identity_checked(nxt)
+                        if id_status == "ok" and actual_id == reloaded.get("identity"):
                             leases = reloaded.get("leases")
                             if isinstance(leases, list):
                                 if not any(
                                     e[0] == lease_pid and e[1] == lease_token for e in leases
                                 ):
                                     leases.append([lease_pid, lease_token])
+                                if has_wildcard_root or _extract_state_wildcard_writable(reloaded):
+                                    reloaded["wildcard_writable"] = True
+                                else:
+                                    merged_fb = _merge_forbidden_root_strings(
+                                        _extract_state_forbidden_roots(reloaded),
+                                        _resolved_bases,
+                                    )
+                                    if merged_fb:
+                                        reloaded["forbidden_roots"] = merged_fb
                                 _save_single_placeholder_state(state_path, reloaded)
                                 acquired_placeholders.append((nxt, lock_path, state_path))
                     continue
@@ -1216,6 +5305,21 @@ def _coordinated_read_only_placeholders(
                     "identity": created_identity,
                     "leases": [[lease_pid, lease_token]],
                 }
+                if has_wildcard_root or carried_wildcard_writable:
+                    new_state["wildcard_writable"] = True
+                else:
+                    merged_new_fb = _merge_forbidden_root_strings(
+                        carried_forbidden_roots,
+                        _resolved_bases,
+                    )
+                    if merged_new_fb:
+                        new_state["forbidden_roots"] = merged_new_fb
+                if isinstance(carried_graveyards, list) and carried_graveyards:
+                    new_state["quarantined_graveyards"] = carried_graveyards
+                if isinstance(carried_last_graveyard, str) and carried_last_graveyard:
+                    new_state["last_graveyard"] = carried_last_graveyard
+                if isinstance(carried_pending_claim, dict) and carried_pending_claim:
+                    new_state["pending_claim"] = carried_pending_claim
                 _save_single_placeholder_state(state_path, new_state)
                 acquired_placeholders.append((nxt, lock_path, state_path))
     except BaseException:

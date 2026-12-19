@@ -113,7 +113,9 @@ enum CliCommand {
     Help,
     Probe,
     DeriveSid(String),
-    RecoverAclJournal,
+    RecoverAclJournal {
+        reconcile_pending: bool,
+    },
     InternalNetProbe(String),
     InternalPipeProxyShim {
         pipe_path: String,
@@ -235,13 +237,14 @@ fn usage_text() -> &'static str {
      USAGE:\n\
        codex-win-sandbox --probe\n\
        codex-win-sandbox --derive-sid <profile-name>\n\
-       codex-win-sandbox --recover-acl-journal\n\
+       codex-win-sandbox --recover-acl-journal [--reconcile-pending]\n\
        codex-win-sandbox --cwd <dir> --mode <read-only|workspace-write> [OPTIONS] -- <program> [args...]\n\
      \n\
      OPTIONS:\n\
        --probe                     Run live Win32 + AppContainer negative self-probe and print JSON report\n\
        --derive-sid <name>         Derive and print the AppContainer SID string (S-1-15-2-...) for <name>\n\
        --recover-acl-journal       Recover stale DACLs and profiles from crashed sandbox runs and print JSON summary\n\
+       --reconcile-pending         With --recover-acl-journal, finalize absent pre-identity pending placeholders after operator inspection\n\
        --cwd <dir>                 Working directory for the child process\n\
        --mode <mode>               Sandbox mode: read-only | workspace-write\n\
        --readable-root <dir>       Explicit directory granted read+execute (repeatable)\n\
@@ -276,6 +279,7 @@ where
     let mut probe = false;
     let mut derive_sid: Option<String> = None;
     let mut recover_acl_journal = false;
+    let mut reconcile_pending = false;
     let mut internal_net_probe: Option<String> = None;
     let mut internal_pipe_proxy_shim: Option<String> = None;
 
@@ -316,6 +320,10 @@ where
             }
             "--recover-acl-journal" => {
                 recover_acl_journal = true;
+                idx += 1;
+            }
+            "--reconcile-pending" => {
+                reconcile_pending = true;
                 idx += 1;
             }
             "--internal-net-probe" => {
@@ -509,6 +517,10 @@ where
         );
     }
 
+    if reconcile_pending && !recover_acl_journal {
+        return Err("--reconcile-pending requires --recover-acl-journal".into());
+    }
+
     if probe {
         if has_run_flags {
             return Err("--probe cannot be combined with execution flags".into());
@@ -527,7 +539,7 @@ where
         if has_run_flags {
             return Err("--recover-acl-journal cannot be combined with execution flags".into());
         }
-        return Ok(CliCommand::RecoverAclJournal);
+        return Ok(CliCommand::RecoverAclJournal { reconcile_pending });
     }
 
     if let Some(addr) = internal_net_probe {
@@ -900,6 +912,37 @@ fn decode_u32_words_hex(hex: &str) -> Result<Vec<u32>, String> {
     Ok(words)
 }
 
+fn encode_fixed_hex_16(bytes: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0F) as usize] as char);
+    }
+    out
+}
+
+fn decode_fixed_hex_16(hex: &str) -> Result<[u8; 16], String> {
+    if !hex.is_ascii() || hex.len() != 32 {
+        return Err(format!(
+            "extended_file_id must be exactly 32 ASCII hex characters (got {} bytes)",
+            hex.len()
+        ));
+    }
+    let bytes = hex.as_bytes();
+    let mut out = [0u8; 16];
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let hi = (bytes[idx * 2] as char)
+            .to_digit(16)
+            .ok_or_else(|| "invalid hex digit in extended_file_id".to_string())?;
+        let lo = (bytes[idx * 2 + 1] as char)
+            .to_digit(16)
+            .ok_or_else(|| "invalid hex digit in extended_file_id".to_string())?;
+        *slot = ((hi << 4) | lo) as u8;
+    }
+    Ok(out)
+}
+
 /// Quote a single Windows command-line argument according to Microsoft C runtime
 /// (`CommandLineToArgvW`) rules.
 fn quote_windows_arg(arg: &str) -> String {
@@ -991,10 +1034,11 @@ fn build_windows_command_line(program: &str, args: &[String]) -> String {
 #[allow(clippy::upper_case_acronyms, non_camel_case_types)]
 mod win32 {
     use super::{
-        build_windows_command_line, decode_u32_words_hex, effective_lock_timeout_ms,
-        encode_u32_words_hex, format_json_error, format_status_fallback_line,
-        format_status_file_json, json_escape, mini_json, NetworkMode, ProbeReport, RunConfig,
-        SandboxMode, DEFAULT_ACL_LOCK_TIMEOUT_MS_U64, INTERNAL_NET_PROBE_BLOCKED_EXIT,
+        build_windows_command_line, decode_fixed_hex_16, decode_u32_words_hex,
+        effective_lock_timeout_ms, encode_fixed_hex_16, encode_u32_words_hex, format_json_error,
+        format_status_fallback_line, format_status_file_json, json_escape, mini_json, NetworkMode,
+        ProbeReport, RunConfig, SandboxMode, DEFAULT_ACL_LOCK_TIMEOUT_MS_U64,
+        INTERNAL_NET_PROBE_BLOCKED_EXIT,
     };
     use core::ffi::c_void;
     use std::collections::{HashMap, HashSet};
@@ -1004,7 +1048,7 @@ mod win32 {
     use std::io::{self, Read, Write};
     use std::mem::{size_of, zeroed};
     use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::fs::MetadataExt;
     use std::path::{Component, Path, PathBuf};
     use std::ptr::{null, null_mut};
@@ -1088,14 +1132,39 @@ mod win32 {
 
     const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
     const STILL_ACTIVE: DWORD = 259;
-    const ERROR_ACCESS_DENIED: DWORD = 5;
+    pub(crate) const ERROR_INVALID_FUNCTION: DWORD = 1;
+    pub(crate) const ERROR_FILE_NOT_FOUND: DWORD = 2;
+    pub(crate) const ERROR_PATH_NOT_FOUND: DWORD = 3;
+    pub(crate) const ERROR_ACCESS_DENIED: DWORD = 5;
+    #[cfg(test)]
+    pub(crate) const ERROR_GEN_FAILURE: DWORD = 31;
     const ERROR_SHARING_VIOLATION: DWORD = 32;
+    pub(crate) const ERROR_NOT_SUPPORTED: DWORD = 50;
+    pub(crate) const ERROR_INVALID_PARAMETER: DWORD = 87;
     const ERROR_BROKEN_PIPE: DWORD = 109;
     const ERROR_PIPE_BUSY: DWORD = 231;
     const ERROR_NO_DATA: DWORD = 232;
     const ERROR_PIPE_NOT_CONNECTED: DWORD = 233;
+    const ERROR_MR_MID_NOT_FOUND: DWORD = 317;
     const ERROR_OPERATION_ABORTED: DWORD = 995;
     const ERROR_IO_PENDING: DWORD = 997;
+
+    pub(crate) const FILE_SUPPORTS_OPEN_BY_FILE_ID: DWORD = 0x0100_0000;
+    const FILE_ID_INFO_CLASS: i32 = 18;
+    const FILE_ID_TYPE_FILE_ID: i32 = 0;
+    const FILE_ID_TYPE_EXTENDED_FILE_ID: i32 = 2;
+
+    // NT native NtCreateFile constants for atomic FILE_CREATE | FILE_DELETE_ON_CLOSE directories
+    const OBJ_CASE_INSENSITIVE: DWORD = 0x0000_0040;
+    const FILE_CREATE: DWORD = 2;
+    const FILE_DIRECTORY_FILE: DWORD = 0x0000_0001;
+    const FILE_SYNCHRONOUS_IO_NONALERT: DWORD = 0x0000_0020;
+    const FILE_DELETE_ON_CLOSE: DWORD = 0x0000_1000;
+    const FILE_OPEN_REPARSE_POINT: DWORD = 0x0020_0000;
+    const STATUS_SUCCESS: i32 = 0;
+    const STATUS_OBJECT_NAME_COLLISION: i32 = 0xC000_0035_u32 as i32;
+
+    const FILE_DISPOSITION_INFO_CLASS: i32 = 4;
 
     const CTRL_C_EVENT: DWORD = 0;
     const CTRL_BREAK_EVENT: DWORD = 1;
@@ -1146,6 +1215,7 @@ mod win32 {
 
     const DELETE: DWORD = 0x0001_0000;
     const READ_CONTROL: DWORD = 0x0002_0000;
+    const WRITE_DAC: DWORD = 0x0004_0000;
     const SYNCHRONIZE: DWORD = 0x0010_0000;
 
     const FILE_READ_DATA: DWORD = 0x0001;
@@ -1154,7 +1224,7 @@ mod win32 {
     const FILE_READ_EA: DWORD = 0x0008;
     const FILE_WRITE_EA: DWORD = 0x0010;
     const FILE_EXECUTE: DWORD = 0x0020;
-    const FILE_READ_ATTRIBUTES: DWORD = 0x0080;
+    pub(crate) const FILE_READ_ATTRIBUTES: DWORD = 0x0080;
     const FILE_WRITE_ATTRIBUTES: DWORD = 0x0100;
 
     const FILE_GENERIC_READ: DWORD =
@@ -1326,6 +1396,53 @@ mod win32 {
     }
 
     #[repr(C)]
+    struct FileDispositionInfo {
+        delete_file: u8,
+    }
+
+    #[repr(C)]
+    struct FileIdInfo {
+        volume_serial_number: u64,
+        file_id: [u8; 16],
+    }
+
+    #[repr(C)]
+    union FileIdUnion {
+        file_id: i64,
+        extended_file_id: [u8; 16],
+    }
+
+    #[repr(C)]
+    pub(crate) struct FileIdDescriptor {
+        dw_size: DWORD,
+        id_type: i32,
+        id: FileIdUnion,
+    }
+
+    #[repr(C)]
+    struct UnicodeString {
+        length: WORD,
+        maximum_length: WORD,
+        buffer: *const u16,
+    }
+
+    #[repr(C)]
+    struct ObjectAttributes {
+        length: DWORD,
+        root_directory: HANDLE,
+        object_name: *const UnicodeString,
+        attributes: DWORD,
+        security_descriptor: LPVOID,
+        security_quality_of_service: LPVOID,
+    }
+
+    #[repr(C)]
+    struct IoStatusBlock {
+        status: i32,
+        information: usize,
+    }
+
+    #[repr(C)]
     struct Overlapped {
         internal: usize,
         internal_high: usize,
@@ -1352,6 +1469,31 @@ mod win32 {
         psz_app_container_name: LPCWSTR,
         ppsid_app_container_sid: *mut PSID,
     ) -> HRESULT;
+
+    type GetAppContainerFolderPathFn = unsafe extern "system" fn(
+        psz_app_container_sid: LPCWSTR,
+        ppsz_path: *mut LPWSTR,
+    ) -> HRESULT;
+
+    type CoTaskMemFreeFn = unsafe extern "system" fn(pv: LPVOID);
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtCreateFile(
+            file_handle: *mut HANDLE,
+            desired_access: DWORD,
+            object_attributes: *const ObjectAttributes,
+            io_status_block: *mut IoStatusBlock,
+            allocation_size: *const i64,
+            file_attributes: DWORD,
+            share_access: DWORD,
+            create_disposition: DWORD,
+            create_options: DWORD,
+            ea_buffer: LPVOID,
+            ea_length: DWORD,
+        ) -> i32;
+        fn RtlNtStatusToDosError(status: i32) -> DWORD;
+    }
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -1420,7 +1562,6 @@ mod win32 {
         ) -> HANDLE;
         #[cfg(test)]
         fn ConnectNamedPipe(h_named_pipe: HANDLE, lp_overlapped: *mut Overlapped) -> BOOL;
-        #[cfg(test)]
         fn FlushFileBuffers(h_file: HANDLE) -> BOOL;
 
         fn CreateJobObjectW(lp_job_attributes: LPVOID, lp_name: LPCWSTR) -> HANDLE;
@@ -1463,6 +1604,36 @@ mod win32 {
             h_file: HANDLE,
             lp_file_information: *mut ByHandleFileInformation,
         ) -> BOOL;
+        fn GetFileInformationByHandleEx(
+            h_file: HANDLE,
+            file_information_class: i32,
+            lp_file_information: LPVOID,
+            dw_buffer_size: DWORD,
+        ) -> BOOL;
+        fn GetVolumeInformationByHandleW(
+            h_file: HANDLE,
+            lp_volume_name_buffer: LPWSTR,
+            n_volume_name_size: DWORD,
+            lp_volume_serial_number: *mut DWORD,
+            lp_maximum_component_length: *mut DWORD,
+            lp_file_system_flags: *mut DWORD,
+            lp_file_system_name_buffer: LPWSTR,
+            n_file_system_name_size: DWORD,
+        ) -> BOOL;
+        fn SetFileInformationByHandle(
+            h_file: HANDLE,
+            file_information_class: i32,
+            lp_file_information: LPVOID,
+            dw_buffer_size: DWORD,
+        ) -> BOOL;
+        fn OpenFileById(
+            h_volume_hint: HANDLE,
+            lp_file_id: *const FileIdDescriptor,
+            dw_desired_access: DWORD,
+            dw_share_mode: DWORD,
+            lp_security_attributes: LPVOID,
+            dw_flags_and_attributes: DWORD,
+        ) -> HANDLE;
 
         fn CreateProcessW(
             lp_application_name: LPCWSTR,
@@ -1480,6 +1651,13 @@ mod win32 {
         fn TerminateProcess(h_process: HANDLE, u_exit_code: u32) -> BOOL;
         fn WaitForSingleObject(h_handle: HANDLE, dw_milliseconds: DWORD) -> DWORD;
         fn GetExitCodeProcess(h_process: HANDLE, lp_exit_code: *mut DWORD) -> BOOL;
+        fn GetProcessTimes(
+            h_process: HANDLE,
+            lp_creation_time: *mut FileTime,
+            lp_exit_time: *mut FileTime,
+            lp_kernel_time: *mut FileTime,
+            lp_user_time: *mut FileTime,
+        ) -> BOOL;
 
         fn LoadLibraryW(lp_lib_file_name: LPCWSTR) -> HMODULE;
         fn FreeLibrary(h_lib_module: HMODULE) -> BOOL;
@@ -1537,6 +1715,16 @@ mod win32 {
             pp_sacl: *mut PACL,
             pp_security_descriptor: *mut PSECURITY_DESCRIPTOR,
         ) -> DWORD;
+        fn GetSecurityInfo(
+            handle: HANDLE,
+            object_type: i32,
+            security_info: DWORD,
+            ppsid_owner: *mut PSID,
+            ppsid_group: *mut PSID,
+            pp_dacl: *mut PACL,
+            pp_sacl: *mut PACL,
+            pp_security_descriptor: *mut PSECURITY_DESCRIPTOR,
+        ) -> DWORD;
         fn SetEntriesInAclW(
             c_count_of_explicit_entries: DWORD,
             p_list_of_explicit_entries: *mut ExplicitAccessW,
@@ -1545,6 +1733,15 @@ mod win32 {
         ) -> DWORD;
         fn SetNamedSecurityInfoW(
             p_object_name: LPWSTR,
+            object_type: i32,
+            security_info: DWORD,
+            psid_owner: PSID,
+            psid_group: PSID,
+            p_dacl: PACL,
+            p_sacl: PACL,
+        ) -> DWORD;
+        fn SetSecurityInfo(
+            handle: HANDLE,
             object_type: i32,
             security_info: DWORD,
             psid_owner: PSID,
@@ -1752,9 +1949,11 @@ mod win32 {
 
     struct UserEnvApi {
         _lib: SafeLibrary,
+        _com_lib: Option<SafeLibrary>,
         create_profile: CreateAppContainerProfileFn,
         delete_profile: DeleteAppContainerProfileFn,
         derive_sid: DeriveAppContainerSidFn,
+        get_folder_path: Option<(GetAppContainerFolderPathFn, CoTaskMemFreeFn)>,
     }
 
     impl UserEnvApi {
@@ -1764,6 +1963,7 @@ mod win32 {
             let create_proc = lib.proc_address(b"CreateAppContainerProfile\0");
             let delete_proc = lib.proc_address(b"DeleteAppContainerProfile\0");
             let derive_proc = lib.proc_address(b"DeriveAppContainerSidFromAppContainerName\0");
+            let folder_proc = lib.proc_address(b"GetAppContainerFolderPath\0");
 
             if create_proc.is_null() || delete_proc.is_null() || derive_proc.is_null() {
                 return Err(
@@ -1771,12 +1971,85 @@ mod win32 {
                 );
             }
 
+            // Dynamically load combase.dll / ole32.dll ONLY on the host when UserEnvApi is used.
+            // Never link ole32.dll statically into codex-win-sandbox.exe, because codex-win-sandbox.exe
+            // also runs inside the AppContainer (e.g. --internal-pipe-proxy-shim) under a Job Object
+            // with JOB_OBJECT_UILIMIT_DESKTOP where user32.dll/ole32.dll DllMain fails with 0xC0000142!
+            let mut com_lib: Option<SafeLibrary> = None;
+            let get_folder_path = if folder_proc.is_null() {
+                None
+            } else {
+                let loaded_com = SafeLibrary::load("combase.dll")
+                    .or_else(|| SafeLibrary::load("ole32.dll"));
+                if let Some(clib) = loaded_com {
+                    let free_proc = clib.proc_address(b"CoTaskMemFree\0");
+                    if free_proc.is_null() {
+                        None
+                    } else {
+                        com_lib = Some(clib);
+                        Some((
+                            unsafe {
+                                std::mem::transmute::<FARPROC, GetAppContainerFolderPathFn>(
+                                    folder_proc,
+                                )
+                            },
+                            unsafe {
+                                std::mem::transmute::<FARPROC, CoTaskMemFreeFn>(free_proc)
+                            },
+                        ))
+                    }
+                } else {
+                    None
+                }
+            };
+
             Ok(Self {
                 _lib: lib,
+                _com_lib: com_lib,
                 create_profile: unsafe { std::mem::transmute::<FARPROC, CreateAppContainerProfileFn>(create_proc) },
                 delete_profile: unsafe { std::mem::transmute::<FARPROC, DeleteAppContainerProfileFn>(delete_proc) },
                 derive_sid: unsafe { std::mem::transmute::<FARPROC, DeriveAppContainerSidFn>(derive_proc) },
+                get_folder_path,
             })
+        }
+
+        fn get_appcontainer_folder_path(&self, sid_str: &str) -> Option<PathBuf> {
+            struct CoTaskMemGuard {
+                ptr: LPWSTR,
+                free_fn: CoTaskMemFreeFn,
+            }
+            impl Drop for CoTaskMemGuard {
+                fn drop(&mut self) {
+                    if !self.ptr.is_null() {
+                        unsafe {
+                            (self.free_fn)(self.ptr.cast::<c_void>());
+                        }
+                    }
+                }
+            }
+
+            let (func, free_fn) = self.get_folder_path?;
+            let sid_w = to_wide_null(sid_str);
+            let mut raw_path: LPWSTR = null_mut();
+            let hr = unsafe { func(sid_w.as_ptr(), &mut raw_path) };
+            let _guard = CoTaskMemGuard {
+                ptr: raw_path,
+                free_fn,
+            };
+            if hr != 0 || raw_path.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            unsafe {
+                while *raw_path.add(len) != 0 {
+                    len += 1;
+                }
+                if len == 0 {
+                    return None;
+                }
+                let slice = std::slice::from_raw_parts(raw_path, len);
+                Some(PathBuf::from(OsString::from_wide(slice)))
+            }
         }
 
         fn derive_sid(&self, profile_name: &str) -> Result<SafeSid, String> {
@@ -2071,24 +2344,121 @@ mod win32 {
         }
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(crate) struct DirIdentity {
-        pub(crate) volume_serial: u32,
-        pub(crate) file_index_high: u32,
-        pub(crate) file_index_low: u32,
-        pub(crate) creation_time_low: u32,
-        pub(crate) creation_time_high: u32,
+    /// V7 + V8 + V9: Atomically create a single directory segment directly under `parent_handle`
+    /// with `FILE_CREATE` + `FILE_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE | FILE_OPEN_REPARSE_POINT |
+    /// FILE_SYNCHRONOUS_IO_NONALERT`, non-inheritable (`OBJ_CASE_INSENSITIVE`, NO `OBJ_INHERIT`),
+    /// and `ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE` (NO `FILE_SHARE_DELETE`).
+    ///
+    /// - `Ok(Some(handle))`: directory was freshly created and is exclusively held; dropping the
+    ///   handle (or process termination / hard kill) causes NT kernel to auto-delete it if empty.
+    /// - `Ok(None)`: `STATUS_OBJECT_NAME_COLLISION` — an entry with `segment_name` already exists.
+    /// - `Err(err)`: invalid segment name or any other NTSTATUS failure.
+    pub(crate) fn nt_create_dir_delete_on_close(
+        parent_handle: HANDLE,
+        segment_name: &OsStr,
+    ) -> io::Result<Option<SafeHandle>> {
+        let wide: Vec<u16> = segment_name.encode_wide().collect();
+        if wide.is_empty()
+            || wide
+                .iter()
+                .any(|&c| c == 0 || c == b'\\' as u16 || c == b'/' as u16)
+            || wide == [b'.' as u16]
+            || wide == [b'.' as u16, b'.' as u16]
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "invalid placeholder directory segment name '{}'",
+                    segment_name.to_string_lossy()
+                ),
+            ));
+        }
+
+        let byte_len = wide
+            .len()
+            .checked_mul(2)
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "placeholder directory segment name exceeds UNICODE_STRING limit",
+                )
+            })?;
+
+        let unicode_name = UnicodeString {
+            length: byte_len,
+            maximum_length: byte_len,
+            buffer: wide.as_ptr(),
+        };
+        let obj_attr = ObjectAttributes {
+            length: size_of::<ObjectAttributes>() as DWORD,
+            root_directory: parent_handle,
+            object_name: &unicode_name,
+            attributes: OBJ_CASE_INSENSITIVE,
+            security_descriptor: null_mut(),
+            security_quality_of_service: null_mut(),
+        };
+        let mut raw_handle: HANDLE = null_mut();
+        let mut iosb = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        let desired_access = DELETE
+            | FILE_READ_DATA
+            | FILE_READ_ATTRIBUTES
+            | READ_CONTROL
+            | WRITE_DAC
+            | SYNCHRONIZE;
+        let share_access = FILE_SHARE_READ | FILE_SHARE_WRITE;
+        let create_options = FILE_DIRECTORY_FILE
+            | FILE_SYNCHRONOUS_IO_NONALERT
+            | FILE_DELETE_ON_CLOSE
+            | FILE_OPEN_REPARSE_POINT;
+
+        let status = unsafe {
+            NtCreateFile(
+                &mut raw_handle,
+                desired_access,
+                &obj_attr,
+                &mut iosb,
+                null(),
+                FILE_ATTRIBUTE_DIRECTORY,
+                share_access,
+                FILE_CREATE,
+                create_options,
+                null_mut(),
+                0,
+            )
+        };
+
+        if status == STATUS_SUCCESS {
+            let handle = SafeHandle::from_raw(raw_handle).ok_or_else(|| {
+                io::Error::other("NtCreateFile(FILE_CREATE) returned null/invalid handle")
+            })?;
+            Ok(Some(handle))
+        } else if status == STATUS_OBJECT_NAME_COLLISION {
+            Ok(None)
+        } else {
+            let dos_err = unsafe { RtlNtStatusToDosError(status) };
+            if dos_err != 0 && dos_err != ERROR_MR_MID_NOT_FOUND {
+                Err(io::Error::from_raw_os_error(dos_err as i32))
+            } else {
+                Err(io::Error::other(format!(
+                    "NtCreateFile(FILE_CREATE) failed with NTSTATUS 0x{:08x}",
+                    status as u32
+                )))
+            }
+        }
     }
 
-    /// U1: Query the stable NTFS/Win32 filesystem identity of a real directory without
-    /// following reparse points. Rejects reparse points and non-directories with
-    /// `io::ErrorKind::InvalidData`.
-    pub(crate) fn query_dir_identity(path: &Path) -> io::Result<DirIdentity> {
+    /// Open an existing directory without following reparse points and verify via
+    /// `GetFileInformationByHandle` that it is a real non-reparse directory.
+    pub(crate) fn open_existing_dir_handle_no_reparse(path: &Path) -> io::Result<SafeHandle> {
         let wide = to_wide_null(path);
         let raw_handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
-                FILE_READ_ATTRIBUTES,
+                FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 null_mut(),
                 OPEN_EXISTING,
@@ -2096,11 +2466,66 @@ mod win32 {
                 null_mut(),
             )
         };
-        let Some(handle) = SafeHandle::from_raw(raw_handle) else {
-            return Err(io::Error::last_os_error());
+        let handle = SafeHandle::from_raw(raw_handle).ok_or_else(io::Error::last_os_error)?;
+        let _ = query_dir_identity_from_handle(handle.raw(), path)?;
+        Ok(handle)
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct DirIdentity {
+        pub(crate) volume_serial: u32,
+        pub(crate) file_index_high: u32,
+        pub(crate) file_index_low: u32,
+        pub(crate) creation_time_low: u32,
+        pub(crate) creation_time_high: u32,
+        pub(crate) extended_file_id: Option<[u8; 16]>,
+    }
+
+    impl DirIdentity {
+        pub(crate) fn file_id_u64(&self) -> u64 {
+            (u64::from(self.file_index_high) << 32) | u64::from(self.file_index_low)
+        }
+
+        /// Compare observed identity `self` against journaled `expected`.
+        /// Backward-compatible with legacy journals where `expected.extended_file_id` is `None`.
+        /// If `expected.extended_file_id` is `Some(_)`, `self` MUST have an equal 128-bit ID.
+        pub(crate) fn matches(&self, expected: &Self) -> bool {
+            if self.volume_serial != expected.volume_serial
+                || self.file_index_high != expected.file_index_high
+                || self.file_index_low != expected.file_index_low
+                || self.creation_time_low != expected.creation_time_low
+                || self.creation_time_high != expected.creation_time_high
+            {
+                return false;
+            }
+            match (self.extended_file_id, expected.extended_file_id) {
+                (Some(actual_ext), Some(expected_ext)) => actual_ext == expected_ext,
+                (_, None) => true,
+                (None, Some(_)) => false,
+            }
+        }
+    }
+
+    fn query_extended_file_id_from_handle(handle: HANDLE) -> Option<[u8; 16]> {
+        let mut id_info: FileIdInfo = unsafe { zeroed() };
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FILE_ID_INFO_CLASS,
+                (&mut id_info as *mut FileIdInfo).cast::<c_void>(),
+                size_of::<FileIdInfo>() as DWORD,
+            )
         };
+        if ok == FALSE {
+            None
+        } else {
+            Some(id_info.file_id)
+        }
+    }
+
+    fn query_dir_identity_from_handle(handle: HANDLE, path: &Path) -> io::Result<DirIdentity> {
         let mut info: ByHandleFileInformation = unsafe { zeroed() };
-        let ok = unsafe { GetFileInformationByHandle(handle.raw(), &mut info) };
+        let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
         if ok == FALSE {
             return Err(io::Error::last_os_error());
         }
@@ -2119,49 +2544,162 @@ mod win32 {
                 format!("path '{}' is not a directory", path.display()),
             ));
         }
+        let extended_file_id = query_extended_file_id_from_handle(handle);
         Ok(DirIdentity {
             volume_serial: info.dw_volume_serial_number,
             file_index_high: info.n_file_index_high,
             file_index_low: info.n_file_index_low,
             creation_time_low: info.ft_creation_time.dw_low_date_time,
             creation_time_high: info.ft_creation_time.dw_high_date_time,
+            extended_file_id,
         })
+    }
+
+    /// U1: Query the stable NTFS/Win32 filesystem identity of a real directory without
+    /// following reparse points. Rejects reparse points and non-directories with
+    /// `io::ErrorKind::InvalidData`.
+    #[cfg(test)]
+    pub(crate) fn query_dir_identity(path: &Path) -> io::Result<DirIdentity> {
+        let wide = to_wide_null(path);
+        let raw_handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null_mut(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                null_mut(),
+            )
+        };
+        let Some(handle) = SafeHandle::from_raw(raw_handle) else {
+            return Err(io::Error::last_os_error());
+        };
+        query_dir_identity_from_handle(handle.raw(), path)
+    }
+
+    pub(crate) enum VerifiedDirHandle {
+        Matched(SafeHandle),
+        NotFound,
+        Replaced,
+    }
+
+    /// U1a + V10: Open an existing directory handle (never following reparse points) while
+    /// excluding `FILE_SHARE_DELETE` so no external process can rename, delete, or cancel
+    /// delete-pending on the directory while we hold the handle.
+    ///
+    /// - When `allow_shared_delete_fallback == false` (REQUIRED for ALL placeholder deletion and
+    ///   exclusive verification paths — V10!): NEVER fall back to `FILE_SHARE_DELETE`. Any
+    ///   `ERROR_SHARING_VIOLATION` returns `Err` so callers retain the ACL journal and retry later.
+    /// - When `allow_shared_delete_fallback == true` (DACL restoration ONLY, where `SetSecurityInfo`
+    ///   does not set cancellable delete-pending): fall back to `FILE_SHARE_DELETE` on
+    ///   `ERROR_SHARING_VIOLATION` while still verifying `DirIdentity` and restoring DACLs strictly
+    ///   on the verified open handle.
+    fn open_dir_handle_for_mutation(
+        path: &Path,
+        desired_access: DWORD,
+        allow_shared_delete_fallback: bool,
+    ) -> io::Result<Option<SafeHandle>> {
+        let wide = to_wide_null(path);
+        let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+        let raw_handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                desired_access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                null_mut(),
+                OPEN_EXISTING,
+                flags,
+                null_mut(),
+            )
+        };
+        if let Some(handle) = SafeHandle::from_raw(raw_handle) {
+            return Ok(Some(handle));
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        if allow_shared_delete_fallback && err.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+        {
+            let retry_raw = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    desired_access,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    null_mut(),
+                    OPEN_EXISTING,
+                    flags,
+                    null_mut(),
+                )
+            };
+            if let Some(handle) = SafeHandle::from_raw(retry_raw) {
+                return Ok(Some(handle));
+            }
+            let retry_err = io::Error::last_os_error();
+            if retry_err.kind() == io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(retry_err);
+        }
+        Err(err)
+    }
+
+    fn open_verified_placeholder_handle_inner(
+        path: &Path,
+        expected: &DirIdentity,
+        desired_access: DWORD,
+        allow_shared_delete_fallback: bool,
+    ) -> io::Result<VerifiedDirHandle> {
+        let Some(handle) =
+            open_dir_handle_for_mutation(path, desired_access, allow_shared_delete_fallback)?
+        else {
+            return Ok(VerifiedDirHandle::NotFound);
+        };
+        match query_dir_identity_from_handle(handle.raw(), path) {
+            Ok(actual) if actual.matches(expected) => Ok(VerifiedDirHandle::Matched(handle)),
+            Ok(_) => Ok(VerifiedDirHandle::Replaced),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(VerifiedDirHandle::Replaced),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// V10: Open `path` strictly WITHOUT `FILE_SHARE_DELETE` (NEVER falling back on
+    /// `ERROR_SHARING_VIOLATION`) and verify its exact Win32 `DirIdentity` on the open handle.
+    pub(crate) fn open_verified_placeholder_handle_exclusive(
+        path: &Path,
+        expected: &DirIdentity,
+        desired_access: DWORD,
+    ) -> io::Result<VerifiedDirHandle> {
+        open_verified_placeholder_handle_inner(path, expected, desired_access, false)
+    }
+
+    /// U1a: Open `path` for DACL restoration ONLY (tries exclusive first; falls back to
+    /// `FILE_SHARE_DELETE` on `ERROR_SHARING_VIOLATION` because `SetSecurityInfo` does not set
+    /// cancellable delete-pending) and verify its exact Win32 `DirIdentity` on the open handle.
+    pub(crate) fn open_verified_placeholder_handle_for_dacl(
+        path: &Path,
+        expected: &DirIdentity,
+        desired_access: DWORD,
+    ) -> io::Result<VerifiedDirHandle> {
+        open_verified_placeholder_handle_inner(path, expected, desired_access, true)
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) struct JournalPlaceholder {
         pub(crate) path: PathBuf,
+        pub(crate) staging_path: Option<PathBuf>,
         pub(crate) identity: Option<DirIdentity>,
+        pub(crate) pending_create: bool,
+        pub(crate) unconfirmed_post_drop: bool,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum PlaceholderState {
-        Matches,
+    pub(crate) enum VerifiedDeleteOutcome {
+        Deleted,
         NotFound,
-        ReplacedOrUnverified,
-    }
-
-    fn inspect_placeholder_state(
-        path: &Path,
-        expected: Option<DirIdentity>,
-    ) -> Result<PlaceholderState, String> {
-        let Some(expected_id) = expected else {
-            // Legacy journal entries without recorded filesystem identity cannot be verified;
-            // never mutate or delete blindly.
-            return Ok(PlaceholderState::ReplacedOrUnverified);
-        };
-        match query_dir_identity(path) {
-            Ok(actual) if actual == expected_id => Ok(PlaceholderState::Matches),
-            Ok(_) => Ok(PlaceholderState::ReplacedOrUnverified),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(PlaceholderState::NotFound),
-            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                Ok(PlaceholderState::ReplacedOrUnverified)
-            }
-            Err(e) => Err(format!(
-                "failed to verify placeholder identity for '{}': {e}",
-                path.display()
-            )),
-        }
+        Replaced,
+        NotEmptyPreserved,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2174,6 +2712,7 @@ mod win32 {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) struct AclJournalEntry {
         pub(crate) pid: u32,
+        pub(crate) pid_creation_time: Option<u64>,
         pub(crate) sid: String,
         pub(crate) profile_name: String,
         pub(crate) created_by_us: bool,
@@ -2218,21 +2757,52 @@ mod win32 {
                 .created_placeholders
                 .iter()
                 .filter_map(|p| {
-                    let id = p.identity?;
-                    Some(format!(
-                        "{{\"path\": \"{}\", \"volume_serial\": {}, \"file_index_high\": {}, \"file_index_low\": {}, \"creation_time_low\": {}, \"creation_time_high\": {}}}",
-                        json_escape(&p.path.to_string_lossy()),
-                        id.volume_serial,
-                        id.file_index_high,
-                        id.file_index_low,
-                        id.creation_time_low,
-                        id.creation_time_high,
-                    ))
+                    if p.staging_path.is_none()
+                        && p.identity.is_none()
+                        && !p.pending_create
+                        && !p.unconfirmed_post_drop
+                    {
+                        return None;
+                    }
+                    let mut fields = vec![format!(
+                        "\"path\": \"{}\"",
+                        json_escape(&p.path.to_string_lossy())
+                    )];
+                    if let Some(ref sp) = p.staging_path {
+                        fields.push(format!(
+                            "\"staging_path\": \"{}\"",
+                            json_escape(&sp.to_string_lossy())
+                        ));
+                    }
+                    if let Some(id) = p.identity {
+                        fields.push(format!("\"volume_serial\": {}", id.volume_serial));
+                        fields.push(format!("\"file_index_high\": {}", id.file_index_high));
+                        fields.push(format!("\"file_index_low\": {}", id.file_index_low));
+                        fields.push(format!("\"creation_time_low\": {}", id.creation_time_low));
+                        fields.push(format!("\"creation_time_high\": {}", id.creation_time_high));
+                        if let Some(ext) = id.extended_file_id {
+                            fields.push(format!(
+                                "\"extended_file_id\": \"{}\"",
+                                encode_fixed_hex_16(&ext)
+                            ));
+                        }
+                    }
+                    if p.pending_create {
+                        fields.push("\"pending_create\": true".to_string());
+                    }
+                    if p.unconfirmed_post_drop {
+                        fields.push("\"unconfirmed_post_drop\": true".to_string());
+                    }
+                    Some(format!("{{{}}}", fields.join(", ")))
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
+            let pid_ct_field = match self.pid_creation_time {
+                Some(ct) => format!("\"pid_creation_time\": {ct}, "),
+                None => String::new(),
+            };
             format!(
-                "{{\"pid\": {}, \"sid\": \"{}\", \"profile_name\": \"{}\", \"created_by_us\": {}, \"granted_roots\": [{}], \"protected_paths\": [{}], \"created_placeholders\": [{}], \"created_placeholder_identities\": [{}]}}",
+                "{{\"pid\": {}, {pid_ct_field}\"sid\": \"{}\", \"profile_name\": \"{}\", \"created_by_us\": {}, \"granted_roots\": [{}], \"protected_paths\": [{}], \"created_placeholders\": [{}], \"created_placeholder_identities\": [{}]}}",
                 self.pid,
                 json_escape(&self.sid),
                 json_escape(&self.profile_name),
@@ -2246,57 +2816,115 @@ mod win32 {
 
         pub(crate) fn from_json(input: &str) -> Result<Self, String> {
             let root = mini_json::parse(input)?;
+            if root.as_obj().is_none() {
+                return Err("ACL journal root must be a JSON object".to_string());
+            }
             let pid_u64 = root
                 .get("pid")
                 .and_then(mini_json::Value::as_u64)
                 .ok_or_else(|| "ACL journal missing numeric 'pid'".to_string())?;
             let pid = u32::try_from(pid_u64)
                 .map_err(|_| format!("ACL journal 'pid' {pid_u64} out of u32 range"))?;
+            let pid_creation_time = match root.get("pid_creation_time") {
+                None | Some(mini_json::Value::Null) => None,
+                Some(mini_json::Value::U64(v)) if *v > 0 => Some(*v),
+                Some(mini_json::Value::U64(_)) => {
+                    return Err("ACL journal 'pid_creation_time' must be greater than 0".to_string());
+                }
+                Some(_) => {
+                    return Err(
+                        "ACL journal 'pid_creation_time' must be a positive integer or null"
+                            .to_string(),
+                    );
+                }
+            };
             let sid = root
                 .get("sid")
                 .and_then(mini_json::Value::as_str)
                 .ok_or_else(|| "ACL journal missing string 'sid'".to_string())?
                 .to_string();
-            let profile_name = root
-                .get("profile_name")
-                .and_then(mini_json::Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let created_by_us = root
-                .get("created_by_us")
-                .and_then(mini_json::Value::as_bool)
-                .unwrap_or(false);
+            if sid.trim().is_empty() {
+                return Err("ACL journal 'sid' must not be empty".to_string());
+            }
+            let profile_name = match root.get("profile_name") {
+                None => String::new(),
+                Some(mini_json::Value::Str(s)) => s.clone(),
+                Some(_) => {
+                    return Err("ACL journal 'profile_name' must be a string".to_string());
+                }
+            };
+            let created_by_us = match root.get("created_by_us") {
+                None => false,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| "ACL journal 'created_by_us' must be a boolean".to_string())?,
+            };
 
             let mut granted_roots = Vec::new();
-            if let Some(arr) = root.get("granted_roots").and_then(mini_json::Value::as_array) {
+            if let Some(raw_roots) = root.get("granted_roots") {
+                let arr = raw_roots
+                    .as_array()
+                    .ok_or_else(|| "ACL journal 'granted_roots' must be an array".to_string())?;
                 for item in arr {
-                    let s = item
-                        .as_str()
-                        .ok_or_else(|| "ACL journal 'granted_roots' item must be string".to_string())?;
+                    let s = item.as_str().ok_or_else(|| {
+                        "ACL journal 'granted_roots' item must be string".to_string()
+                    })?;
+                    if s.is_empty() {
+                        return Err(
+                            "ACL journal 'granted_roots' item must not be empty".to_string()
+                        );
+                    }
                     granted_roots.push(PathBuf::from(s));
                 }
             }
 
             let mut protected_paths = Vec::new();
-            if let Some(arr) = root
-                .get("protected_paths")
-                .and_then(mini_json::Value::as_array)
-            {
+            if let Some(raw_protected) = root.get("protected_paths") {
+                let arr = raw_protected
+                    .as_array()
+                    .ok_or_else(|| "ACL journal 'protected_paths' must be an array".to_string())?;
                 for item in arr {
+                    if item.as_obj().is_none() {
+                        return Err(
+                            "ACL journal 'protected_paths' item must be an object".to_string()
+                        );
+                    }
                     let path_s = item
                         .get("path")
                         .and_then(mini_json::Value::as_str)
-                        .ok_or_else(|| "ACL journal protected_paths item missing 'path'".to_string())?;
-                    let was_protected = item
-                        .get("was_protected")
-                        .and_then(mini_json::Value::as_bool)
                         .ok_or_else(|| {
-                            "ACL journal protected_paths item missing 'was_protected'".to_string()
+                            "ACL journal protected_paths item missing string 'path'".to_string()
                         })?;
-                    let restore_acl_hex = item
-                        .get("restore_acl_hex")
-                        .and_then(mini_json::Value::as_str)
-                        .map(ToString::to_string);
+                    if path_s.is_empty() {
+                        return Err(
+                            "ACL journal protected_paths item 'path' must not be empty".to_string()
+                        );
+                    }
+                    let was_protected = match item.get("was_protected") {
+                        Some(mini_json::Value::Bool(b)) => *b,
+                        Some(_) => {
+                            return Err(
+                                "ACL journal protected_paths item 'was_protected' must be a boolean"
+                                    .to_string(),
+                            );
+                        }
+                        None => {
+                            return Err(
+                                "ACL journal protected_paths item missing 'was_protected'"
+                                    .to_string(),
+                            );
+                        }
+                    };
+                    let restore_acl_hex = match item.get("restore_acl_hex") {
+                        None | Some(mini_json::Value::Null) => None,
+                        Some(mini_json::Value::Str(s)) => Some(s.clone()),
+                        Some(_) => {
+                            return Err(
+                                "ACL journal protected_paths item 'restore_acl_hex' must be a string or null"
+                                    .to_string(),
+                            );
+                        }
+                    };
                     protected_paths.push(JournalProtectedPath {
                         path: PathBuf::from(path_s),
                         was_protected,
@@ -2320,50 +2948,201 @@ mod win32 {
             };
 
             let mut identities_ordered: Vec<JournalPlaceholder> = Vec::new();
-            let mut identity_by_key: HashMap<String, DirIdentity> = HashMap::new();
-            if let Some(arr) = root
-                .get("created_placeholder_identities")
-                .and_then(mini_json::Value::as_array)
-            {
+            let mut meta_by_key: HashMap<
+                String,
+                (Option<PathBuf>, Option<DirIdentity>, bool, bool),
+            > = HashMap::new();
+            if let Some(raw_identities) = root.get("created_placeholder_identities") {
+                let arr = raw_identities.as_array().ok_or_else(|| {
+                    "ACL journal 'created_placeholder_identities' must be an array".to_string()
+                })?;
                 for item in arr {
+                    if item.as_obj().is_none() {
+                        return Err(
+                            "ACL journal 'created_placeholder_identities' item must be an object"
+                                .to_string(),
+                        );
+                    }
                     let path_s = item
                         .get("path")
                         .and_then(mini_json::Value::as_str)
                         .ok_or_else(|| {
-                            "ACL journal created_placeholder_identities item missing 'path'"
+                            "ACL journal created_placeholder_identities item missing string 'path'"
                                 .to_string()
                         })?;
-                    let identity = DirIdentity {
-                        volume_serial: parse_u32_field(item, "volume_serial")?,
-                        file_index_high: parse_u32_field(item, "file_index_high")?,
-                        file_index_low: parse_u32_field(item, "file_index_low")?,
-                        creation_time_low: parse_u32_field(item, "creation_time_low")?,
-                        creation_time_high: parse_u32_field(item, "creation_time_high")?,
+                    if path_s.is_empty() {
+                        return Err(
+                            "ACL journal created_placeholder_identities 'path' must not be empty"
+                                .to_string(),
+                        );
+                    }
+                    let staging_path = match item.get("staging_path") {
+                        None | Some(mini_json::Value::Null) => None,
+                        Some(mini_json::Value::Str(s)) if !s.is_empty() => {
+                            Some(PathBuf::from(s))
+                        }
+                        Some(mini_json::Value::Str(_)) => {
+                            return Err(
+                                "ACL journal created_placeholder_identities 'staging_path' must not be empty"
+                                    .to_string(),
+                            );
+                        }
+                        Some(_) => {
+                            return Err(
+                                "ACL journal created_placeholder_identities 'staging_path' must be a non-empty string or null"
+                                    .to_string(),
+                            );
+                        }
                     };
+                    let pending_create = match item.get("pending_create") {
+                        None => false,
+                        Some(mini_json::Value::Bool(b)) => *b,
+                        Some(_) => {
+                            return Err(
+                                "ACL journal created_placeholder_identities 'pending_create' must be a boolean"
+                                    .to_string(),
+                            );
+                        }
+                    };
+                    let unconfirmed_post_drop = match item.get("unconfirmed_post_drop") {
+                        None => false,
+                        Some(mini_json::Value::Bool(b)) => *b,
+                        Some(_) => {
+                            return Err(
+                                "ACL journal created_placeholder_identities 'unconfirmed_post_drop' must be a boolean"
+                                    .to_string(),
+                            );
+                        }
+                    };
+                    let id_field_count = [
+                        "volume_serial",
+                        "file_index_high",
+                        "file_index_low",
+                        "creation_time_low",
+                        "creation_time_high",
+                    ]
+                    .iter()
+                    .filter(|&&k| item.get(k).is_some())
+                    .count();
+                    let has_extended_file_id = item.get("extended_file_id").is_some();
+                    let identity = match id_field_count {
+                        0 => {
+                            if has_extended_file_id {
+                                return Err(
+                                    "ACL journal created_placeholder_identities has 'extended_file_id' without complete DirIdentity fields"
+                                        .to_string(),
+                                );
+                            }
+                            None
+                        }
+                        5 => {
+                            let extended_file_id = match item.get("extended_file_id") {
+                                None | Some(mini_json::Value::Null) => None,
+                                Some(mini_json::Value::Str(s)) => Some(decode_fixed_hex_16(s)?),
+                                Some(_) => {
+                                    return Err(
+                                        "ACL journal created_placeholder_identities 'extended_file_id' must be a 32-char hex string or null"
+                                            .to_string(),
+                                    );
+                                }
+                            };
+                            Some(DirIdentity {
+                                volume_serial: parse_u32_field(item, "volume_serial")?,
+                                file_index_high: parse_u32_field(item, "file_index_high")?,
+                                file_index_low: parse_u32_field(item, "file_index_low")?,
+                                creation_time_low: parse_u32_field(item, "creation_time_low")?,
+                                creation_time_high: parse_u32_field(item, "creation_time_high")?,
+                                extended_file_id,
+                            })
+                        }
+                        _ => {
+                            return Err(
+                                "ACL journal created_placeholder_identities has partial DirIdentity fields"
+                                    .to_string(),
+                            );
+                        }
+                    };
+                    if pending_create && identity.is_some() {
+                        return Err(
+                            "ACL journal created_placeholder_identities has contradictory pending_create=true with DirIdentity"
+                                .to_string(),
+                        );
+                    }
+                    if pending_create && staging_path.is_some() {
+                        return Err(
+                            "ACL journal created_placeholder_identities has contradictory pending_create=true with staging_path"
+                                .to_string(),
+                        );
+                    }
+                    if staging_path.is_some() && unconfirmed_post_drop {
+                        return Err(
+                            "ACL journal created_placeholder_identities has contradictory staging_path with unconfirmed_post_drop=true"
+                                .to_string(),
+                        );
+                    }
+                    if identity.is_none() && staging_path.is_none() && !pending_create {
+                        return Err(
+                            "ACL journal created_placeholder_identities item missing DirIdentity, staging_path, and pending_create=true"
+                                .to_string(),
+                        );
+                    }
                     let path = PathBuf::from(path_s);
-                    identity_by_key.insert(normalize_path_key(&path), identity);
+                    let key = normalize_path_key(&path);
+                    if meta_by_key.contains_key(&key) {
+                        return Err(format!(
+                            "ACL journal created_placeholder_identities has duplicate entry for '{}'",
+                            path.display()
+                        ));
+                    }
+                    meta_by_key.insert(
+                        key,
+                        (
+                            staging_path.clone(),
+                            identity,
+                            pending_create,
+                            unconfirmed_post_drop,
+                        ),
+                    );
                     identities_ordered.push(JournalPlaceholder {
                         path,
-                        identity: Some(identity),
+                        staging_path,
+                        identity,
+                        pending_create,
+                        unconfirmed_post_drop,
                     });
                 }
             }
 
             let mut created_placeholders = Vec::new();
             let mut seen_placeholder_keys: HashSet<String> = HashSet::new();
-            if let Some(arr) = root
-                .get("created_placeholders")
-                .and_then(mini_json::Value::as_array)
-            {
+            if let Some(raw_placeholders) = root.get("created_placeholders") {
+                let arr = raw_placeholders.as_array().ok_or_else(|| {
+                    "ACL journal 'created_placeholders' must be an array".to_string()
+                })?;
                 for item in arr {
                     let s = item.as_str().ok_or_else(|| {
                         "ACL journal 'created_placeholders' item must be string".to_string()
                     })?;
+                    if s.is_empty() {
+                        return Err(
+                            "ACL journal 'created_placeholders' item must not be empty".to_string()
+                        );
+                    }
                     let path = PathBuf::from(s);
                     let key = normalize_path_key(&path);
-                    let identity = identity_by_key.get(&key).copied();
+                    let (staging_path, identity, pending_create, unconfirmed_post_drop) =
+                        meta_by_key
+                            .get(&key)
+                            .cloned()
+                            .unwrap_or((None, None, false, false));
                     seen_placeholder_keys.insert(key);
-                    created_placeholders.push(JournalPlaceholder { path, identity });
+                    created_placeholders.push(JournalPlaceholder {
+                        path,
+                        staging_path,
+                        identity,
+                        pending_create,
+                        unconfirmed_post_drop,
+                    });
                 }
             }
             for item in identities_ordered {
@@ -2375,6 +3154,7 @@ mod win32 {
 
             Ok(Self {
                 pid,
+                pid_creation_time,
                 sid,
                 profile_name,
                 created_by_us,
@@ -2423,6 +3203,47 @@ mod win32 {
         env::temp_dir().join("codex-py-acl-journal")
     }
 
+    fn flush_parent_dir(path: &Path, label: &str) -> Result<(), String> {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let parent_w = to_wide_null(parent);
+        let raw_dir = unsafe {
+            CreateFileW(
+                parent_w.as_ptr(),
+                GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null_mut(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                null_mut(),
+            )
+        };
+        let Some(dir_handle) = SafeHandle::from_raw(raw_dir) else {
+            let err = unsafe { GetLastError() };
+            if matches!(err, ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED) {
+                return Ok(());
+            }
+            return Err(format!(
+                "CreateFileW({label} parent directory '{}') for FlushFileBuffers failed with Win32 error {err}",
+                parent.display()
+            ));
+        };
+        let flushed = unsafe { FlushFileBuffers(dir_handle.raw()) };
+        if flushed == FALSE {
+            let err = unsafe { GetLastError() };
+            if matches!(err, ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED) {
+                return Ok(());
+            }
+            return Err(format!(
+                "FlushFileBuffers({label} parent directory '{}') failed with Win32 error {err}",
+                parent.display()
+            ));
+        }
+        Ok(())
+    }
+
     fn write_file_atomic(path: &Path, content: &str, label: &str) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -2444,12 +3265,31 @@ mod win32 {
         let mut tmp_os = path.as_os_str().to_os_string();
         tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
         let tmp_path = PathBuf::from(tmp_os);
-        fs::write(&tmp_path, content.as_bytes()).map_err(|e| {
-            format!(
-                "failed to write {label} temp file '{}': {e}",
-                tmp_path.display()
-            )
-        })?;
+        {
+            use std::io::Write;
+            let mut file = fs::File::create(&tmp_path).map_err(|e| {
+                format!(
+                    "failed to write {label} temp file '{}': {e}",
+                    tmp_path.display()
+                )
+            })?;
+            if let Err(e) = file.write_all(content.as_bytes()) {
+                drop(file);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "failed to write {label} temp file '{}': {e}",
+                    tmp_path.display()
+                ));
+            }
+            if let Err(e) = file.sync_all() {
+                drop(file);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "failed to sync {label} temp file '{}': {e}",
+                    tmp_path.display()
+                ));
+            }
+        }
         let src_w = to_wide_null(&tmp_path);
         let dst_w = to_wide_null(path);
         let mut last_err: DWORD = 0;
@@ -2457,6 +3297,7 @@ mod win32 {
             let moved =
                 unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
             if moved != FALSE {
+                flush_parent_dir(path, label)?;
                 return Ok(());
             }
             last_err = unsafe { GetLastError() };
@@ -2528,25 +3369,80 @@ mod win32 {
         }
     }
 
-    fn is_process_alive(pid: u32) -> bool {
+    fn filetime_to_u64(ft: FileTime) -> u64 {
+        (u64::from(ft.dw_high_date_time) << 32) | u64::from(ft.dw_low_date_time)
+    }
+
+    fn process_creation_time_from_handle(handle: HANDLE) -> Option<u64> {
+        let mut creation: FileTime = unsafe { zeroed() };
+        let mut exit: FileTime = unsafe { zeroed() };
+        let mut kernel: FileTime = unsafe { zeroed() };
+        let mut user: FileTime = unsafe { zeroed() };
+        let ok = unsafe {
+            GetProcessTimes(
+                handle,
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        if ok == FALSE {
+            return None;
+        }
+        let ct = filetime_to_u64(creation);
+        if ct == 0 {
+            None
+        } else {
+            Some(ct)
+        }
+    }
+
+    pub(crate) fn current_process_creation_time() -> Option<u64> {
+        process_creation_time_from_handle(unsafe { GetCurrentProcess() })
+    }
+
+    /// Check whether the exact process instance that created a journal is still alive.
+    /// When `expected_creation_time` is recorded, compares Win32 `GetProcessTimes` creation time
+    /// so a Windows-recycled PID owned by a newer process is accurately classified as dead.
+    pub(crate) fn is_journal_owner_alive(pid: u32, expected_creation_time: Option<u64>) -> bool {
         if pid == 0 {
             return false;
         }
         if pid == std::process::id() {
-            return true;
+            return match (expected_creation_time, current_process_creation_time()) {
+                (Some(expected_ct), Some(actual_ct)) => actual_ct == expected_ct,
+                _ => true,
+            };
         }
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
         if handle.is_null() {
             let err = unsafe { GetLastError() };
+            if err == ERROR_INVALID_PARAMETER {
+                return false;
+            }
             return err == ERROR_ACCESS_DENIED;
         }
-        let _guard = SafeHandle::from_raw(handle);
+        let Some(guard) = SafeHandle::from_raw(handle) else {
+            return false;
+        };
         let mut exit_code: DWORD = 0;
-        let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+        let ok = unsafe { GetExitCodeProcess(guard.raw(), &mut exit_code) };
         if ok == FALSE {
             return true;
         }
-        exit_code == STILL_ACTIVE
+        if exit_code != STILL_ACTIVE {
+            return false;
+        }
+        if let Some(expected_ct) = expected_creation_time {
+            if let Some(actual_ct) = process_creation_time_from_handle(guard.raw()) {
+                if actual_ct != expected_ct {
+                    // PID was recycled by a newer process; original journal owner has exited.
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     fn string_to_sid(sid_str: &str) -> Result<LocalMem, String> {
@@ -2628,37 +3524,782 @@ mod win32 {
         Ok(())
     }
 
-    fn remove_placeholder_dir(path: &Path, allow_non_empty: bool) -> Result<(), String> {
-        match fs::remove_dir(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e)
-                if allow_non_empty
-                    && (e.kind() == io::ErrorKind::DirectoryNotEmpty
-                        || e.raw_os_error() == Some(ERROR_DIR_NOT_EMPTY_OS)) =>
-            {
-                Ok(())
-            }
-            Err(e) => Err(format!(
-                "failed to remove placeholder directory '{}': {e}",
+    fn recover_protected_path_without_snapshot_on_handle(
+        handle: HANDLE,
+        path: &Path,
+        sid: PSID,
+        was_protected: bool,
+    ) -> Result<(), String> {
+        let _lock = acl_op_lock();
+        let mut old_dacl: PACL = null_mut();
+        let mut sec_desc: PSECURITY_DESCRIPTOR = null_mut();
+
+        let get_rc = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut old_dacl,
+                null_mut(),
+                &mut sec_desc,
+            )
+        };
+        if get_rc != ERROR_SUCCESS {
+            return Err(format!(
+                "GetSecurityInfo('{}') failed with Win32 error {get_rc}",
                 path.display()
+            ));
+        }
+        let _sd_guard = LocalMem::new(sec_desc);
+
+        let mut new_words = if was_protected {
+            build_filtered_acl(old_dacl, |header, ace_sid| {
+                if sid_matches(ace_sid, sid) {
+                    None
+                } else {
+                    Some(header.ace_flags)
+                }
+            })?
+        } else {
+            // Re-enable clean inheritance from the already-cleaned parent directory.
+            build_filtered_acl(null_mut(), |_, _| None)?
+        };
+
+        let sec_info = if was_protected {
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION
+        };
+
+        let set_rc = unsafe {
+            SetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                sec_info,
+                null_mut(),
+                null_mut(),
+                new_words.as_mut_ptr().cast::<c_void>(),
+                null_mut(),
+            )
+        };
+        if set_rc != ERROR_SUCCESS {
+            return Err(format!(
+                "SetSecurityInfo('{}', recover_protected) failed with Win32 error {set_rc}",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+
+    fn set_handle_delete_disposition(handle: HANDLE, delete_file: bool) -> io::Result<()> {
+        let mut disp = FileDispositionInfo {
+            delete_file: u8::from(delete_file),
+        };
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                handle,
+                FILE_DISPOSITION_INFO_CLASS,
+                (&mut disp as *mut FileDispositionInfo).cast::<c_void>(),
+                size_of::<FileDispositionInfo>() as DWORD,
+            )
+        };
+        if ok == FALSE {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn set_delete_disposition_on_handle(
+        handle: HANDLE,
+        path: &Path,
+        allow_non_empty: bool,
+    ) -> Result<VerifiedDeleteOutcome, String> {
+        if let Err(err) = set_handle_delete_disposition(handle, true) {
+            if allow_non_empty
+                && (err.kind() == io::ErrorKind::DirectoryNotEmpty
+                    || err.raw_os_error() == Some(ERROR_DIR_NOT_EMPTY_OS))
+            {
+                return Ok(VerifiedDeleteOutcome::NotEmptyPreserved);
+            }
+            return Err(format!(
+                "failed to remove placeholder directory '{}' by handle: {err}",
+                path.display()
+            ));
+        }
+        Ok(VerifiedDeleteOutcome::Deleted)
+    }
+
+    /// U1a + V10: Open `path` with `DELETE | FILE_READ_ATTRIBUTES` strictly EXCLUDING
+    /// `FILE_SHARE_DELETE` (NEVER falling back on `ERROR_SHARING_VIOLATION`), verify its
+    /// `DirIdentity` on THAT SAME open handle, and mark THAT exact verified MFT record for
+    /// deletion via `SetFileInformationByHandle(FileDispositionInfo)`. Never reopens by pathname,
+    /// and never sets a cancellable delete-pending while an external `DELETE` handle exists.
+    pub(crate) fn delete_verified_placeholder_by_handle(
+        path: &Path,
+        expected: &DirIdentity,
+        allow_non_empty: bool,
+        on_verified_before_delete: Option<&dyn Fn()>,
+    ) -> Result<VerifiedDeleteOutcome, String> {
+        let handle = match open_verified_placeholder_handle_exclusive(
+            path,
+            expected,
+            DELETE | FILE_READ_ATTRIBUTES,
+        ) {
+            Ok(VerifiedDirHandle::Matched(h)) => h,
+            Ok(VerifiedDirHandle::NotFound) => return Ok(VerifiedDeleteOutcome::NotFound),
+            Ok(VerifiedDirHandle::Replaced) => return Ok(VerifiedDeleteOutcome::Replaced),
+            Err(e) => {
+                return Err(format!(
+                    "failed to open and verify placeholder directory '{}': {e}",
+                    path.display()
+                ));
+            }
+        };
+
+        if let Some(hook) = on_verified_before_delete {
+            hook();
+        }
+
+        let outcome = set_delete_disposition_on_handle(handle.raw(), path, allow_non_empty)?;
+        drop(handle);
+        Ok(outcome)
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct VolumeFsInfo {
+        pub(crate) fs_name: String,
+        pub(crate) fs_flags: DWORD,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum FileIdQuery {
+        FileId64(u64),
+        Extended([u8; 16]),
+    }
+
+    impl FileIdQuery {
+        fn is_zero(self) -> bool {
+            match self {
+                Self::FileId64(v) => v == 0,
+                Self::Extended(bytes) => bytes.iter().all(|&b| b == 0),
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    pub(crate) enum FileIdLookup<H = SafeHandle> {
+        Alive(H),
+        Destroyed,
+    }
+
+    pub(crate) trait FileIdLookupOps {
+        type Handle;
+
+        fn open_volume_hint(
+            &mut self,
+            target_path: &Path,
+            expected: &DirIdentity,
+        ) -> Result<(Self::Handle, PathBuf, DirIdentity), String>;
+
+        fn query_volume_fs_info(&mut self, hint: &Self::Handle) -> io::Result<VolumeFsInfo>;
+
+        fn open_by_id(
+            &mut self,
+            hint: &Self::Handle,
+            query: FileIdQuery,
+            desired_access: DWORD,
+        ) -> Result<Self::Handle, DWORD>;
+
+        fn inspect_handle(
+            &mut self,
+            handle: &Self::Handle,
+            path_for_diag: &Path,
+            allow_reparse_dir_fallback: bool,
+        ) -> Result<Option<DirIdentity>, String>;
+    }
+
+    struct Win32FileIdLookupOps;
+
+    impl FileIdLookupOps for Win32FileIdLookupOps {
+        type Handle = SafeHandle;
+
+        fn open_volume_hint(
+            &mut self,
+            target_path: &Path,
+            expected: &DirIdentity,
+        ) -> Result<(SafeHandle, PathBuf, DirIdentity), String> {
+            let mut last_open_err: Option<io::Error> = None;
+            for anc in target_path.ancestors() {
+                if anc.as_os_str().is_empty() {
+                    break;
+                }
+                let wide = to_wide_null(anc);
+                let raw = unsafe {
+                    CreateFileW(
+                        wide.as_ptr(),
+                        FILE_READ_ATTRIBUTES,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        null_mut(),
+                        OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                        null_mut(),
+                    )
+                };
+                match SafeHandle::from_raw(raw) {
+                    Some(h) => {
+                        let mut info: ByHandleFileInformation = unsafe { zeroed() };
+                        if unsafe { GetFileInformationByHandle(h.raw(), &mut info) } == FALSE {
+                            let err = io::Error::last_os_error();
+                            return Err(format!(
+                                "failed to query volume information on ancestor '{}' for placeholder '{}': {err}; retaining journal ownership",
+                                anc.display(),
+                                target_path.display()
+                            ));
+                        }
+                        if (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+                            || (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                        {
+                            continue;
+                        }
+                        if info.dw_volume_serial_number != expected.volume_serial {
+                            return Err(format!(
+                                "volume serial mismatch on ancestor '{}' for placeholder '{}' (expected 0x{:08x}, found 0x{:08x}); retaining journal ownership",
+                                anc.display(),
+                                target_path.display(),
+                                expected.volume_serial,
+                                info.dw_volume_serial_number
+                            ));
+                        }
+                        let hint_own_id =
+                            query_dir_identity_from_handle(h.raw(), anc).map_err(|err| {
+                                format!(
+                                    "failed to query identity of volume hint ancestor '{}' for placeholder '{}': {err}; retaining journal ownership",
+                                    anc.display(),
+                                    target_path.display()
+                                )
+                            })?;
+                        return Ok((h, anc.to_path_buf(), hint_own_id));
+                    }
+                    None => {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::NotFound {
+                            continue;
+                        }
+                        last_open_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            let detail = last_open_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "no existing ancestor directory found".to_string());
+            Err(format!(
+                "failed to open volume hint ancestor for placeholder '{}': {detail}; retaining journal ownership",
+                target_path.display()
+            ))
+        }
+
+        fn query_volume_fs_info(&mut self, hint: &SafeHandle) -> io::Result<VolumeFsInfo> {
+            let mut fs_name_buf = [0u16; 64];
+            let mut fs_flags: DWORD = 0;
+            let ok = unsafe {
+                GetVolumeInformationByHandleW(
+                    hint.raw(),
+                    null_mut(),
+                    0,
+                    null_mut(),
+                    null_mut(),
+                    &mut fs_flags,
+                    fs_name_buf.as_mut_ptr(),
+                    fs_name_buf.len() as DWORD,
+                )
+            };
+            if ok == FALSE {
+                return Err(io::Error::last_os_error());
+            }
+            let nul_pos = fs_name_buf
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(fs_name_buf.len());
+            let fs_name = OsString::from_wide(&fs_name_buf[..nul_pos])
+                .to_string_lossy()
+                .into_owned();
+            Ok(VolumeFsInfo { fs_name, fs_flags })
+        }
+
+        fn open_by_id(
+            &mut self,
+            hint: &SafeHandle,
+            query: FileIdQuery,
+            desired_access: DWORD,
+        ) -> Result<SafeHandle, DWORD> {
+            let mut desc: FileIdDescriptor = unsafe { zeroed() };
+            desc.dw_size = size_of::<FileIdDescriptor>() as DWORD;
+            match query {
+                FileIdQuery::FileId64(id64) => {
+                    desc.id_type = FILE_ID_TYPE_FILE_ID;
+                    desc.id.file_id = id64 as i64;
+                }
+                FileIdQuery::Extended(ext) => {
+                    desc.id_type = FILE_ID_TYPE_EXTENDED_FILE_ID;
+                    desc.id.extended_file_id = ext;
+                }
+            }
+            let raw_found = unsafe {
+                OpenFileById(
+                    hint.raw(),
+                    &desc,
+                    desired_access,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    null_mut(),
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                )
+            };
+            if let Some(h) = SafeHandle::from_raw(raw_found) {
+                Ok(h)
+            } else {
+                Err(unsafe { GetLastError() })
+            }
+        }
+
+        fn inspect_handle(
+            &mut self,
+            handle: &SafeHandle,
+            path_for_diag: &Path,
+            allow_reparse_dir_fallback: bool,
+        ) -> Result<Option<DirIdentity>, String> {
+            match query_dir_identity_from_handle(handle.raw(), path_for_diag) {
+                Ok(found_id) => Ok(Some(found_id)),
+                Err(e) if e.kind() == io::ErrorKind::InvalidData && allow_reparse_dir_fallback => {
+                    // Reused by a non-directory or reparse point, or reparse tag attached to original:
+                    // check raw volume/file_index/creation_time/extended_file_id directly so genuine
+                    // slot reuse succeeds while an original directory converted to a reparse point
+                    // still fails closed.
+                    let mut info: ByHandleFileInformation = unsafe { zeroed() };
+                    if unsafe { GetFileInformationByHandle(handle.raw(), &mut info) } == FALSE {
+                        let g_err = io::Error::last_os_error();
+                        return Err(format!("GetFileInformationByHandle failed: {g_err}"));
+                    }
+                    if (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+                        return Ok(None);
+                    }
+                    let extended_file_id = query_extended_file_id_from_handle(handle.raw());
+                    Ok(Some(DirIdentity {
+                        volume_serial: info.dw_volume_serial_number,
+                        file_index_high: info.n_file_index_high,
+                        file_index_low: info.n_file_index_low,
+                        creation_time_low: info.ft_creation_time.dw_low_date_time,
+                        creation_time_high: info.ft_creation_time.dw_high_date_time,
+                        extended_file_id,
+                    }))
+                }
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(None),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+    }
+
+    /// R9-1 + R10-1: Strict NTFS/ReFS volume-validated `OpenFileById` lookup with mandatory live
+    /// self-probe on the volume hint ancestor before trusting any negative (deleted) result.
+    ///
+    /// Returns:
+    /// - `Ok(FileIdLookup::Alive(handle))` when the exact `expected` MFT/FileId object still exists
+    ///   anywhere on the volume (opened with `desired_access`).
+    /// - `Ok(FileIdLookup::Destroyed)` ONLY when the volume is verified NTFS or ReFS advertising
+    ///   `FILE_SUPPORTS_OPEN_BY_FILE_ID`, the FileId is non-zero, the live self-probe with the exact
+    ///   same descriptor type succeeds and matches the ancestor's own identity, and either:
+    ///   - the slot was opened and verified reused by a different object/file, OR
+    ///   - `OpenFileById` returned `ERROR_FILE_NOT_FOUND` (2) / `ERROR_PATH_NOT_FOUND` (3), OR
+    ///   - on verified `"NTFS"` ONLY (never ReFS/FAT32/exFAT/SMB), `OpenFileById` returned
+    ///     `ERROR_INVALID_PARAMETER` (87), which Windows `ntfs.sys` (`STATUS_INVALID_PARAMETER`
+    ///     `0xC000000D`) returns for deleted MFT entries on both 64-bit `FileIdType` and 128-bit
+    ///     `ExtendedFileIdType`.
+    /// - `Err(...)` on ANY unsupported filesystem, missing capability flag, failed self-probe,
+    ///   zero FileId, or ambiguous/non-definitive Win32 error (fail closed, retain journal!).
+    pub(crate) fn lookup_object_by_file_id_with_ops<O: FileIdLookupOps>(
+        target_path: &Path,
+        expected: &DirIdentity,
+        desired_access: DWORD,
+        ops: &mut O,
+    ) -> Result<FileIdLookup<O::Handle>, String> {
+        let (hint_handle, hint_path, hint_own_id) = ops.open_volume_hint(target_path, expected)?;
+        if hint_own_id.volume_serial != expected.volume_serial {
+            return Err(format!(
+                "volume serial mismatch on ancestor '{}' for placeholder '{}' (expected 0x{:08x}, found 0x{:08x}); retaining journal ownership",
+                hint_path.display(),
+                target_path.display(),
+                expected.volume_serial,
+                hint_own_id.volume_serial
+            ));
+        }
+
+        let vol_info = ops.query_volume_fs_info(&hint_handle).map_err(|e| {
+            format!(
+                "GetVolumeInformationByHandleW failed on ancestor '{}' for placeholder '{}': {e}; retaining journal ownership",
+                hint_path.display(),
+                target_path.display()
+            )
+        })?;
+        if (vol_info.fs_flags & FILE_SUPPORTS_OPEN_BY_FILE_ID) == 0 {
+            return Err(format!(
+                "volume '{}' (fs='{}', flags=0x{:08x}) for placeholder '{}' does not advertise FILE_SUPPORTS_OPEN_BY_FILE_ID; retaining journal ownership",
+                hint_path.display(),
+                vol_info.fs_name,
+                vol_info.fs_flags,
+                target_path.display()
+            ));
+        }
+
+        let is_verified_ntfs = if vol_info.fs_name.eq_ignore_ascii_case("NTFS") {
+            true
+        } else if vol_info.fs_name.eq_ignore_ascii_case("ReFS") {
+            false
+        } else {
+            return Err(format!(
+                "unsupported filesystem '{}' for OpenFileById verification of placeholder '{}'; retaining journal ownership",
+                vol_info.fs_name,
+                target_path.display()
+            ));
+        };
+
+        let (target_query, hint_query) = if is_verified_ntfs {
+            if let Some(target_ext) = expected.extended_file_id {
+                let Some(hint_ext) = hint_own_id.extended_file_id else {
+                    return Err(format!(
+                        "ancestor '{}' did not provide 128-bit ExtendedFileId required for live self-probe of placeholder '{}'; retaining journal ownership",
+                        hint_path.display(),
+                        target_path.display()
+                    ));
+                };
+                (
+                    FileIdQuery::Extended(target_ext),
+                    FileIdQuery::Extended(hint_ext),
+                )
+            } else {
+                (
+                    FileIdQuery::FileId64(expected.file_id_u64()),
+                    FileIdQuery::FileId64(hint_own_id.file_id_u64()),
+                )
+            }
+        } else {
+            let Some(target_ext) = expected.extended_file_id else {
+                return Err(format!(
+                    "ReFS volume for placeholder '{}' requires 128-bit extended_file_id (64-bit FileId is unsupported); retaining journal ownership",
+                    target_path.display()
+                ));
+            };
+            let Some(hint_ext) = hint_own_id.extended_file_id else {
+                return Err(format!(
+                    "ReFS ancestor '{}' did not provide 128-bit extended_file_id for live self-probe of placeholder '{}'; retaining journal ownership",
+                    hint_path.display(),
+                    target_path.display()
+                ));
+            };
+            (
+                FileIdQuery::Extended(target_ext),
+                FileIdQuery::Extended(hint_ext),
+            )
+        };
+
+        let expected_id_nonzero = !target_query.is_zero();
+        if !expected_id_nonzero {
+            return Err(format!(
+                "placeholder '{}' has an all-zero FileId; refusing OpenFileById verification and retaining journal ownership",
+                target_path.display()
+            ));
+        }
+        if hint_query.is_zero() {
+            return Err(format!(
+                "volume hint ancestor '{}' has an all-zero FileId; refusing OpenFileById verification for placeholder '{}' and retaining journal ownership",
+                hint_path.display(),
+                target_path.display()
+            ));
+        }
+
+        // Mandatory live self-probe on `hint_handle` + `hint_own_id` using the EXACT SAME
+        // descriptor type before probing `expected`. Any failure (including ERROR_INVALID_PARAMETER)
+        // immediately fails closed and retains the journal.
+        let probe_handle = ops
+            .open_by_id(&hint_handle, hint_query, FILE_READ_ATTRIBUTES)
+            .map_err(|err| {
+                format!(
+                    "OpenFileById live self-probe on ancestor '{}' (fs='{}') failed with Win32 error {err} for placeholder '{}'; retaining journal ownership",
+                    hint_path.display(),
+                    vol_info.fs_name,
+                    target_path.display()
+                )
+            })?;
+        let probe_id = ops
+            .inspect_handle(&probe_handle, &hint_path, false)
+            .map_err(|e| {
+                format!(
+                    "OpenFileById live self-probe identity query on ancestor '{}' failed for placeholder '{}': {e}; retaining journal ownership",
+                    hint_path.display(),
+                    target_path.display()
+                )
+            })?;
+        let Some(probe_id) = probe_id else {
+            return Err(format!(
+                "OpenFileById live self-probe on ancestor '{}' returned non-directory/reparse object for placeholder '{}'; retaining journal ownership",
+                hint_path.display(),
+                target_path.display()
+            ));
+        };
+        if !probe_id.matches(&hint_own_id) {
+            return Err(format!(
+                "OpenFileById live self-probe identity mismatch on ancestor '{}' for placeholder '{}'; retaining journal ownership",
+                hint_path.display(),
+                target_path.display()
+            ));
+        }
+        drop(probe_handle);
+        let self_probe_passed = true;
+
+        let found_handle = match ops.open_by_id(&hint_handle, target_query, desired_access) {
+            Ok(h) => h,
+            Err(err) => {
+                if matches!(err, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+                    return Ok(FileIdLookup::Destroyed);
+                }
+                // Microsoft `ntfs.sys` returns `STATUS_INVALID_PARAMETER` (0xC000000D -> Win32
+                // ERROR_INVALID_PARAMETER = 87) when opening a deleted MFT record on BOTH 64-bit
+                // `FileIdType` and 128-bit `ExtendedFileIdType` (it never returns ERROR_FILE_NOT_FOUND).
+                // Accept 87 as Destroyed strictly when NTFS + capability flag + non-zero ID + live
+                // self-probe all passed; on ReFS or any other FS, 87 always fails closed.
+                if err == ERROR_INVALID_PARAMETER
+                    && is_verified_ntfs
+                    && self_probe_passed
+                    && expected_id_nonzero
+                {
+                    return Ok(FileIdLookup::Destroyed);
+                }
+                return Err(format!(
+                    "OpenFileById failed while verifying placeholder '{}' on '{}' (Win32 error {err}); retaining journal ownership",
+                    target_path.display(),
+                    vol_info.fs_name
+                ));
+            }
+        };
+
+        match ops.inspect_handle(&found_handle, target_path, true) {
+            Ok(Some(found_id)) => {
+                if expected.extended_file_id.is_some() && found_id.extended_file_id.is_none() {
+                    return Err(format!(
+                        "OpenFileById handle for placeholder '{}' did not provide 128-bit extended_file_id; retaining journal ownership",
+                        target_path.display()
+                    ));
+                }
+                if found_id.matches(expected) {
+                    Ok(FileIdLookup::Alive(found_handle))
+                } else {
+                    Ok(FileIdLookup::Destroyed)
+                }
+            }
+            Ok(None) => Ok(FileIdLookup::Destroyed),
+            Err(e) => Err(format!(
+                "failed to query identity of OpenFileById handle for placeholder '{}': {e}; retaining journal ownership",
+                target_path.display()
             )),
         }
     }
 
-    /// U1: Verify that `path` still refers to the exact non-reparse directory created by us
-    /// before attempting `fs::remove_dir`. If the directory is already absent, is a reparse point
-    /// or non-directory, lacks a recorded identity (legacy journal), or has a different filesystem
-    /// identity (replacement directory), leave it intact and release ownership cleanly without error.
-    fn remove_placeholder_dir_verified(
-        path: &Path,
-        expected_identity: Option<DirIdentity>,
-        allow_non_empty: bool,
-    ) -> Result<(), String> {
-        match inspect_placeholder_state(path, expected_identity)? {
-            PlaceholderState::NotFound | PlaceholderState::ReplacedOrUnverified => Ok(()),
-            PlaceholderState::Matches => remove_placeholder_dir(path, allow_non_empty),
+    pub(crate) fn lookup_object_by_file_id(
+        target_path: &Path,
+        expected: &DirIdentity,
+        desired_access: DWORD,
+    ) -> Result<FileIdLookup, String> {
+        lookup_object_by_file_id_with_ops(
+            target_path,
+            expected,
+            desired_access,
+            &mut Win32FileIdLookupOps,
+        )
+    }
+
+    fn verify_identity_destroyed_on_volume_with_lookup<L>(
+        target_path: &Path,
+        expected: &DirIdentity,
+        lookup_fn: &mut L,
+    ) -> Result<(), String>
+    where
+        L: FnMut(&Path, &DirIdentity, DWORD) -> Result<FileIdLookup, String>,
+    {
+        match lookup_fn(target_path, expected, FILE_READ_ATTRIBUTES)? {
+            FileIdLookup::Destroyed => Ok(()),
+            FileIdLookup::Alive(_found_h) => Err(format!(
+                "placeholder '{}' was moved from its original path and still exists on volume (verified by NTFS FileId); retaining journal ownership",
+                target_path.display()
+            )),
         }
+    }
+
+    /// V1 + U1a + U1b + R8-1 + R8-2 + R9-1 + R10-1: Unified handle-based cleanup for all placeholder journal states:
+    /// - Verified records (`identity: Some(id)`, including `unconfirmed_post_drop == true` and legacy Stage 2):
+    ///   Delete verified MFT record by handle; whenever `NotFound` or `Replaced` is observed at the
+    ///   pathname(s), prove via strict volume-validated `OpenFileById` (`lookup_object_by_file_id`)
+    ///   that the original MFT object no longer exists anywhere on the volume before releasing ownership!
+    /// - Pre-identity `pending_create == true && identity.is_none()`:
+    ///   NEVER delete or mutate DACLs if any entry exists at `placeholder.path` (always retain journal).
+    ///   When absent (`NotFound`), retain the ambiguous journal during automatic recovery (`reconcile_pending == false`)
+    ///   and finalize ONLY when the operator explicitly passes `--recover-acl-journal --reconcile-pending`.
+    /// - Legacy V1 (`pending_create == false && identity.is_none()`):
+    ///   Conservatively preserve any surviving directory untouched and release legacy record.
+    fn cleanup_placeholder_entry_with_lookup<L>(
+        placeholder: &JournalPlaceholder,
+        allow_non_empty: bool,
+        reconcile_pending: bool,
+        lookup_fn: &mut L,
+    ) -> Result<VerifiedDeleteOutcome, String>
+    where
+        L: FnMut(&Path, &DirIdentity, DWORD) -> Result<FileIdLookup, String>,
+    {
+        if let Some(id) = placeholder.identity {
+            let outcome = if let Some(ref staging) = placeholder.staging_path {
+                match delete_verified_placeholder_by_handle(staging, &id, false, None)? {
+                    VerifiedDeleteOutcome::NotFound | VerifiedDeleteOutcome::Replaced => {
+                        delete_verified_placeholder_by_handle(
+                            &placeholder.path,
+                            &id,
+                            allow_non_empty,
+                            None,
+                        )?
+                    }
+                    other @ (VerifiedDeleteOutcome::Deleted
+                    | VerifiedDeleteOutcome::NotEmptyPreserved) => other,
+                }
+            } else {
+                delete_verified_placeholder_by_handle(
+                    &placeholder.path,
+                    &id,
+                    allow_non_empty,
+                    None,
+                )?
+            };
+
+            return match outcome {
+                VerifiedDeleteOutcome::Deleted => Ok(VerifiedDeleteOutcome::Deleted),
+                VerifiedDeleteOutcome::NotEmptyPreserved => {
+                    if placeholder.unconfirmed_post_drop {
+                        Err(format!(
+                            "placeholder '{}' survived non-empty after unconfirmed delete-on-close handle drop; retaining journal ownership",
+                            placeholder.path.display()
+                        ))
+                    } else {
+                        Ok(VerifiedDeleteOutcome::NotEmptyPreserved)
+                    }
+                }
+                VerifiedDeleteOutcome::NotFound | VerifiedDeleteOutcome::Replaced => {
+                    match verify_identity_destroyed_on_volume_with_lookup(
+                        &placeholder.path,
+                        &id,
+                        lookup_fn,
+                    ) {
+                        Ok(()) => Ok(outcome),
+                        Err(vol_err) => {
+                            if placeholder.unconfirmed_post_drop {
+                                Err(format!(
+                                    "placeholder '{}' disappeared or was replaced after unconfirmed delete-on-close handle drop ({vol_err}); retaining journal ownership",
+                                    placeholder.path.display()
+                                ))
+                            } else {
+                                Err(vol_err)
+                            }
+                        }
+                    }
+                }
+            };
+        }
+
+        if placeholder.pending_create {
+            return match fs::symlink_metadata(&placeholder.path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    if reconcile_pending {
+                        Ok(VerifiedDeleteOutcome::NotFound)
+                    } else if placeholder.unconfirmed_post_drop {
+                        Err(format!(
+                            "placeholder '{}' disappeared or was replaced after unconfirmed delete-on-close handle drop; inspect workspace and re-run '--recover-acl-journal --reconcile-pending' to finalize; retaining journal ownership",
+                            placeholder.path.display()
+                        ))
+                    } else {
+                        Err(format!(
+                            "ambiguous pre-identity pending placeholder '{}' is absent at original path (may have been moved before identity was journaled); inspect workspace and re-run '--recover-acl-journal --reconcile-pending' to finalize",
+                            placeholder.path.display()
+                        ))
+                    }
+                }
+                Ok(_) => Err(format!(
+                    "pre-identity pending placeholder '{}' survived crash; retaining journal ownership without unverified deletion",
+                    placeholder.path.display()
+                )),
+                Err(e) => Err(format!(
+                    "pre-identity pending placeholder '{}' survived crash or could not be inspected ({e}); retaining journal ownership without unverified deletion",
+                    placeholder.path.display()
+                )),
+            };
+        }
+
+        if placeholder.unconfirmed_post_drop {
+            return Err(format!(
+                "placeholder '{}' disappeared or was replaced after unconfirmed delete-on-close handle drop; retaining journal ownership",
+                placeholder.path.display()
+            ));
+        }
+
+        Ok(VerifiedDeleteOutcome::Replaced)
+    }
+
+    fn cleanup_placeholder_entry(
+        placeholder: &JournalPlaceholder,
+        allow_non_empty: bool,
+        reconcile_pending: bool,
+    ) -> Result<VerifiedDeleteOutcome, String> {
+        let mut lookup = lookup_object_by_file_id;
+        cleanup_placeholder_entry_with_lookup(
+            placeholder,
+            allow_non_empty,
+            reconcile_pending,
+            &mut lookup,
+        )
+    }
+
+    // Include FILE_READ_DATA (FILE_LIST_DIRECTORY) so Windows IoCheckShareAccess
+    // enforces share-mode exclusion of FILE_SHARE_DELETE (metadata-only opens like
+    // READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES bypass share-access checks in NT).
+    pub(crate) const VERIFIED_DACL_RESTORE_ACCESS: DWORD =
+        FILE_READ_DATA | READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES;
+
+    /// U1a: Open and verify a placeholder directory handle with `VERIFIED_DACL_RESTORE_ACCESS`
+    /// and restore `saved` DACL directly on that same handle via `SetSecurityInfo`.
+    /// Returns `Ok(true)` if restored, `Ok(false)` if absent or replaced.
+    pub(crate) fn restore_verified_placeholder_dacl_by_handle(
+        saved: &SavedDacl,
+        expected: &DirIdentity,
+        on_verified_before_restore: Option<&dyn Fn()>,
+    ) -> Result<bool, String> {
+        let handle = match open_verified_placeholder_handle_for_dacl(
+            &saved.path,
+            expected,
+            VERIFIED_DACL_RESTORE_ACCESS,
+        ) {
+            Ok(VerifiedDirHandle::Matched(h)) => h,
+            Ok(VerifiedDirHandle::NotFound | VerifiedDirHandle::Replaced) => return Ok(false),
+            Err(e) => {
+                return Err(format!(
+                    "failed to open and verify placeholder '{}' for DACL restore: {e}",
+                    saved.path.display()
+                ));
+            }
+        };
+
+        if let Some(hook) = on_verified_before_restore {
+            hook();
+        }
+
+        restore_saved_dacl_on_handle(handle.raw(), saved)?;
+        Ok(true)
     }
 
     fn existing_ancestor_is_non_dir(path: &Path) -> Option<PathBuf> {
@@ -2699,13 +4340,15 @@ mod win32 {
                     jp.display()
                 )),
             }
-        } else if dacl_ok {
-            // DACLs are already clean, but AppContainer profile deletion and/or placeholder
-            // cleanup failed. Rewrite the journal with empty DACL lists while retaining only
-            // remaining unfinished items so future recovery retries without re-applying stale
-            // DACL snapshots.
-            journal_entry.granted_roots.clear();
-            journal_entry.protected_paths.clear();
+        } else {
+            // R9-1 Part C: Persist partial-cleanup progress regardless of whether `dacl_ok`
+            // succeeded or failed! When `dacl_ok` is true, clear all DACL lists; when `!dacl_ok`,
+            // retain unfinished `granted_roots` / `protected_paths` while updating
+            // `created_placeholders` and `created_by_us`.
+            if dacl_ok {
+                journal_entry.granted_roots.clear();
+                journal_entry.protected_paths.clear();
+            }
             if placeholders_ok {
                 journal_entry.created_placeholders.clear();
             }
@@ -2718,25 +4361,90 @@ mod win32 {
                     jp.display()
                 )
             })
-        } else {
-            Ok(())
         }
     }
 
-    fn parse_journal_filename_pid(path: &Path) -> Option<u32> {
-        let stem = path.file_stem()?.to_str()?;
-        let rest = stem.strip_prefix("run-")?;
-        let pid_part = rest.split('-').next()?;
-        pid_part.parse::<u32>().ok()
+    fn read_journal_file_with_retry(path: &Path) -> io::Result<String> {
+        for attempt in 0..5 {
+            match fs::read_to_string(path) {
+                Ok(s) => return Ok(s),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(e),
+                Err(e)
+                    if attempt < 4
+                        && matches!(
+                            e.raw_os_error(),
+                            Some(x) if x == ERROR_ACCESS_DENIED as i32 || x == ERROR_SHARING_VIOLATION as i32
+                        ) =>
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        fs::read_to_string(path)
     }
 
+    #[cfg(test)]
     pub(crate) fn recover_acl_journals_in_dir_with_deleter<F>(
         dir: &Path,
         lock_timeout_ms: u64,
-        mut delete_profile_fn: F,
+        delete_profile_fn: F,
     ) -> RecoveryReport
     where
         F: FnMut(&str) -> Result<(), String>,
+    {
+        recover_acl_journals_in_dir_with_options(dir, lock_timeout_ms, false, delete_profile_fn)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recover_acl_journals_in_dir_with_lookup<F, L>(
+        dir: &Path,
+        lock_timeout_ms: u64,
+        reconcile_pending: bool,
+        delete_profile_fn: F,
+        lookup_fn: L,
+    ) -> RecoveryReport
+    where
+        F: FnMut(&str) -> Result<(), String>,
+        L: FnMut(&Path, &DirIdentity, DWORD) -> Result<FileIdLookup, String>,
+    {
+        recover_acl_journals_in_dir_core(
+            dir,
+            lock_timeout_ms,
+            reconcile_pending,
+            delete_profile_fn,
+            lookup_fn,
+        )
+    }
+
+    pub(crate) fn recover_acl_journals_in_dir_with_options<F>(
+        dir: &Path,
+        lock_timeout_ms: u64,
+        reconcile_pending: bool,
+        delete_profile_fn: F,
+    ) -> RecoveryReport
+    where
+        F: FnMut(&str) -> Result<(), String>,
+    {
+        recover_acl_journals_in_dir_core(
+            dir,
+            lock_timeout_ms,
+            reconcile_pending,
+            delete_profile_fn,
+            lookup_object_by_file_id,
+        )
+    }
+
+    fn recover_acl_journals_in_dir_core<F, L>(
+        dir: &Path,
+        lock_timeout_ms: u64,
+        reconcile_pending: bool,
+        mut delete_profile_fn: F,
+        mut lookup_fn: L,
+    ) -> RecoveryReport
+    where
+        F: FnMut(&str) -> Result<(), String>,
+        L: FnMut(&Path, &DirIdentity, DWORD) -> Result<FileIdLookup, String>,
     {
         let mut report = RecoveryReport::default();
         let entries = match fs::read_dir(dir) {
@@ -2778,16 +4486,10 @@ mod win32 {
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            // Fast-path: skip journals belonging to a live PID BEFORE acquiring locks or opening
-            // the file so we never contend with MoveFileExW(MOVEFILE_REPLACE_EXISTING) on an active run's journal.
-            if let Some(file_pid) = parse_journal_filename_pid(&path) {
-                if is_process_alive(file_pid) {
-                    report.skipped_alive += 1;
-                    continue;
-                }
-            }
 
             // U5: Serialize concurrent recovery per canonical journal path BEFORE reading/parsing.
+            // Never skip based on filename PID alone — Windows rapidly recycles PIDs, so liveness
+            // MUST be checked against `entry.pid` + `entry.pid_creation_time` after reading JSON.
             // Lock ordering invariant: journal lock FIRST, target path locks SECOND.
             let _journal_lock =
                 match CrossProcessAclLock::acquire_for_journal(&path, lock_timeout_ms) {
@@ -2805,7 +4507,7 @@ mod win32 {
                     }
                 };
 
-            let raw = match fs::read_to_string(&path) {
+            let raw = match read_journal_file_with_retry(&path) {
                 Ok(s) => s,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     // Already recovered and deleted by a concurrent recovery process.
@@ -2828,7 +4530,7 @@ mod win32 {
                 }
             };
 
-            if is_process_alive(entry.pid) {
+            if is_journal_owner_alive(entry.pid, entry.pid_creation_time) {
                 report.skipped_alive += 1;
                 continue;
             }
@@ -2836,11 +4538,16 @@ mod win32 {
             let mut lock_paths: Vec<PathBuf> = Vec::with_capacity(
                 entry.granted_roots.len()
                     + entry.protected_paths.len()
-                    + entry.created_placeholders.len(),
+                    + entry.created_placeholders.len() * 2,
             );
             lock_paths.extend(entry.granted_roots.iter().cloned());
             lock_paths.extend(entry.protected_paths.iter().map(|p| p.path.clone()));
-            lock_paths.extend(entry.created_placeholders.iter().map(|p| p.path.clone()));
+            for placeholder in &entry.created_placeholders {
+                lock_paths.push(placeholder.path.clone());
+                if let Some(ref staging) = placeholder.staging_path {
+                    lock_paths.push(staging.clone());
+                }
+            }
 
             let _recovery_lock = match CrossProcessAclLock::acquire_for_paths(
                 &lock_paths,
@@ -2867,13 +4574,19 @@ mod win32 {
                 .iter()
                 .map(|p| normalize_path_key(&p.path))
                 .collect();
-            let placeholder_identities: HashMap<String, Option<DirIdentity>> = entry
-                .created_placeholders
-                .iter()
-                .map(|p| (normalize_path_key(&p.path), p.identity))
-                .collect();
+            let mut placeholder_identities: HashMap<String, Option<DirIdentity>> = HashMap::new();
+            for p in &entry.created_placeholders {
+                placeholder_identities.insert(normalize_path_key(&p.path), p.identity);
+                if let Some(ref staging) = p.staging_path {
+                    if p.identity.is_none() {
+                        placeholder_identities.insert(normalize_path_key(staging), None);
+                    }
+                }
+            }
 
             let mut dacl_ok = true;
+            let mut restored_granted_keys: HashSet<String> = HashSet::new();
+            let mut restored_protected_keys: HashSet<String> = HashSet::new();
             if !entry.granted_roots.is_empty() || !entry.protected_paths.is_empty() {
                 let sid_mem = match string_to_sid(&entry.sid) {
                     Ok(m) => m,
@@ -2915,93 +4628,253 @@ mod win32 {
                         RecoveryDaclOp::Granted(root) => {
                             let key = normalize_path_key(root);
                             if let Some(&expected_id) = placeholder_identities.get(&key) {
-                                match inspect_placeholder_state(root, expected_id) {
-                                    Ok(PlaceholderState::Matches) => {}
+                                // U1a + R10-2: Open & verify ONE directory handle and revoke SID
+                                // strictly on THAT SAME handle. For identity-less `pending_create`,
+                                // never mutate an unverified path and do NOT mark restored so any
+                                // retained journal preserves the snapshot.
+                                let Some(id) = expected_id else {
+                                    continue;
+                                };
+                                match open_verified_placeholder_handle_for_dacl(
+                                    root,
+                                    &id,
+                                    VERIFIED_DACL_RESTORE_ACCESS,
+                                ) {
+                                    Ok(VerifiedDirHandle::Matched(handle)) => {
+                                        if let Err(e) = remove_sid_from_dacl_on_handle(
+                                            handle.raw(),
+                                            root,
+                                            psid,
+                                        ) {
+                                            report.errors.push(format!(
+                                                "failed to revoke SID '{}' from '{}': {e}",
+                                                entry.sid,
+                                                root.display()
+                                            ));
+                                            dacl_ok = false;
+                                        } else {
+                                            restored_granted_keys.insert(key);
+                                        }
+                                    }
                                     Ok(
-                                        PlaceholderState::NotFound
-                                        | PlaceholderState::ReplacedOrUnverified,
-                                    ) => continue,
+                                        VerifiedDirHandle::NotFound | VerifiedDirHandle::Replaced,
+                                    ) => {
+                                        // R10-2: Check via verified OpenFileById if the original
+                                        // placeholder was renamed away; if still alive on volume,
+                                        // revoke the AppContainer SID directly on its handle without
+                                        // touching any replacement directory at `root`.
+                                        match lookup_fn(root, &id, VERIFIED_DACL_RESTORE_ACCESS) {
+                                            Ok(FileIdLookup::Alive(moved_handle)) => {
+                                                if let Err(e) = remove_sid_from_dacl_on_handle(
+                                                    moved_handle.raw(),
+                                                    root,
+                                                    psid,
+                                                ) {
+                                                    report.errors.push(format!(
+                                                        "failed to revoke SID '{}' from moved placeholder '{}' via FileId: {e}",
+                                                        entry.sid,
+                                                        root.display()
+                                                    ));
+                                                    dacl_ok = false;
+                                                } else {
+                                                    restored_granted_keys.insert(key);
+                                                }
+                                            }
+                                            Ok(FileIdLookup::Destroyed) => {
+                                                restored_granted_keys.insert(key);
+                                            }
+                                            Err(e) => {
+                                                report.errors.push(format!(
+                                                    "failed to locate placeholder '{}' by FileId for SID revocation: {e}",
+                                                    root.display()
+                                                ));
+                                                dacl_ok = false;
+                                            }
+                                        }
+                                    }
                                     Err(e) => {
-                                        report.errors.push(e);
+                                        report.errors.push(format!(
+                                            "failed to open and verify placeholder '{}' for SID revocation: {e}",
+                                            root.display()
+                                        ));
                                         dacl_ok = false;
-                                        continue;
                                     }
                                 }
-                            } else if !root.exists() {
-                                continue;
-                            }
-                            if let Err(e) = remove_sid_from_dacl(root, psid) {
-                                report.errors.push(format!(
-                                    "failed to revoke SID '{}' from '{}': {e}",
-                                    entry.sid,
-                                    root.display()
-                                ));
-                                dacl_ok = false;
+                            } else {
+                                if !root.exists() {
+                                    restored_granted_keys.insert(key);
+                                    continue;
+                                }
+                                if let Err(e) = remove_sid_from_dacl(root, psid) {
+                                    report.errors.push(format!(
+                                        "failed to revoke SID '{}' from '{}': {e}",
+                                        entry.sid,
+                                        root.display()
+                                    ));
+                                    dacl_ok = false;
+                                } else {
+                                    restored_granted_keys.insert(key);
+                                }
                             }
                         }
                         RecoveryDaclOp::Protected(prot) => {
-                            // U1: If this protected path was a created placeholder whose identity
-                            // no longer matches (replacement directory), skip DACL restoration so
-                            // we never clobber the user's replacement ACLs.
+                            // U1a + R10-2: If this protected path was a created placeholder, open &
+                            // verify ONE directory handle and restore DACL strictly via
+                            // SetSecurityInfo on THAT SAME handle (never reopening by pathname).
+                            // If absent or replaced at recorded path, locate the original MFT object
+                            // via verified `OpenFileById` and restore its exact saved DACL on THAT
+                            // handle while leaving any replacement directory's ACLs 100% untouched.
                             let key = normalize_path_key(&prot.path);
+                            let restore_prot_on_handle = |raw_handle: HANDLE| -> Result<(), String> {
+                                if let Some(ref hex) = prot.restore_acl_hex {
+                                    match decode_u32_words_hex(hex) {
+                                        Ok(acl_words) => restore_saved_dacl_on_handle(
+                                            raw_handle,
+                                            &SavedDacl {
+                                                path: prot.path.clone(),
+                                                was_protected: prot.was_protected,
+                                                acl_words,
+                                            },
+                                        ),
+                                        Err(e) => Err(e),
+                                    }
+                                } else {
+                                    recover_protected_path_without_snapshot_on_handle(
+                                        raw_handle,
+                                        &prot.path,
+                                        psid,
+                                        prot.was_protected,
+                                    )
+                                }
+                            };
                             if let Some(&expected_id) = placeholder_identities.get(&key) {
-                                match inspect_placeholder_state(&prot.path, expected_id) {
-                                    Ok(PlaceholderState::Matches) => {}
+                                let Some(id) = expected_id else {
+                                    continue;
+                                };
+                                match open_verified_placeholder_handle_for_dacl(
+                                    &prot.path,
+                                    &id,
+                                    VERIFIED_DACL_RESTORE_ACCESS,
+                                ) {
+                                    Ok(VerifiedDirHandle::Matched(handle)) => {
+                                        if let Err(e) = restore_prot_on_handle(handle.raw()) {
+                                            report.errors.push(format!(
+                                                "failed to restore protected path '{}': {e}",
+                                                prot.path.display()
+                                            ));
+                                            dacl_ok = false;
+                                        } else {
+                                            restored_protected_keys.insert(key);
+                                        }
+                                    }
                                     Ok(
-                                        PlaceholderState::NotFound
-                                        | PlaceholderState::ReplacedOrUnverified,
-                                    ) => continue,
+                                        VerifiedDirHandle::NotFound | VerifiedDirHandle::Replaced,
+                                    ) => {
+                                        match lookup_fn(
+                                            &prot.path,
+                                            &id,
+                                            VERIFIED_DACL_RESTORE_ACCESS,
+                                        ) {
+                                            Ok(FileIdLookup::Alive(moved_handle)) => {
+                                                if let Err(e) =
+                                                    restore_prot_on_handle(moved_handle.raw())
+                                                {
+                                                    report.errors.push(format!(
+                                                        "failed to restore protected path '{}' on moved placeholder via FileId: {e}",
+                                                        prot.path.display()
+                                                    ));
+                                                    dacl_ok = false;
+                                                } else {
+                                                    restored_protected_keys.insert(key);
+                                                }
+                                            }
+                                            Ok(FileIdLookup::Destroyed) => {
+                                                restored_protected_keys.insert(key);
+                                            }
+                                            Err(e) => {
+                                                report.errors.push(format!(
+                                                    "failed to locate protected placeholder '{}' by FileId for DACL restore: {e}",
+                                                    prot.path.display()
+                                                ));
+                                                dacl_ok = false;
+                                            }
+                                        }
+                                    }
                                     Err(e) => {
-                                        report.errors.push(e);
+                                        report.errors.push(format!(
+                                            "failed to open and verify placeholder '{}' for DACL restore: {e}",
+                                            prot.path.display()
+                                        ));
                                         dacl_ok = false;
-                                        continue;
                                     }
                                 }
-                            } else if !prot.path.exists() {
-                                continue;
-                            }
-                            let res = if let Some(ref hex) = prot.restore_acl_hex {
-                                match decode_u32_words_hex(hex) {
-                                    Ok(acl_words) => restore_saved_dacl(&SavedDacl {
-                                        path: prot.path.clone(),
-                                        was_protected: prot.was_protected,
-                                        acl_words,
-                                    }),
-                                    Err(e) => Err(e),
-                                }
                             } else {
-                                recover_protected_path_without_snapshot(
-                                    &prot.path,
-                                    psid,
-                                    prot.was_protected,
-                                )
-                            };
-                            if let Err(e) = res {
-                                report.errors.push(format!(
-                                    "failed to restore protected path '{}': {e}",
-                                    prot.path.display()
-                                ));
-                                dacl_ok = false;
+                                if !prot.path.exists() {
+                                    restored_protected_keys.insert(key);
+                                    continue;
+                                }
+                                let res = if let Some(ref hex) = prot.restore_acl_hex {
+                                    match decode_u32_words_hex(hex) {
+                                        Ok(acl_words) => restore_saved_dacl(&SavedDacl {
+                                            path: prot.path.clone(),
+                                            was_protected: prot.was_protected,
+                                            acl_words,
+                                        }),
+                                        Err(e) => Err(e),
+                                    }
+                                } else {
+                                    recover_protected_path_without_snapshot(
+                                        &prot.path,
+                                        psid,
+                                        prot.was_protected,
+                                    )
+                                };
+                                if let Err(e) = res {
+                                    report.errors.push(format!(
+                                        "failed to restore protected path '{}': {e}",
+                                        prot.path.display()
+                                    ));
+                                    dacl_ok = false;
+                                } else {
+                                    restored_protected_keys.insert(key);
+                                }
                             }
                         }
                     }
                 }
             }
 
-            // U1 + T1: Verify filesystem identity before removing any placeholder directories
-            // created by the crashed run (deepest-first, never remove_dir_all) AFTER DACLs have
-            // been restored.
+            // U1a + U1b + T1 + R9-1 + R10-1: Delete verified placeholder / staged directories
+            // strictly by open handle (deepest-first, never remove_dir_all, never path-based
+            // fs::remove_dir) AFTER DACLs have been restored.
             let mut remaining_placeholders: Vec<JournalPlaceholder> = Vec::new();
+            let mut completed_placeholder_keys: HashSet<String> = HashSet::new();
             for placeholder in entry.created_placeholders.iter().rev() {
-                let allow_non_empty = !protected_keys.is_empty()
-                    && !protected_keys.contains(&normalize_path_key(&placeholder.path));
-                if let Err(e) = remove_placeholder_dir_verified(
-                    &placeholder.path,
-                    placeholder.identity,
+                let key = normalize_path_key(&placeholder.path);
+                let allow_non_empty = placeholder.staging_path.is_none()
+                    && !protected_keys.is_empty()
+                    && !protected_keys.contains(&key);
+                match cleanup_placeholder_entry_with_lookup(
+                    placeholder,
                     allow_non_empty,
+                    reconcile_pending,
+                    &mut lookup_fn,
                 ) {
-                    report.errors.push(e);
-                    remaining_placeholders.push(placeholder.clone());
+                    Ok(
+                        VerifiedDeleteOutcome::Deleted
+                        | VerifiedDeleteOutcome::NotFound
+                        | VerifiedDeleteOutcome::Replaced,
+                    ) => {
+                        completed_placeholder_keys.insert(key);
+                        if let Some(ref staging) = placeholder.staging_path {
+                            completed_placeholder_keys.insert(normalize_path_key(staging));
+                        }
+                    }
+                    Ok(VerifiedDeleteOutcome::NotEmptyPreserved) => {}
+                    Err(e) => {
+                        report.errors.push(e);
+                        remaining_placeholders.push(placeholder.clone());
+                    }
                 }
             }
             remaining_placeholders.reverse();
@@ -3033,18 +4906,37 @@ mod win32 {
                         ));
                     }
                 }
-            } else if dacl_ok {
-                entry.granted_roots.clear();
-                entry.protected_paths.clear();
+            } else {
+                // R9-1 Part C + R10-2: Only clear DACL entries whose restoration/revocation actually
+                // succeeded (or whose placeholder object was proven Destroyed / finalized). Any
+                // un-restored or uncertain entry retains its `granted_roots` / `protected_paths`
+                // snapshot in the rewritten journal!
+                let prev_granted_len = entry.granted_roots.len();
+                let prev_protected_len = entry.protected_paths.len();
+                entry.granted_roots.retain(|p| {
+                    let k = normalize_path_key(p);
+                    !restored_granted_keys.contains(&k) && !completed_placeholder_keys.contains(&k)
+                });
+                entry.protected_paths.retain(|pp| {
+                    let k = normalize_path_key(&pp.path);
+                    !restored_protected_keys.contains(&k)
+                        && !completed_placeholder_keys.contains(&k)
+                });
+                let changed = entry.granted_roots.len() != prev_granted_len
+                    || entry.protected_paths.len() != prev_protected_len
+                    || remaining_placeholders != entry.created_placeholders
+                    || (entry.created_by_us && profile_ok);
                 entry.created_placeholders = remaining_placeholders;
                 if profile_ok {
                     entry.created_by_us = false;
                 }
-                if let Err(e) = write_journal_atomic(&path, &entry.to_json()) {
-                    report.errors.push(format!(
-                        "restored DACLs but failed to update retained journal '{}': {e}",
-                        path.display()
-                    ));
+                if changed {
+                    if let Err(e) = write_journal_atomic(&path, &entry.to_json()) {
+                        report.errors.push(format!(
+                            "failed to update retained journal '{}': {e}",
+                            path.display()
+                        ));
+                    }
                 }
             }
         }
@@ -3052,22 +4944,30 @@ mod win32 {
         report
     }
 
+    #[cfg(test)]
     pub(crate) fn recover_acl_journals_in_dir(dir: &Path) -> RecoveryReport {
-        recover_acl_journals_in_dir_with_deleter(
+        recover_acl_journals_in_dir_with_options(
             dir,
             DEFAULT_ACL_LOCK_TIMEOUT_MS,
+            false,
             delete_appcontainer_profile,
         )
     }
 
-    pub(crate) fn recover_acl_journals() -> RecoveryReport {
-        recover_acl_journals_in_dir(&default_acl_journal_dir())
+    pub(crate) fn recover_acl_journals_with_options(reconcile_pending: bool) -> RecoveryReport {
+        recover_acl_journals_in_dir_with_options(
+            &default_acl_journal_dir(),
+            DEFAULT_ACL_LOCK_TIMEOUT_MS,
+            reconcile_pending,
+            delete_appcontainer_profile,
+        )
     }
 
     pub(crate) fn recover_stale_acl_journals_best_effort() {
-        let _ = recover_acl_journals_in_dir_with_deleter(
+        let _ = recover_acl_journals_in_dir_with_options(
             &default_acl_journal_dir(),
             0,
+            false,
             delete_appcontainer_profile,
         );
     }
@@ -3114,15 +5014,33 @@ mod win32 {
         }
     }
 
-    struct SavedDacl {
-        path: PathBuf,
-        was_protected: bool,
-        acl_words: Vec<u32>,
+    #[cfg(test)]
+    pub(crate) type BeforeCreateHook<'a> = &'a mut dyn FnMut(&Path);
+
+    #[cfg(test)]
+    pub(crate) type PersistJournalHook = Box<dyn FnMut(&AclJournalEntry) -> Result<(), String>>;
+
+    #[cfg(test)]
+    pub(crate) type AfterCreatePlaceholderHook = Box<dyn FnMut(&Path)>;
+
+    #[cfg(test)]
+    pub(crate) type AfterRollbackHandleDropHook = Box<dyn FnMut(&Path, bool)>;
+
+    pub(crate) struct SavedDacl {
+        pub(crate) path: PathBuf,
+        pub(crate) was_protected: bool,
+        pub(crate) acl_words: Vec<u32>,
     }
 
     enum AppliedAclOp {
         Granted(PathBuf),
         Protected(SavedDacl),
+    }
+
+    struct HeldPlaceholder {
+        path: PathBuf,
+        identity: DirIdentity,
+        handle: SafeHandle,
     }
 
     pub(crate) struct AclGuard {
@@ -3131,10 +5049,17 @@ mod win32 {
         seen_granted: HashSet<String>,
         seen_protected: HashSet<String>,
         created_placeholders: Vec<JournalPlaceholder>,
+        held_placeholder_handles: Vec<HeldPlaceholder>,
         journal_path: Option<PathBuf>,
         journal_entry: AclJournalEntry,
         ac_temp: TempDirGuard,
         cleaned_up: bool,
+        #[cfg(test)]
+        on_persist_journal: Option<PersistJournalHook>,
+        #[cfg(test)]
+        on_after_create_placeholder: Option<AfterCreatePlaceholderHook>,
+        #[cfg(test)]
+        on_after_rollback_handle_drop: Option<AfterRollbackHandleDropHook>,
     }
 
     impl AclGuard {
@@ -3153,6 +5078,7 @@ mod win32 {
                 journal_dir.join(format!("run-{}-{seq}.json", std::process::id()));
             let journal_entry = AclJournalEntry {
                 pid: std::process::id(),
+                pid_creation_time: current_process_creation_time(),
                 sid: sid_str,
                 profile_name: profile.name().to_string(),
                 created_by_us: profile.created_by_us(),
@@ -3166,10 +5092,17 @@ mod win32 {
                 seen_granted: HashSet::new(),
                 seen_protected: HashSet::new(),
                 created_placeholders: Vec::new(),
+                held_placeholder_handles: Vec::new(),
                 journal_path: Some(journal_path),
                 journal_entry,
                 ac_temp,
                 cleaned_up: false,
+                #[cfg(test)]
+                on_persist_journal: None,
+                #[cfg(test)]
+                on_after_create_placeholder: None,
+                #[cfg(test)]
+                on_after_rollback_handle_drop: None,
             };
             // Fail closed BEFORE any DACL mutation if the journal cannot be written atomically.
             guard.persist_journal()?;
@@ -3189,6 +5122,27 @@ mod win32 {
         }
 
         #[cfg(test)]
+        pub(crate) fn set_on_persist_journal(&mut self, hook: Option<PersistJournalHook>) {
+            self.on_persist_journal = hook;
+        }
+
+        #[cfg(test)]
+        pub(crate) fn set_on_after_create_placeholder(
+            &mut self,
+            hook: Option<AfterCreatePlaceholderHook>,
+        ) {
+            self.on_after_create_placeholder = hook;
+        }
+
+        #[cfg(test)]
+        pub(crate) fn set_on_after_rollback_handle_drop(
+            &mut self,
+            hook: Option<AfterRollbackHandleDropHook>,
+        ) {
+            self.on_after_rollback_handle_drop = hook;
+        }
+
+        #[cfg(test)]
         pub(crate) fn profile_mut(&mut self) -> &mut AppContainerProfile {
             &mut self.profile
         }
@@ -3201,7 +5155,31 @@ mod win32 {
             self.ac_temp.path()
         }
 
-        fn persist_journal(&self) -> Result<(), String> {
+        fn child_temp_and_localappdata(&self) -> (PathBuf, Option<PathBuf>) {
+            if let Some(ac_folder) = self
+                .profile
+                .api
+                .get_appcontainer_folder_path(&self.journal_entry.sid)
+            {
+                let ac_pkg_temp = ac_folder.join("Temp");
+                let _ = fs::create_dir_all(&ac_pkg_temp);
+                let real_local_appdata = ac_folder
+                    .parent()
+                    .and_then(Path::parent)
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf);
+                if ac_pkg_temp.is_dir() {
+                    return (ac_pkg_temp, real_local_appdata);
+                }
+            }
+            (self.temp_dir().to_path_buf(), None)
+        }
+
+        fn persist_journal(&mut self) -> Result<(), String> {
+            #[cfg(test)]
+            if let Some(ref mut hook) = self.on_persist_journal {
+                hook(&self.journal_entry)?;
+            }
             let jp = self
                 .journal_path
                 .as_ref()
@@ -3224,15 +5202,53 @@ mod win32 {
             Ok(())
         }
 
-        /// U1 + T1: Inside `CrossProcessAclLock`, ensure a missing `--read-only-path` directory
-        /// chain exists under granted writable roots. For each directory segment created by us,
-        /// immediately queries its Win32 filesystem identity (`DirIdentity`) and persists it
-        /// atomically in the ACL journal BEFORE proceeding (removing the just-created dir while
-        /// verifying identity and failing closed if persisting fails).
+        fn held_placeholder_raw_handle(&self, path: &Path) -> Option<HANDLE> {
+            let key = normalize_path_key(path);
+            self.held_placeholder_handles
+                .iter()
+                .find(|hp| normalize_path_key(&hp.path) == key)
+                .map(|hp| hp.handle.raw())
+        }
+
+        /// V7 + V8 + V9 + V1 + V4 + T1: Inside `CrossProcessAclLock`, ensure a missing
+        /// `--read-only-path` directory chain exists under granted writable roots via ONE atomic
+        /// NT kernel syscall per segment (`NtCreateFile` with `FILE_CREATE` +
+        /// `FILE_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE | FILE_OPEN_REPARSE_POINT |
+        /// FILE_SYNCHRONOUS_IO_NONALERT`, `OBJ_CASE_INSENSITIVE` with NO `OBJ_INHERIT`, and
+        /// `ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE` excluding `FILE_SHARE_DELETE`):
+        ///
+        /// - Eliminates V7 (zero create-then-reopen window, zero identity-less path rollback).
+        /// - Eliminates V8 (zero staging dir / handle drop / MoveFileExW source substitution;
+        ///   the exclusive handle is held for the entire lifetime of `AclGuard`, blocking external
+        ///   `rename`, `rmdir`, and `CreateFileW(DELETE)` with `ERROR_SHARING_VIOLATION`).
+        /// - Eliminates V9 (even a hard `TerminateProcess` 1 cycle after `NtCreateFile` causes NT
+        ///   kernel to delete the empty directory automatically on handle close).
+        /// - On `STATUS_OBJECT_NAME_COLLISION`, opens the pre-existing entry without following
+        ///   reparse points, fails closed on any symlink/junction/non-directory or root escape,
+        ///   and does NOT take delete ownership.
         pub(crate) fn ensure_placeholder_dir(
             &mut self,
             target: &Path,
             granted_roots: &[PathBuf],
+        ) -> Result<PathBuf, String> {
+            self.ensure_placeholder_dir_inner(target, granted_roots, None)
+        }
+
+        #[cfg(test)]
+        pub(crate) fn ensure_placeholder_dir_with_hook(
+            &mut self,
+            target: &Path,
+            granted_roots: &[PathBuf],
+            on_before_create: Option<BeforeCreateHook<'_>>,
+        ) -> Result<PathBuf, String> {
+            self.ensure_placeholder_dir_inner(target, granted_roots, on_before_create)
+        }
+
+        fn ensure_placeholder_dir_inner(
+            &mut self,
+            target: &Path,
+            granted_roots: &[PathBuf],
+            mut on_before_create: Option<&mut dyn FnMut(&Path)>,
         ) -> Result<PathBuf, String> {
             // Re-validate existence and symlink/reparse containment under the cross-process lock
             // to prevent TOCTOU races while waiting on the mutex.
@@ -3344,6 +5360,17 @@ mod win32 {
             }
             verify_existing_chain_no_reparse_escape(&existing_ancestor, granted_roots, target)?;
 
+            // Open the verified non-reparse ancestor handle as RootDirectory for NtCreateFile.
+            let ancestor_handle = open_existing_dir_handle_no_reparse(&canon_anc).map_err(|e| {
+                format!(
+                    "failed to open existing ancestor '{}' for --read-only-path '{}': {e}",
+                    canon_anc.display(),
+                    target.display()
+                )
+            })?;
+            let mut existing_parent_handles: Vec<SafeHandle> = vec![ancestor_handle];
+            let mut parent_h: HANDLE = existing_parent_handles[0].raw();
+
             let mut cur = canon_anc;
             for part in missing_tail.into_iter().rev() {
                 cur.push(&part);
@@ -3353,37 +5380,182 @@ mod win32 {
                         cur.display()
                     ));
                 }
-                match fs::create_dir(&cur) {
-                    Ok(()) => {
-                        let identity = match query_dir_identity(&cur) {
+
+                // R8-2 / V9: Persist write-ahead `pending_create` intent BEFORE `NtCreateFile`
+                // so a non-empty pre-identity placeholder cannot survive a hard kill without
+                // durable journal ownership on disk.
+                let mut pending = JournalPlaceholder {
+                    path: cur.clone(),
+                    staging_path: None,
+                    identity: None,
+                    pending_create: true,
+                    unconfirmed_post_drop: false,
+                };
+                self.journal_entry
+                    .created_placeholders
+                    .push(pending.clone());
+                if let Err(persist_err) = self.persist_journal() {
+                    self.journal_entry.created_placeholders.pop();
+                    return Err(persist_err);
+                }
+
+                if let Some(ref mut hook) = on_before_create {
+                    hook(&cur);
+                }
+
+                match nt_create_dir_delete_on_close(parent_h, &part) {
+                    Ok(Some(seg_h)) => {
+                        #[cfg(test)]
+                        if let Some(ref mut after_create_hook) = self.on_after_create_placeholder {
+                            after_create_hook(&cur);
+                        }
+
+                        // Query verified NTFS DirIdentity directly on the newly created handle.
+                        let seg_id = match query_dir_identity_from_handle(seg_h.raw(), &cur) {
                             Ok(id) => id,
-                            Err(e) => {
-                                let _ = fs::remove_dir(&cur);
+                            Err(id_err) => {
+                                let disp_ok = set_handle_delete_disposition(seg_h.raw(), true).is_ok();
+                                drop(seg_h);
+                                #[cfg(test)]
+                                if let Some(ref mut after_drop_hook) =
+                                    self.on_after_rollback_handle_drop
+                                {
+                                    after_drop_hook(&cur, disp_ok);
+                                }
+                                if disp_ok
+                                    && matches!(
+                                        fs::symlink_metadata(&cur),
+                                        Err(ref e) if e.kind() == io::ErrorKind::NotFound
+                                    )
+                                {
+                                    self.journal_entry.created_placeholders.pop();
+                                    let _ = self.persist_journal();
+                                    return Err(format!(
+                                        "failed to query filesystem identity of created placeholder '{}': {id_err}",
+                                        cur.display()
+                                    ));
+                                }
+                                if !disp_ok {
+                                    pending.unconfirmed_post_drop = true;
+                                }
+                                if let Some(last) =
+                                    self.journal_entry.created_placeholders.last_mut()
+                                {
+                                    *last = pending.clone();
+                                }
+                                self.created_placeholders.push(pending);
+                                let _ = self.persist_journal();
                                 return Err(format!(
-                                    "failed to query filesystem identity of created placeholder '{}': {e}",
+                                    "failed to query filesystem identity of created placeholder '{}': {id_err}; delete-on-close removal could not be confirmed (retained in ACL journal)",
                                     cur.display()
                                 ));
                             }
                         };
-                        let placeholder = JournalPlaceholder {
+
+                        let mut placeholder = JournalPlaceholder {
                             path: cur.clone(),
-                            identity: Some(identity),
+                            staging_path: None,
+                            identity: Some(seg_id),
+                            pending_create: false,
+                            unconfirmed_post_drop: false,
                         };
-                        self.journal_entry
-                            .created_placeholders
-                            .push(placeholder.clone());
-                        if let Err(err) = self.persist_journal() {
-                            self.journal_entry.created_placeholders.pop();
-                            let _ =
-                                remove_placeholder_dir_verified(&cur, Some(identity), false);
-                            return Err(err);
+                        if let Some(last) = self.journal_entry.created_placeholders.last_mut() {
+                            *last = placeholder.clone();
+                        } else {
+                            self.journal_entry
+                                .created_placeholders
+                                .push(placeholder.clone());
                         }
+                        if let Err(persist_err) = self.persist_journal() {
+                            // R8-1 / R9-2 / V8: Confirm emptiness / delete disposition while STILL
+                            // holding exclusive `seg_h`, then drop `seg_h`. Whenever `!disp_ok`,
+                            // dropping `seg_h` leaves the directory unpinned by an exclusive handle,
+                            // so UNCONDITIONALLY mark `unconfirmed_post_drop = true` (even if the
+                            // immediate probe sees `Matched`, as it can be renamed right after!).
+                            let disp_ok = set_handle_delete_disposition(seg_h.raw(), true).is_ok();
+                            drop(seg_h);
+                            #[cfg(test)]
+                            if let Some(ref mut after_drop_hook) =
+                                self.on_after_rollback_handle_drop
+                            {
+                                after_drop_hook(&cur, disp_ok);
+                            }
+                            if !disp_ok {
+                                placeholder.unconfirmed_post_drop = true;
+                                if let Some(last) =
+                                    self.journal_entry.created_placeholders.last_mut()
+                                {
+                                    *last = placeholder.clone();
+                                }
+                            }
+                            match open_verified_placeholder_handle_exclusive(
+                                &cur,
+                                &seg_id,
+                                FILE_READ_DATA | FILE_READ_ATTRIBUTES,
+                            ) {
+                                Ok(VerifiedDirHandle::NotFound | VerifiedDirHandle::Replaced)
+                                    if disp_ok =>
+                                {
+                                    // Delete-pending was confirmed while we held exclusive `seg_h`,
+                                    // proving `seg_id` was destroyed on close.
+                                    self.journal_entry.created_placeholders.pop();
+                                    let _ = self.persist_journal();
+                                    return Err(persist_err);
+                                }
+                                Ok(VerifiedDirHandle::NotFound | VerifiedDirHandle::Replaced) => {
+                                    self.created_placeholders.push(placeholder);
+                                    let _ = self.persist_journal();
+                                    return Err(format!(
+                                        "{persist_err}; delete-on-close removal of placeholder '{}' could not be confirmed (retained in ACL journal)",
+                                        cur.display()
+                                    ));
+                                }
+                                Ok(VerifiedDirHandle::Matched(leftover_handle)) => {
+                                    drop(leftover_handle);
+                                    self.created_placeholders.push(placeholder);
+                                    let _ = self.persist_journal();
+                                    return Err(format!(
+                                        "{persist_err}; delete-on-close did not remove placeholder '{}' (retained in ACL journal)",
+                                        cur.display()
+                                    ));
+                                }
+                                Err(check_err) => {
+                                    self.created_placeholders.push(placeholder);
+                                    let _ = self.persist_journal();
+                                    return Err(format!(
+                                        "{persist_err}; failed to confirm delete-on-close removal of '{}': {check_err}",
+                                        cur.display()
+                                    ));
+                                }
+                            }
+                        }
+
+                        let next_parent_h = seg_h.raw();
+                        self.held_placeholder_handles.push(HeldPlaceholder {
+                            path: cur.clone(),
+                            identity: seg_id,
+                            handle: seg_h,
+                        });
                         self.created_placeholders.push(placeholder);
+                        parent_h = next_parent_h;
                     }
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                        let meta = fs::symlink_metadata(&cur).map_err(|me| {
-                            format!("failed to inspect existing path '{}': {me}", cur.display())
-                        })?;
+                    Ok(None) => {
+                        // STATUS_OBJECT_NAME_COLLISION: entry already exists! Release our
+                        // write-ahead pending record BEFORE validating the external entry so we
+                        // never hold pending ownership of a pre-existing external path.
+                        self.journal_entry.created_placeholders.pop();
+                        self.persist_journal()?;
+
+                        // Open without following reparse points, fail closed on
+                        // symlink/junction/non-dir or escape outside granted roots, and do NOT
+                        // take delete ownership.
+                        let existing_h =
+                            open_existing_dir_handle_no_reparse(&cur).map_err(|e| {
+                                format!(
+                                    "existing path '{}' for --read-only-path is not a valid non-reparse directory: {e}",
+                                    cur.display()
+                                )
+                            })?;
                         let canon = canonicalize_clean(&cur).map_err(|ce| {
                             format!(
                                 "existing path '{}' for --read-only-path is broken or unreadable: {ce}",
@@ -3391,61 +5563,75 @@ mod win32 {
                             )
                         })?;
                         if !is_same_or_under(&canon, granted_roots) {
-                            let kind = if is_reparse_point_meta(&meta) {
-                                "symlink/reparse point"
-                            } else {
-                                "path"
-                            };
                             return Err(format!(
-                                "existing {kind} '{}' resolves to '{}' outside granted roots",
+                                "existing path '{}' resolves to '{}' outside granted roots",
                                 cur.display(),
                                 canon.display()
                             ));
                         }
-                        if !canon.is_dir() {
-                            return Err(format!(
-                                "placeholder path '{}' already exists and is not a directory",
-                                cur.display()
-                            ));
-                        }
+                        parent_h = existing_h.raw();
+                        existing_parent_handles.push(existing_h);
                     }
-                    Err(e) => {
+                    Err(create_err) => {
+                        self.journal_entry.created_placeholders.pop();
+                        let _ = self.persist_journal();
                         return Err(format!(
-                            "failed to create missing --read-only-path placeholder directory '{}': {e}",
+                            "failed to atomically create --read-only-path placeholder directory '{}': {create_err}",
                             cur.display()
                         ));
                     }
                 }
             }
 
+            drop(existing_parent_handles);
             Ok(cur)
         }
 
         fn grant_ro(&mut self, path: &Path) -> Result<(), String> {
-            let inheritance = inheritance_for_path(path);
             self.track_granted(path)?;
-            apply_acl_entry(
-                path,
-                self.profile.sid(),
-                GRANT_ACCESS,
-                READ_EXEC_ALLOW_MASK,
-                inheritance,
-            )
+            if let Some(handle) = self.held_placeholder_raw_handle(path) {
+                apply_acl_entry_target(
+                    SecurityTarget::DirHandle(handle, path),
+                    self.profile.sid(),
+                    GRANT_ACCESS,
+                    READ_EXEC_ALLOW_MASK,
+                    CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE,
+                )
+            } else {
+                let inheritance = inheritance_for_path(path);
+                apply_acl_entry(
+                    path,
+                    self.profile.sid(),
+                    GRANT_ACCESS,
+                    READ_EXEC_ALLOW_MASK,
+                    inheritance,
+                )
+            }
         }
 
-        fn grant_rw(&mut self, path: &Path) -> Result<(), String> {
-            let inheritance = inheritance_for_path(path);
+        pub(crate) fn grant_rw(&mut self, path: &Path) -> Result<(), String> {
             self.track_granted(path)?;
-            apply_acl_entry(
-                path,
-                self.profile.sid(),
-                GRANT_ACCESS,
-                WRITE_ALLOW_MASK,
-                inheritance,
-            )
+            if let Some(handle) = self.held_placeholder_raw_handle(path) {
+                apply_acl_entry_target(
+                    SecurityTarget::DirHandle(handle, path),
+                    self.profile.sid(),
+                    GRANT_ACCESS,
+                    WRITE_ALLOW_MASK,
+                    CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE,
+                )
+            } else {
+                let inheritance = inheritance_for_path(path);
+                apply_acl_entry(
+                    path,
+                    self.profile.sid(),
+                    GRANT_ACCESS,
+                    WRITE_ALLOW_MASK,
+                    inheritance,
+                )
+            }
         }
 
-        fn deny_write_delete(&mut self, path: &Path) -> Result<(), String> {
+        pub(crate) fn deny_write_delete(&mut self, path: &Path) -> Result<(), String> {
             // Windows AppContainer (LowBox) access checks require a matching ALLOW ACE for
             // TokenAppContainerSid and do not honor Package-SID ACCESS_DENIED_ACE overrides
             // against inherited ALLOW ACEs. Instead, protect the subpath's DACL (preserving all
@@ -3453,8 +5639,12 @@ mod win32 {
             let key = normalize_path_key(path);
             let record_snapshot = !self.seen_protected.contains(&key);
             let sid = self.profile.sid();
-            let saved = protect_and_restrict_path(
-                path,
+            let target = match self.held_placeholder_raw_handle(path) {
+                Some(handle) => SecurityTarget::DirHandle(handle, path),
+                None => SecurityTarget::Path(path),
+            };
+            let saved = protect_and_restrict_target(
+                target,
                 sid,
                 Some(READ_EXEC_ALLOW_MASK),
                 |was_protected, restore_words| {
@@ -3485,8 +5675,12 @@ mod win32 {
             let key = normalize_path_key(path);
             let record_snapshot = !self.seen_protected.contains(&key);
             let sid = self.profile.sid();
+            let target = match self.held_placeholder_raw_handle(path) {
+                Some(handle) => SecurityTarget::DirHandle(handle, path),
+                None => SecurityTarget::Path(path),
+            };
             let saved =
-                protect_and_restrict_path(path, sid, None, |was_protected, restore_words| {
+                protect_and_restrict_target(target, sid, None, |was_protected, restore_words| {
                     if record_snapshot {
                         self.journal_entry.protected_paths.push(JournalProtectedPath {
                             path: path.to_path_buf(),
@@ -3515,89 +5709,299 @@ mod win32 {
 
             let mut errors: Vec<String> = Vec::new();
             let mut dacl_ok = true;
-            let placeholder_identities: HashMap<String, Option<DirIdentity>> = self
-                .created_placeholders
-                .iter()
-                .map(|p| (normalize_path_key(&p.path), p.identity))
-                .collect();
+            let mut placeholder_identities: HashMap<String, Option<DirIdentity>> = HashMap::new();
+            for p in &self.created_placeholders {
+                if p.staging_path.is_none() || p.identity.is_none() {
+                    placeholder_identities.insert(normalize_path_key(&p.path), p.identity);
+                }
+                if let Some(ref staging) = p.staging_path {
+                    if p.identity.is_none() {
+                        placeholder_identities.insert(normalize_path_key(staging), None);
+                    }
+                }
+            }
 
-            // 1. U6: Undo every recorded ACL mutation (granted roots and protected subpaths) in
-            //    exact reverse application order so nested RW/RO/RW regrades restore cleanly and
-            //    leave 100% identical DACLs before & after.
+            // 1. U1a + U6 + V8 + R10-2: Undo every recorded ACL mutation (granted roots and
+            //    protected subpaths) in exact reverse application order so nested RW/RO/RW regrades
+            //    restore cleanly and leave 100% identical DACLs before & after. For placeholders we
+            //    hold in `held_placeholder_handles`, restore DACLs directly on our held handle via
+            //    `SetSecurityInfo` (no reopen needed!).
             let sid = self.profile.sid();
+            let mut restored_granted_keys: HashSet<String> = HashSet::new();
+            let mut restored_protected_keys: HashSet<String> = HashSet::new();
             for op in self.applied_ops.iter().rev() {
                 match op {
                     AppliedAclOp::Granted(path) => {
                         let key = normalize_path_key(path);
-                        if let Some(&expected_id) = placeholder_identities.get(&key) {
-                            match inspect_placeholder_state(path, expected_id) {
-                                Ok(PlaceholderState::Matches) => {}
-                                Ok(
-                                    PlaceholderState::NotFound
-                                    | PlaceholderState::ReplacedOrUnverified,
-                                ) => continue,
+                        if let Some(held_h) = self.held_placeholder_raw_handle(path) {
+                            if let Err(err) = remove_sid_from_dacl_on_handle(held_h, path, sid) {
+                                dacl_ok = false;
+                                errors.push(format!(
+                                    "failed to revoke AppContainer SID from '{}': {err}",
+                                    path.display()
+                                ));
+                            } else {
+                                restored_granted_keys.insert(key);
+                            }
+                        } else if let Some(&expected_id) = placeholder_identities.get(&key) {
+                            let Some(id) = expected_id else {
+                                continue;
+                            };
+                            match open_verified_placeholder_handle_for_dacl(
+                                path,
+                                &id,
+                                VERIFIED_DACL_RESTORE_ACCESS,
+                            ) {
+                                Ok(VerifiedDirHandle::Matched(handle)) => {
+                                    if let Err(err) =
+                                        remove_sid_from_dacl_on_handle(handle.raw(), path, sid)
+                                    {
+                                        dacl_ok = false;
+                                        errors.push(format!(
+                                            "failed to revoke AppContainer SID from '{}': {err}",
+                                            path.display()
+                                        ));
+                                    } else {
+                                        restored_granted_keys.insert(key);
+                                    }
+                                }
+                                Ok(VerifiedDirHandle::NotFound | VerifiedDirHandle::Replaced) => {
+                                    match lookup_object_by_file_id(
+                                        path,
+                                        &id,
+                                        VERIFIED_DACL_RESTORE_ACCESS,
+                                    ) {
+                                        Ok(FileIdLookup::Alive(moved_handle)) => {
+                                            if let Err(err) = remove_sid_from_dacl_on_handle(
+                                                moved_handle.raw(),
+                                                path,
+                                                sid,
+                                            ) {
+                                                dacl_ok = false;
+                                                errors.push(format!(
+                                                    "failed to revoke AppContainer SID from moved placeholder '{}' via FileId: {err}",
+                                                    path.display()
+                                                ));
+                                            } else {
+                                                restored_granted_keys.insert(key);
+                                            }
+                                        }
+                                        Ok(FileIdLookup::Destroyed) => {
+                                            restored_granted_keys.insert(key);
+                                        }
+                                        Err(err) => {
+                                            dacl_ok = false;
+                                            errors.push(format!(
+                                                "failed to locate placeholder '{}' by FileId for SID revocation: {err}",
+                                                path.display()
+                                            ));
+                                        }
+                                    }
+                                }
                                 Err(err) => {
                                     dacl_ok = false;
-                                    errors.push(err);
-                                    continue;
+                                    errors.push(format!(
+                                        "failed to open and verify placeholder '{}' for SID revocation: {err}",
+                                        path.display()
+                                    ));
                                 }
                             }
-                        } else if !path.exists() {
-                            continue;
-                        }
-                        if let Err(err) = remove_sid_from_dacl(path, sid) {
-                            dacl_ok = false;
-                            errors.push(format!(
-                                "failed to revoke AppContainer SID from '{}': {err}",
-                                path.display()
-                            ));
+                        } else {
+                            if !path.exists() {
+                                restored_granted_keys.insert(key);
+                                continue;
+                            }
+                            if let Err(err) = remove_sid_from_dacl(path, sid) {
+                                dacl_ok = false;
+                                errors.push(format!(
+                                    "failed to revoke AppContainer SID from '{}': {err}",
+                                    path.display()
+                                ));
+                            } else {
+                                restored_granted_keys.insert(key);
+                            }
                         }
                     }
                     AppliedAclOp::Protected(saved) => {
                         let key = normalize_path_key(&saved.path);
-                        if let Some(&expected_id) = placeholder_identities.get(&key) {
-                            match inspect_placeholder_state(&saved.path, expected_id) {
-                                Ok(PlaceholderState::Matches) => {}
-                                Ok(
-                                    PlaceholderState::NotFound
-                                    | PlaceholderState::ReplacedOrUnverified,
-                                ) => continue,
+                        if let Some(held_h) = self.held_placeholder_raw_handle(&saved.path) {
+                            if let Err(err) = restore_saved_dacl_on_handle(held_h, saved) {
+                                dacl_ok = false;
+                                errors.push(format!(
+                                    "failed to restore protected DACL on '{}': {err}",
+                                    saved.path.display()
+                                ));
+                            } else {
+                                restored_protected_keys.insert(key);
+                            }
+                        } else if let Some(&expected_id) = placeholder_identities.get(&key) {
+                            let Some(id) = expected_id else {
+                                continue;
+                            };
+                            match restore_verified_placeholder_dacl_by_handle(saved, &id, None) {
+                                Ok(true) => {
+                                    restored_protected_keys.insert(key);
+                                }
+                                Ok(false) => {
+                                    match lookup_object_by_file_id(
+                                        &saved.path,
+                                        &id,
+                                        VERIFIED_DACL_RESTORE_ACCESS,
+                                    ) {
+                                        Ok(FileIdLookup::Alive(moved_handle)) => {
+                                            if let Err(err) = restore_saved_dacl_on_handle(
+                                                moved_handle.raw(),
+                                                saved,
+                                            ) {
+                                                dacl_ok = false;
+                                                errors.push(format!(
+                                                    "failed to restore protected DACL on moved placeholder '{}' via FileId: {err}",
+                                                    saved.path.display()
+                                                ));
+                                            } else {
+                                                restored_protected_keys.insert(key);
+                                            }
+                                        }
+                                        Ok(FileIdLookup::Destroyed) => {
+                                            restored_protected_keys.insert(key);
+                                        }
+                                        Err(err) => {
+                                            dacl_ok = false;
+                                            errors.push(format!(
+                                                "failed to locate protected placeholder '{}' by FileId for DACL restore: {err}",
+                                                saved.path.display()
+                                            ));
+                                        }
+                                    }
+                                }
                                 Err(err) => {
                                     dacl_ok = false;
-                                    errors.push(err);
-                                    continue;
+                                    errors.push(format!(
+                                        "failed to restore protected DACL on '{}': {err}",
+                                        saved.path.display()
+                                    ));
                                 }
                             }
-                        } else if !saved.path.exists() {
-                            continue;
-                        }
-                        if let Err(err) = restore_saved_dacl(saved) {
-                            dacl_ok = false;
-                            errors.push(format!(
-                                "failed to restore protected DACL on '{}': {err}",
-                                saved.path.display()
-                            ));
+                        } else {
+                            if !saved.path.exists() {
+                                restored_protected_keys.insert(key);
+                                continue;
+                            }
+                            if let Err(err) = restore_saved_dacl(saved) {
+                                dacl_ok = false;
+                                errors.push(format!(
+                                    "failed to restore protected DACL on '{}': {err}",
+                                    saved.path.display()
+                                ));
+                            } else {
+                                restored_protected_keys.insert(key);
+                            }
                         }
                     }
                 }
             }
 
-            // 2. U1 + T1: Verify filesystem identity before removing placeholder directories
-            //    created by us (deepest-first, never remove_dir_all) while STILL holding
-            //    CrossProcessAclLock.
+            // 2. V7 + V8 + V9 + V10 + T1: Drop held FILE_DELETE_ON_CLOSE placeholder handles in
+            //    reverse order (deepest-first!) while STILL holding CrossProcessAclLock, and
+            //    verify removal on every non-`allow_non_empty` placeholder. Any leftover or
+            //    delayed deletion (e.g. external read handle or unexpected file) retains journal
+            //    ownership and returns a retryable cleanup error.
+            let mut held_handles = std::mem::take(&mut self.held_placeholder_handles);
             let mut remaining_placeholders: Vec<JournalPlaceholder> = Vec::new();
+            let mut completed_placeholder_keys: HashSet<String> = HashSet::new();
             for placeholder in self.created_placeholders.iter().rev() {
-                let is_protected = self
-                    .seen_protected
-                    .contains(&normalize_path_key(&placeholder.path));
-                if let Err(err) = remove_placeholder_dir_verified(
-                    &placeholder.path,
-                    placeholder.identity,
-                    !is_protected,
-                ) {
-                    errors.push(err);
-                    remaining_placeholders.push(placeholder.clone());
+                let key = normalize_path_key(&placeholder.path);
+                let allow_non_empty = placeholder.staging_path.is_none()
+                    && !self.seen_protected.is_empty()
+                    && !self.seen_protected.contains(&key);
+
+                if let Some(pos) = held_handles
+                    .iter()
+                    .rposition(|hp| normalize_path_key(&hp.path) == key)
+                {
+                    let held = held_handles.remove(pos);
+                    match set_delete_disposition_on_handle(
+                        held.handle.raw(),
+                        &held.path,
+                        allow_non_empty,
+                    ) {
+                        Ok(VerifiedDeleteOutcome::Deleted) => {
+                            drop(held.handle);
+                            match open_verified_placeholder_handle_exclusive(
+                                &held.path,
+                                &held.identity,
+                                FILE_READ_DATA | FILE_READ_ATTRIBUTES,
+                            ) {
+                                Ok(VerifiedDirHandle::NotFound | VerifiedDirHandle::Replaced) => {
+                                    completed_placeholder_keys.insert(key);
+                                }
+                                Ok(VerifiedDirHandle::Matched(leftover)) => {
+                                    drop(leftover);
+                                    errors.push(format!(
+                                        "placeholder directory '{}' still exists with matching identity after FILE_DELETE_ON_CLOSE handle drop",
+                                        held.path.display()
+                                    ));
+                                    remaining_placeholders.push(placeholder.clone());
+                                }
+                                Err(check_err) => {
+                                    errors.push(format!(
+                                        "failed to confirm deletion of placeholder directory '{}' after handle drop: {check_err}",
+                                        held.path.display()
+                                    ));
+                                    remaining_placeholders.push(placeholder.clone());
+                                }
+                            }
+                        }
+                        Ok(VerifiedDeleteOutcome::NotEmptyPreserved) => {
+                            // Intermediate parent legitimately has sibling child files; dropping
+                            // `held.handle` leaves the non-empty directory intact cleanly.
+                            drop(held.handle);
+                        }
+                        Ok(VerifiedDeleteOutcome::NotFound | VerifiedDeleteOutcome::Replaced) => {
+                            drop(held.handle);
+                            completed_placeholder_keys.insert(key);
+                        }
+                        Err(err) => {
+                            drop(held.handle);
+                            #[cfg(test)]
+                            if let Some(ref mut after_drop_hook) =
+                                self.on_after_rollback_handle_drop
+                            {
+                                after_drop_hook(&held.path, false);
+                            }
+                            // R9-2: `set_delete_disposition_on_handle` failed (`disp_ok == false`)
+                            // and the exclusive handle was dropped — UNCONDITIONALLY mark
+                            // `unconfirmed_post_drop = true` even if the directory still matches
+                            // right now, since it is no longer pinned against post-probe rename!
+                            let mut retained = placeholder.clone();
+                            retained.unconfirmed_post_drop = true;
+                            errors.push(err);
+                            remaining_placeholders.push(retained);
+                        }
+                    }
+                } else {
+                    match cleanup_placeholder_entry(placeholder, allow_non_empty, false) {
+                        Ok(
+                            VerifiedDeleteOutcome::Deleted
+                            | VerifiedDeleteOutcome::NotFound
+                            | VerifiedDeleteOutcome::Replaced,
+                        ) => {
+                            completed_placeholder_keys.insert(key);
+                            if let Some(ref staging) = placeholder.staging_path {
+                                completed_placeholder_keys.insert(normalize_path_key(staging));
+                            }
+                        }
+                        Ok(VerifiedDeleteOutcome::NotEmptyPreserved) => {}
+                        Err(err) => {
+                            errors.push(err);
+                            remaining_placeholders.push(placeholder.clone());
+                        }
+                    }
                 }
+            }
+            // Defensive: ensure any remaining held handles drop deepest-first.
+            for held in held_handles.into_iter().rev() {
+                drop(held.handle);
             }
             remaining_placeholders.reverse();
             let placeholders_ok = remaining_placeholders.is_empty();
@@ -3614,14 +6018,24 @@ mod win32 {
                 }
             };
 
-            // 4. Finalize recovery journal, preserving any deletion or rewrite error.
-            if dacl_ok && !placeholders_ok {
-                self.journal_entry.created_placeholders = remaining_placeholders;
-            }
+            // 4. Finalize recovery journal, preserving any deletion or rewrite error and
+            //    retaining any un-restored DACL snapshots (R10-2).
+            self.journal_entry.granted_roots.retain(|p| {
+                let k = normalize_path_key(p);
+                !restored_granted_keys.contains(&k) && !completed_placeholder_keys.contains(&k)
+            });
+            self.journal_entry.protected_paths.retain(|pp| {
+                let k = normalize_path_key(&pp.path);
+                !restored_protected_keys.contains(&k) && !completed_placeholder_keys.contains(&k)
+            });
+            self.journal_entry.created_placeholders = remaining_placeholders;
+            let finalize_dacl_ok = dacl_ok
+                && self.journal_entry.granted_roots.is_empty()
+                && self.journal_entry.protected_paths.is_empty();
             if let Err(err) = finalize_journal_after_cleanup(
                 self.journal_path.as_deref(),
                 &mut self.journal_entry,
-                dacl_ok,
+                finalize_dacl_ok,
                 placeholders_ok,
                 profile_ok,
             ) {
@@ -4096,8 +6510,21 @@ mod win32 {
         Ok(acl_words)
     }
 
-    fn protect_and_restrict_path<F>(
-        path: &Path,
+    enum SecurityTarget<'a> {
+        Path(&'a Path),
+        DirHandle(HANDLE, &'a Path),
+    }
+
+    impl<'a> SecurityTarget<'a> {
+        fn display_path(&self) -> &'a Path {
+            match self {
+                Self::Path(p) | Self::DirHandle(_, p) => p,
+            }
+        }
+    }
+
+    fn protect_and_restrict_target<F>(
+        target: SecurityTarget<'_>,
         sid: PSID,
         allow_mask: Option<DWORD>,
         mut on_before_write: F,
@@ -4106,25 +6533,49 @@ mod win32 {
         F: FnMut(bool, &[u32]) -> Result<(), String>,
     {
         let _lock = acl_op_lock();
-        let mut path_w = to_wide_null(path);
+        let path = target.display_path();
+        let mut path_w = match target {
+            SecurityTarget::Path(p) => Some(to_wide_null(p)),
+            SecurityTarget::DirHandle(_, _) => None,
+        };
         let mut old_dacl: PACL = null_mut();
         let mut sec_desc: PSECURITY_DESCRIPTOR = null_mut();
 
-        let get_rc = unsafe {
-            GetNamedSecurityInfoW(
-                path_w.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                null_mut(),
-                null_mut(),
-                &mut old_dacl,
-                null_mut(),
-                &mut sec_desc,
-            )
+        let (get_api, get_rc) = match target {
+            SecurityTarget::Path(_) => (
+                "GetNamedSecurityInfoW",
+                unsafe {
+                    GetNamedSecurityInfoW(
+                        path_w.as_ref().expect("path_w").as_ptr(),
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION,
+                        null_mut(),
+                        null_mut(),
+                        &mut old_dacl,
+                        null_mut(),
+                        &mut sec_desc,
+                    )
+                },
+            ),
+            SecurityTarget::DirHandle(handle, _) => (
+                "GetSecurityInfo",
+                unsafe {
+                    GetSecurityInfo(
+                        handle,
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION,
+                        null_mut(),
+                        null_mut(),
+                        &mut old_dacl,
+                        null_mut(),
+                        &mut sec_desc,
+                    )
+                },
+            ),
         };
         if get_rc != ERROR_SUCCESS {
             return Err(format!(
-                "GetNamedSecurityInfoW('{}') failed with Win32 error {get_rc}",
+                "{get_api}('{}') failed with Win32 error {get_rc}",
                 path.display()
             ));
         }
@@ -4165,8 +6616,12 @@ mod win32 {
         })?;
         let base_acl = base_words.as_mut_ptr().cast::<c_void>();
 
-        let set_rc = if let Some(mask) = allow_mask {
-            let inheritance = inheritance_for_path(path);
+        let mut owned_final_acl: Option<LocalMem> = None;
+        let dacl_to_apply = if let Some(mask) = allow_mask {
+            let inheritance = match target {
+                SecurityTarget::Path(p) => inheritance_for_path(p),
+                SecurityTarget::DirHandle(_, _) => CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE,
+            };
             let mut ea = ExplicitAccessW {
                 grf_access_permissions: mask,
                 grf_access_mode: GRANT_ACCESS,
@@ -4187,35 +6642,47 @@ mod win32 {
                     path.display()
                 ));
             }
-            let _acl_guard = LocalMem::new(final_acl);
-            unsafe {
-                SetNamedSecurityInfoW(
-                    path_w.as_mut_ptr(),
-                    SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                    null_mut(),
-                    null_mut(),
-                    final_acl,
-                    null_mut(),
-                )
-            }
+            owned_final_acl = Some(LocalMem::new(final_acl));
+            final_acl
         } else {
-            unsafe {
-                SetNamedSecurityInfoW(
-                    path_w.as_mut_ptr(),
-                    SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                    null_mut(),
-                    null_mut(),
-                    base_acl,
-                    null_mut(),
-                )
-            }
+            base_acl
         };
+
+        let (set_api, set_rc) = match target {
+            SecurityTarget::Path(_) => (
+                "SetNamedSecurityInfoW",
+                unsafe {
+                    SetNamedSecurityInfoW(
+                        path_w.as_mut().expect("path_w").as_mut_ptr(),
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                        null_mut(),
+                        null_mut(),
+                        dacl_to_apply,
+                        null_mut(),
+                    )
+                },
+            ),
+            SecurityTarget::DirHandle(handle, _) => (
+                "SetSecurityInfo",
+                unsafe {
+                    SetSecurityInfo(
+                        handle,
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                        null_mut(),
+                        null_mut(),
+                        dacl_to_apply,
+                        null_mut(),
+                    )
+                },
+            ),
+        };
+        drop(owned_final_acl);
 
         if set_rc != ERROR_SUCCESS {
             return Err(format!(
-                "SetNamedSecurityInfoW('{}', PROTECTED_DACL) failed with Win32 error {set_rc}",
+                "{set_api}('{}', PROTECTED_DACL) failed with Win32 error {set_rc}",
                 path.display()
             ));
         }
@@ -4225,6 +6692,47 @@ mod win32 {
             was_protected,
             acl_words: restore_words,
         })
+    }
+
+    #[cfg(test)]
+    fn protect_and_restrict_path<F>(
+        path: &Path,
+        sid: PSID,
+        allow_mask: Option<DWORD>,
+        on_before_write: F,
+    ) -> Result<SavedDacl, String>
+    where
+        F: FnMut(bool, &[u32]) -> Result<(), String>,
+    {
+        protect_and_restrict_target(SecurityTarget::Path(path), sid, allow_mask, on_before_write)
+    }
+
+    fn restore_saved_dacl_on_handle(handle: HANDLE, saved: &SavedDacl) -> Result<(), String> {
+        let _lock = acl_op_lock();
+        let mut acl_copy = saved.acl_words.clone();
+        let sec_info = if saved.was_protected {
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION
+        };
+        let set_rc = unsafe {
+            SetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                sec_info,
+                null_mut(),
+                null_mut(),
+                acl_copy.as_mut_ptr().cast::<c_void>(),
+                null_mut(),
+            )
+        };
+        if set_rc != ERROR_SUCCESS {
+            return Err(format!(
+                "SetSecurityInfo('{}', restore) failed with Win32 error {set_rc}",
+                saved.path.display()
+            ));
+        }
+        Ok(())
     }
 
     fn restore_saved_dacl(saved: &SavedDacl) -> Result<(), String> {
@@ -4253,6 +6761,76 @@ mod win32 {
                 saved.path.display()
             ));
         }
+        Ok(())
+    }
+
+    fn remove_sid_from_dacl_on_handle(
+        handle: HANDLE,
+        path: &Path,
+        sid: PSID,
+    ) -> Result<(), String> {
+        let _lock = acl_op_lock();
+        let mut old_dacl: PACL = null_mut();
+        let mut sec_desc: PSECURITY_DESCRIPTOR = null_mut();
+
+        let get_rc = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut old_dacl,
+                null_mut(),
+                &mut sec_desc,
+            )
+        };
+        if get_rc != ERROR_SUCCESS {
+            return Err(format!(
+                "GetSecurityInfo('{}') failed with Win32 error {get_rc}",
+                path.display()
+            ));
+        }
+        let _sd_guard = LocalMem::new(sec_desc);
+
+        let mut control: WORD = 0;
+        let mut revision: DWORD = 0;
+        let ok_ctrl =
+            unsafe { GetSecurityDescriptorControl(sec_desc, &mut control, &mut revision) };
+        if ok_ctrl == FALSE {
+            return Err(last_error_msg("GetSecurityDescriptorControl"));
+        }
+        let was_protected = (control & SE_DACL_PROTECTED) != 0;
+
+        let mut cleaned_words = build_filtered_acl(old_dacl, |header, ace_sid| {
+            if sid_matches(ace_sid, sid) {
+                return None;
+            }
+            if was_protected || (header.ace_flags & INHERITED_ACE) == 0 {
+                Some(header.ace_flags)
+            } else {
+                None
+            }
+        })?;
+
+        let set_rc = unsafe {
+            SetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                cleaned_words.as_mut_ptr().cast::<c_void>(),
+                null_mut(),
+            )
+        };
+        if set_rc != ERROR_SUCCESS {
+            return Err(format!(
+                "SetSecurityInfo('{}', remove_sid) failed with Win32 error {set_rc}",
+                path.display()
+            ));
+        }
+
         Ok(())
     }
 
@@ -4323,33 +6901,57 @@ mod win32 {
         Ok(())
     }
 
-    fn apply_acl_entry(
-        path: &Path,
+    fn apply_acl_entry_target(
+        target: SecurityTarget<'_>,
         sid: PSID,
         access_mode: i32,
         access_permissions: DWORD,
         inheritance: DWORD,
     ) -> Result<(), String> {
         let _lock = acl_op_lock();
-        let mut path_w = to_wide_null(path);
+        let path = target.display_path();
+        let mut path_w = match target {
+            SecurityTarget::Path(p) => Some(to_wide_null(p)),
+            SecurityTarget::DirHandle(_, _) => None,
+        };
         let mut old_dacl: PACL = null_mut();
         let mut sec_desc: PSECURITY_DESCRIPTOR = null_mut();
 
-        let get_rc = unsafe {
-            GetNamedSecurityInfoW(
-                path_w.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                null_mut(),
-                null_mut(),
-                &mut old_dacl,
-                null_mut(),
-                &mut sec_desc,
-            )
+        let (get_api, get_rc) = match target {
+            SecurityTarget::Path(_) => (
+                "GetNamedSecurityInfoW",
+                unsafe {
+                    GetNamedSecurityInfoW(
+                        path_w.as_ref().expect("path_w").as_ptr(),
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION,
+                        null_mut(),
+                        null_mut(),
+                        &mut old_dacl,
+                        null_mut(),
+                        &mut sec_desc,
+                    )
+                },
+            ),
+            SecurityTarget::DirHandle(handle, _) => (
+                "GetSecurityInfo",
+                unsafe {
+                    GetSecurityInfo(
+                        handle,
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION,
+                        null_mut(),
+                        null_mut(),
+                        &mut old_dacl,
+                        null_mut(),
+                        &mut sec_desc,
+                    )
+                },
+            ),
         };
         if get_rc != ERROR_SUCCESS {
             return Err(format!(
-                "GetNamedSecurityInfoW('{}') failed with Win32 error {get_rc}",
+                "{get_api}('{}') failed with Win32 error {get_rc}",
                 path.display()
             ));
         }
@@ -4378,20 +6980,39 @@ mod win32 {
         }
         let _acl_guard = LocalMem::new(new_dacl);
 
-        let set_rc = unsafe {
-            SetNamedSecurityInfoW(
-                path_w.as_mut_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                null_mut(),
-                null_mut(),
-                new_dacl,
-                null_mut(),
-            )
+        let (set_api, set_rc) = match target {
+            SecurityTarget::Path(_) => (
+                "SetNamedSecurityInfoW",
+                unsafe {
+                    SetNamedSecurityInfoW(
+                        path_w.as_mut().expect("path_w").as_mut_ptr(),
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION,
+                        null_mut(),
+                        null_mut(),
+                        new_dacl,
+                        null_mut(),
+                    )
+                },
+            ),
+            SecurityTarget::DirHandle(handle, _) => (
+                "SetSecurityInfo",
+                unsafe {
+                    SetSecurityInfo(
+                        handle,
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION,
+                        null_mut(),
+                        null_mut(),
+                        new_dacl,
+                        null_mut(),
+                    )
+                },
+            ),
         };
         if set_rc != ERROR_SUCCESS {
             return Err(format!(
-                "SetNamedSecurityInfoW('{}', mode={access_mode}) failed with Win32 error {set_rc}",
+                "{set_api}('{}', mode={access_mode}) failed with Win32 error {set_rc}",
                 path.display()
             ));
         }
@@ -4399,14 +7020,32 @@ mod win32 {
         Ok(())
     }
 
+    fn apply_acl_entry(
+        path: &Path,
+        sid: PSID,
+        access_mode: i32,
+        access_permissions: DWORD,
+        inheritance: DWORD,
+    ) -> Result<(), String> {
+        apply_acl_entry_target(
+            SecurityTarget::Path(path),
+            sid,
+            access_mode,
+            access_permissions,
+            inheritance,
+        )
+    }
+
     fn build_unicode_environment_block_with_extras(
         ac_temp: Option<&Path>,
+        local_appdata: Option<&Path>,
         remove_keys_upper: &[&str],
         extra_vars: &[(&str, &str)],
     ) -> Vec<u16> {
         let mut entries: Vec<(OsString, OsString)> = Vec::new();
         let mut has_temp = false;
         let mut has_tmp = false;
+        let mut has_local_appdata = false;
 
         for (k, v) in env::vars_os() {
             let key_str = k.to_string_lossy();
@@ -4426,6 +7065,16 @@ mod win32 {
                     continue;
                 }
             }
+            if let Some(lad_path) = local_appdata {
+                if key_upper == "LOCALAPPDATA" {
+                    entries.push((
+                        OsString::from("LOCALAPPDATA"),
+                        lad_path.as_os_str().to_os_string(),
+                    ));
+                    has_local_appdata = true;
+                    continue;
+                }
+            }
             entries.push((k, v));
         }
 
@@ -4435,6 +7084,14 @@ mod win32 {
             }
             if !has_tmp {
                 entries.push((OsString::from("TMP"), temp_path.as_os_str().to_os_string()));
+            }
+        }
+        if let Some(lad_path) = local_appdata {
+            if !has_local_appdata {
+                entries.push((
+                    OsString::from("LOCALAPPDATA"),
+                    lad_path.as_os_str().to_os_string(),
+                ));
             }
         }
 
@@ -4462,8 +7119,8 @@ mod win32 {
         block
     }
 
-    fn build_unicode_environment_block(ac_temp: &Path) -> Vec<u16> {
-        build_unicode_environment_block_with_extras(Some(ac_temp), &[], &[])
+    fn build_unicode_environment_block(ac_temp: &Path, local_appdata: Option<&Path>) -> Vec<u16> {
+        build_unicode_environment_block_with_extras(Some(ac_temp), local_appdata, &[], &[])
     }
 
     static ACTIVE_JOBS: OnceLock<Mutex<Vec<usize>>> = OnceLock::new();
@@ -5100,11 +7757,13 @@ mod win32 {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
+        let (child_temp, child_local_appdata) = acl_guard.child_temp_and_localappdata();
         let mut env_block = if extra_refs.is_empty() {
-            build_unicode_environment_block(acl_guard.temp_dir())
+            build_unicode_environment_block(&child_temp, child_local_appdata.as_deref())
         } else {
             build_unicode_environment_block_with_extras(
-                Some(acl_guard.temp_dir()),
+                Some(&child_temp),
+                child_local_appdata.as_deref(),
                 &[
                     "CODEX_TEST_SHIM_PIPE",
                     "CODEX_TEST_SHIM_PROGRAM",
@@ -5530,6 +8189,7 @@ mod win32 {
         let mut cmdline_wide = to_wide_null(&cmdline_str);
         let mut env_block = build_unicode_environment_block_with_extras(
             None,
+            None,
             &[
                 "HTTP_PROXY",
                 "HTTPS_PROXY",
@@ -5597,6 +8257,34 @@ mod win32 {
         let _ = TcpStream::connect_timeout(&local_addr, Duration::from_millis(200));
         let _ = accept_thread.join();
         result
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_helpers_nt_create_dir_delete_on_close(
+        parent_dir: &Path,
+        segment: &str,
+    ) -> io::Result<Option<SafeHandle>> {
+        let parent_h = open_existing_dir_handle_no_reparse(parent_dir)?;
+        nt_create_dir_delete_on_close(parent_h.raw(), OsStr::new(segment))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_helpers_open_shared_delete_dir_handle(
+        path: &Path,
+    ) -> io::Result<SafeHandle> {
+        let wide = to_wide_null(path);
+        let raw_handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                DELETE | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null_mut(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                null_mut(),
+            )
+        };
+        SafeHandle::from_raw(raw_handle).ok_or_else(io::Error::last_os_error)
     }
 
     #[cfg(test)]
@@ -6090,8 +8778,8 @@ fn execute_cli_command(command: CliCommand) -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        CliCommand::RecoverAclJournal => {
-            let report = win32::recover_acl_journals();
+        CliCommand::RecoverAclJournal { reconcile_pending } => {
+            let report = win32::recover_acl_journals_with_options(reconcile_pending);
             println!("{}", report.to_json());
             if report.errors.is_empty() {
                 ExitCode::SUCCESS
@@ -6919,9 +9607,37 @@ mod tests {
     #[test]
     fn parse_recover_acl_journal_and_pipe_proxy_shim_commands() {
         let rec = parse_args(["--recover-acl-journal"]).expect("recover-acl-journal should parse");
-        assert_eq!(rec, CliCommand::RecoverAclJournal);
+        assert_eq!(
+            rec,
+            CliCommand::RecoverAclJournal {
+                reconcile_pending: false
+            }
+        );
+        let rec_reconcile = parse_args(["--recover-acl-journal", "--reconcile-pending"])
+            .expect("recover-acl-journal --reconcile-pending should parse");
+        assert_eq!(
+            rec_reconcile,
+            CliCommand::RecoverAclJournal {
+                reconcile_pending: true
+            }
+        );
+        assert!(parse_args(["--reconcile-pending"]).is_err());
+        assert!(parse_args(["--probe", "--reconcile-pending"]).is_err());
+        assert!(parse_args(["--derive-sid", "abc", "--reconcile-pending"]).is_err());
+        assert!(parse_args([
+            "--cwd",
+            ".",
+            "--mode",
+            "read-only",
+            "--reconcile-pending",
+            "--",
+            "cmd"
+        ])
+        .is_err());
         assert!(parse_args(["--recover-acl-journal", "--probe"]).is_err());
+        assert!(parse_args(["--recover-acl-journal", "--reconcile-pending", "--probe"]).is_err());
         assert!(parse_args(["--recover-acl-journal", "--cwd", "."]).is_err());
+        assert!(parse_args(["--recover-acl-journal", "--reconcile-pending", "--cwd", "."]).is_err());
 
         let shim = parse_args([
             "--internal-pipe-proxy-shim",
@@ -7199,6 +9915,7 @@ mod tests {
 
         let dead_journal = win32::AclJournalEntry {
             pid: dead_pid,
+            pid_creation_time: Some(1),
             sid: sid_str.clone(),
             profile_name: crashed_profile.clone(),
             created_by_us: true,
@@ -7216,6 +9933,7 @@ mod tests {
         // Also write a journal owned by our own live PID to ensure recovery skips live processes.
         let live_journal = win32::AclJournalEntry {
             pid: std::process::id(),
+            pid_creation_time: win32::current_process_creation_time(),
             sid: sid_str.clone(),
             profile_name: "codex.py.h5.live.skip".into(),
             created_by_us: false,
@@ -7687,6 +10405,7 @@ mod tests {
         let journal_file = journal_dir.join(format!("run-{dead_pid}-1.json"));
         let entry = win32::AclJournalEntry {
             pid: dead_pid,
+            pid_creation_time: Some(1),
             sid: sid_str.clone(),
             profile_name: crashed_profile.clone(),
             created_by_us: true,
@@ -7750,6 +10469,7 @@ mod tests {
         let bad_journal_file = journal_dir.join(format!("run-{dead_pid}-badprof.json"));
         let bad_entry = win32::AclJournalEntry {
             pid: dead_pid,
+            pid_creation_time: Some(1),
             sid: sid_str.clone(),
             profile_name: overlong_profile,
             created_by_us: true,
@@ -7774,6 +10494,7 @@ mod tests {
         let guard_journal = journal_dir.join("guard-finalize.json");
         let mut guard_entry = win32::AclJournalEntry {
             pid: std::process::id(),
+            pid_creation_time: win32::current_process_creation_time(),
             sid: sid_str,
             profile_name: "codex.py.r11.guard.test".into(),
             created_by_us: true,
@@ -8164,6 +10885,7 @@ mod tests {
 
         let dead_journal = win32::AclJournalEntry {
             pid: dead_pid,
+            pid_creation_time: Some(1),
             sid: sid_str,
             profile_name: crashed_profile,
             created_by_us: true,
@@ -8175,7 +10897,10 @@ mod tests {
             }],
             created_placeholders: vec![win32::JournalPlaceholder {
                 path: codex_dir.clone(),
+                staging_path: None,
                 identity: Some(codex_identity),
+                pending_create: false,
+                unconfirmed_post_drop: false,
             }],
         };
         let journal_file = journal_dir.join(format!("run-{dead_pid}-1.json"));
@@ -8750,6 +11475,7 @@ mod tests {
         let dead_pid_a = spawn_dead_pid();
         let journal_a = win32::AclJournalEntry {
             pid: dead_pid_a,
+            pid_creation_time: Some(1),
             sid: sid_a,
             profile_name: profile_a,
             created_by_us: true,
@@ -8761,7 +11487,10 @@ mod tests {
             }],
             created_placeholders: vec![win32::JournalPlaceholder {
                 path: codex_dir.clone(),
+                staging_path: None,
                 identity: Some(orig_identity),
+                pending_create: false,
+                unconfirmed_post_drop: false,
             }],
         };
         let journal_file_a = journal_dir.join(format!("run-{dead_pid_a}-1.json"));
@@ -8832,6 +11561,7 @@ mod tests {
         let dead_pid_b = spawn_dead_pid();
         let journal_b = win32::AclJournalEntry {
             pid: dead_pid_b,
+            pid_creation_time: Some(1),
             sid: sid_b,
             profile_name: profile_b,
             created_by_us: true,
@@ -8843,7 +11573,10 @@ mod tests {
             }],
             created_placeholders: vec![win32::JournalPlaceholder {
                 path: codex_dir.clone(),
+                staging_path: None,
                 identity: Some(non_replaced_id),
+                pending_create: false,
+                unconfirmed_post_drop: false,
             }],
         };
         let journal_file_b = journal_dir.join(format!("run-{dead_pid_b}-2.json"));
@@ -8857,21 +11590,32 @@ mod tests {
         );
         assert_eq!(capture_icacls(&workspace), before_ws);
 
-        // 3. Legacy journal with only created_placeholders: [String] (NO identity) MUST NOT
-        //    delete directory blindly!
+        // 3. Legacy journal with only created_placeholders: [String] (NO identity, NO pid_creation_time)
+        //    MUST NOT delete directory blindly!
         std::fs::create_dir(&codex_dir).expect("create dir for legacy journal test");
-        let dead_pid_c = spawn_dead_pid();
-        let legacy_json = format!(
-            "{{\"pid\": {dead_pid_c}, \"sid\": \"S-1-15-2-1-2-3-4-5-6-7\", \"profile_name\": \"\", \"created_by_us\": false, \"granted_roots\": [], \"protected_paths\": [], \"created_placeholders\": [\"{}\"]}}",
-            json_escape(&codex_dir.to_string_lossy())
-        );
-        let parsed_legacy =
-            win32::AclJournalEntry::from_json(&legacy_json).expect("parse legacy U1 journal");
-        assert_eq!(parsed_legacy.created_placeholders.len(), 1);
-        assert!(parsed_legacy.created_placeholders[0].identity.is_none());
-        let journal_file_c = journal_dir.join(format!("run-{dead_pid_c}-3.json"));
-        std::fs::write(&journal_file_c, legacy_json).expect("write legacy journal");
-        let report_c = win32::recover_acl_journals_in_dir(&journal_dir);
+        let mut report_c = None;
+        for attempt in 0..6u32 {
+            let dead_pid_c = spawn_dead_pid();
+            let legacy_json = format!(
+                "{{\"pid\": {dead_pid_c}, \"sid\": \"S-1-15-2-1-2-3-4-5-6-7\", \"profile_name\": \"\", \"created_by_us\": false, \"granted_roots\": [], \"protected_paths\": [], \"created_placeholders\": [\"{}\"]}}",
+                json_escape(&codex_dir.to_string_lossy())
+            );
+            let parsed_legacy =
+                win32::AclJournalEntry::from_json(&legacy_json).expect("parse legacy U1 journal");
+            assert_eq!(parsed_legacy.created_placeholders.len(), 1);
+            assert!(parsed_legacy.created_placeholders[0].identity.is_none());
+            assert!(parsed_legacy.pid_creation_time.is_none());
+            let journal_file_c = journal_dir.join(format!("run-{dead_pid_c}-3-{attempt}.json"));
+            std::fs::write(&journal_file_c, legacy_json).expect("write legacy journal");
+            let rep = win32::recover_acl_journals_in_dir(&journal_dir);
+            if rep.skipped_alive == 1 && journal_file_c.exists() {
+                let _ = std::fs::remove_file(&journal_file_c);
+                continue;
+            }
+            report_c = Some(rep);
+            break;
+        }
+        let report_c = report_c.expect("legacy journal recovery should run without PID recycling");
         assert_eq!(report_c.recovered, 1, "legacy journal recovery should release cleanly: {report_c:?}");
         assert!(report_c.errors.is_empty(), "legacy journal recovery must not error: {report_c:?}");
         assert!(
@@ -8880,8 +11624,10 @@ mod tests {
         );
         std::fs::remove_dir(&codex_dir).expect("remove legacy test dir");
 
-        // 4. Reparse point (NTFS junction) & regular file at placeholder path are rejected by
-        //    query_dir_identity and preserved cleanly during normal AclGuard::finish().
+        // 4. While AclGuard holds the exclusive FILE_DELETE_ON_CLOSE handle on `.codex`, external
+        //    removal/replacement with a junction is blocked by NT kernel (ERROR_SHARING_VIOLATION).
+        //    And when a dead-PID journal references a path later replaced by a reparse point (NTFS
+        //    junction), `query_dir_identity` rejects it and recovery preserves the junction cleanly!
         let profile_d = win32::AppContainerProfile::create_or_open(None).expect("create profile D");
         let mut guard_d =
             win32::AclGuard::new_in_journal_dir(profile_d, &journal_dir).expect("create guard D");
@@ -8889,8 +11635,21 @@ mod tests {
             .ensure_placeholder_dir(&codex_dir, std::slice::from_ref(&workspace))
             .expect("ensure_placeholder_dir");
         assert_eq!(ensured, codex_dir);
-        // Replace with a junction pointing to `outside`.
-        std::fs::remove_dir(&codex_dir).expect("remove placeholder before junction");
+        let orig_d_id = win32::query_dir_identity(&codex_dir).expect("query guard_d .codex id");
+        let rm_while_held = std::fs::remove_dir(&codex_dir)
+            .expect_err("V8: remove_dir MUST fail while AclGuard holds exclusive placeholder handle");
+        assert_eq!(
+            rm_while_held.raw_os_error(),
+            Some(32),
+            "V8: expected ERROR_SHARING_VIOLATION (32), got {rm_while_held:?}"
+        );
+        guard_d
+            .finish()
+            .expect("AclGuard::finish must atomically remove held placeholder");
+        assert!(!codex_dir.exists(), "held placeholder must be deleted on finish");
+
+        // Now place a junction pointing to `outside` at `codex_dir` and verify recovery rejects &
+        // preserves it cleanly without following or deleting it.
         let mklink_out = Command::new("cmd.exe")
             .args([
                 "/d",
@@ -8908,12 +11667,31 @@ mod tests {
             std::io::ErrorKind::InvalidData,
             "U1: query_dir_identity MUST reject reparse points"
         );
-        guard_d
-            .finish()
-            .expect("U1: AclGuard::finish must release ownership cleanly when placeholder replaced by junction");
+        let dead_pid_d = spawn_dead_pid();
+        let journal_d = win32::AclJournalEntry {
+            pid: dead_pid_d,
+            pid_creation_time: Some(1),
+            sid: "S-1-15-2-1-2-3-4-5-6-8".to_string(),
+            profile_name: String::new(),
+            created_by_us: false,
+            granted_roots: vec![],
+            protected_paths: vec![],
+            created_placeholders: vec![win32::JournalPlaceholder {
+                path: codex_dir.clone(),
+                staging_path: None,
+                identity: Some(orig_d_id),
+                pending_create: false,
+                unconfirmed_post_drop: false,
+            }],
+        };
+        let jf_d = journal_dir.join(format!("run-{dead_pid_d}-4.json"));
+        std::fs::write(&jf_d, journal_d.to_json()).expect("write junction recovery journal");
+        let report_d = win32::recover_acl_journals_in_dir(&journal_dir);
+        assert_eq!(report_d.recovered, 1, "U1: junction recovery must release ownership cleanly: {report_d:?}");
+        assert!(report_d.errors.is_empty(), "U1: unexpected errors: {report_d:?}");
         assert!(
             std::fs::symlink_metadata(&codex_dir).is_ok(),
-            "U1: junction replacement must NOT be deleted by AclGuard::finish"
+            "U1: junction replacement must NOT be deleted by recovery"
         );
         std::fs::remove_dir(&codex_dir).expect("remove test junction");
 
@@ -8935,6 +11713,13 @@ mod tests {
         assert!(
             !codex_dir.exists(),
             "U1: just-created placeholder dir must be immediately rolled back on journal persist failure"
+        );
+        assert_eq!(
+            std::fs::read_dir(&workspace)
+                .expect("read ws after persist failure")
+                .count(),
+            0,
+            "U1b: failed Stage 1 journal persist must not leak any staging or target dir"
         );
         guard_e.set_journal_path(orig_jp_e);
         guard_e.finish().expect("finish guard E");
@@ -9002,6 +11787,7 @@ mod tests {
 
             let dead_journal = win32::AclJournalEntry {
                 pid: dead_pid,
+                pid_creation_time: Some(1),
                 sid: sid_str,
                 profile_name,
                 created_by_us: true,
@@ -9013,7 +11799,10 @@ mod tests {
                 }],
                 created_placeholders: vec![win32::JournalPlaceholder {
                     path: codex_dir.clone(),
+                    staging_path: None,
                     identity: Some(codex_id),
+                    pending_create: false,
+                    unconfirmed_post_drop: false,
                 }],
             };
             let journal_file = journal_dir.join(format!("run-{dead_pid}-{round}.json"));
@@ -9316,6 +12105,4725 @@ mod tests {
             parsed.get("timed_out").and_then(mini_json::Value::as_bool),
             Some(false)
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_u1a_handle_verified_delete_and_dacl_restore_block_toctou_and_fallback_preserves_replacement()
+    {
+        use std::cell::RefCell;
+        use std::process::Command;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        const ERROR_SHARING_VIOLATION_OS: i32 = 32;
+
+        let dir = make_test_dir("u1a-handle-toctou");
+        let workspace = dir.join("ws");
+        let dummy_root = dir.join("dummy_root");
+        std::fs::create_dir_all(&workspace).expect("create ws");
+        std::fs::create_dir_all(&dummy_root).expect("create dummy_root");
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+            % 1_000_000_000;
+
+        // -------------------------------------------------------------------------
+        // Part A: Normal mode deletion — interposition hook runs AFTER handle
+        // verification and BEFORE SetFileInformationByHandle while handle excludes
+        // FILE_SHARE_DELETE. Attacker's remove_dir and rename MUST both fail with
+        // ERROR_SHARING_VIOLATION (32)!
+        // -------------------------------------------------------------------------
+        let target_a = workspace.join("target_a");
+        let moved_a = workspace.join("target_a_stolen");
+        std::fs::create_dir(&target_a).expect("create target_a");
+        let id_a = win32::query_dir_identity(&target_a).expect("query id_a");
+
+        let hook_ran_a = RefCell::new(false);
+        let del_outcome_a = win32::delete_verified_placeholder_by_handle(
+            &target_a,
+            &id_a,
+            false,
+            Some(&|| {
+                *hook_ran_a.borrow_mut() = true;
+                let rm_err = std::fs::remove_dir(&target_a)
+                    .expect_err("U1a: remove_dir MUST be blocked while verified handle is held");
+                assert_eq!(
+                    rm_err.raw_os_error(),
+                    Some(ERROR_SHARING_VIOLATION_OS),
+                    "U1a: expected ERROR_SHARING_VIOLATION (32) on remove_dir, got {rm_err:?}"
+                );
+                let rn_err = std::fs::rename(&target_a, &moved_a)
+                    .expect_err("U1a: rename MUST be blocked while verified handle is held");
+                assert_eq!(
+                    rn_err.raw_os_error(),
+                    Some(ERROR_SHARING_VIOLATION_OS),
+                    "U1a: expected ERROR_SHARING_VIOLATION (32) on rename, got {rn_err:?}"
+                );
+            }),
+        )
+        .expect("U1a Part A delete_verified_placeholder_by_handle must succeed");
+        assert!(*hook_ran_a.borrow(), "U1a Part A interposition hook must run");
+        assert_eq!(del_outcome_a, win32::VerifiedDeleteOutcome::Deleted);
+        assert!(!target_a.exists(), "U1a Part A target_a must be deleted");
+        assert!(!moved_a.exists(), "U1a Part A moved_a must not exist");
+
+        // -------------------------------------------------------------------------
+        // Part B: Normal mode DACL restore — interposition hook runs AFTER handle
+        // verification and BEFORE SetSecurityInfo while handle excludes
+        // FILE_SHARE_DELETE. Attacker's remove_dir and rename MUST both fail with
+        // ERROR_SHARING_VIOLATION (32), and original DACL is cleanly restored!
+        // -------------------------------------------------------------------------
+        let target_b = workspace.join("target_b");
+        let moved_b = workspace.join("target_b_stolen");
+        std::fs::create_dir(&target_b).expect("create target_b");
+        let id_b = win32::query_dir_identity(&target_b).expect("query id_b");
+        let before_b_icacls = capture_icacls(&target_b);
+
+        let profile_b = format!("codex.py.u1a.b.{}.{nonce}", std::process::id());
+        let _ = win32::delete_appcontainer_profile(&profile_b);
+        let (_sid_b, _created_b, restore_hex_b) =
+            win32::test_helpers_apply_and_protect_for_recovery(&dummy_root, &target_b, &profile_b)
+                .expect("protect target_b");
+        assert_ne!(
+            capture_icacls(&target_b),
+            before_b_icacls,
+            "target_b DACL should be modified before restore"
+        );
+        let saved_b = win32::SavedDacl {
+            path: target_b.clone(),
+            was_protected: false,
+            acl_words: decode_u32_words_hex(&restore_hex_b).expect("decode restore_hex_b"),
+        };
+
+        let hook_ran_b = RefCell::new(false);
+        let restored_b = win32::restore_verified_placeholder_dacl_by_handle(
+            &saved_b,
+            &id_b,
+            Some(&|| {
+                *hook_ran_b.borrow_mut() = true;
+                let rm_err = std::fs::remove_dir(&target_b).expect_err(
+                    "U1a: remove_dir MUST be blocked while DACL-restore handle is held",
+                );
+                assert_eq!(
+                    rm_err.raw_os_error(),
+                    Some(ERROR_SHARING_VIOLATION_OS),
+                    "U1a: expected ERROR_SHARING_VIOLATION (32) on remove_dir, got {rm_err:?}"
+                );
+                let rn_err = std::fs::rename(&target_b, &moved_b)
+                    .expect_err("U1a: rename MUST be blocked while DACL-restore handle is held");
+                assert_eq!(
+                    rn_err.raw_os_error(),
+                    Some(ERROR_SHARING_VIOLATION_OS),
+                    "U1a: expected ERROR_SHARING_VIOLATION (32) on rename, got {rn_err:?}"
+                );
+            }),
+        )
+        .expect("U1a Part B restore_verified_placeholder_dacl_by_handle must succeed");
+        assert!(*hook_ran_b.borrow(), "U1a Part B interposition hook must run");
+        assert!(restored_b, "U1a Part B must report restored=true");
+        assert_eq!(
+            capture_icacls(&target_b),
+            before_b_icacls,
+            "U1a Part B DACL must be restored identically via SetSecurityInfo"
+        );
+        let _ = win32::delete_appcontainer_profile(&profile_b);
+
+        // -------------------------------------------------------------------------
+        // Part C1 (V10): NO cancellable FILE_SHARE_DELETE fallback for deletion!
+        // When an external handle already holds DELETE | FILE_SHARE_DELETE access,
+        // delete_verified_placeholder_by_handle MUST fail with ERROR_SHARING_VIOLATION
+        // (32) WITHOUT setting delete-pending. Once the external handle closes, a
+        // subsequent call deletes target_c1 irrevocably!
+        // -------------------------------------------------------------------------
+        let target_c1 = workspace.join("target_c1");
+        std::fs::create_dir(&target_c1).expect("create target_c1");
+        let orig_id_c1 = win32::query_dir_identity(&target_c1).expect("query orig_id_c1");
+        let ext_delete_handle_c1 = win32::test_helpers_open_shared_delete_dir_handle(&target_c1)
+            .expect("open external shared DELETE handle on target_c1");
+
+        let del_err_c1 = win32::delete_verified_placeholder_by_handle(
+            &target_c1,
+            &orig_id_c1,
+            false,
+            None,
+        )
+        .expect_err("V10: delete_verified_placeholder_by_handle MUST reject external DELETE handle with sharing violation");
+        assert!(
+            del_err_c1.contains("os error 32") || del_err_c1.contains("being used by another process"),
+            "V10: expected ERROR_SHARING_VIOLATION (32), got: {del_err_c1}"
+        );
+        assert!(
+            target_c1.exists(),
+            "V10: target_c1 MUST still exist when external DELETE handle blocks deletion"
+        );
+        assert_eq!(
+            win32::query_dir_identity(&target_c1).expect("re-query target_c1"),
+            orig_id_c1,
+            "V10: target_c1 identity must remain intact"
+        );
+        // Release external DELETE handle and verify retry now deletes target_c1 cleanly.
+        drop(ext_delete_handle_c1);
+        let del_outcome_c1 = win32::delete_verified_placeholder_by_handle(
+            &target_c1,
+            &orig_id_c1,
+            false,
+            None,
+        )
+        .expect("V10: retry after closing external DELETE handle must succeed");
+        assert_eq!(del_outcome_c1, win32::VerifiedDeleteOutcome::Deleted);
+        assert!(
+            !target_c1.exists(),
+            "V10: target_c1 MUST be irrevocably deleted after retry"
+        );
+
+        // -------------------------------------------------------------------------
+        // Part C2: Fallback FILE_SHARE_DELETE mode (DACL restoration) — external
+        // DELETE handle forces fallback sharing; attacker renames original dir and
+        // creates a replacement dir with custom protected ACLs right between
+        // verification and SetSecurityInfo. SetSecurityInfo MUST restore ONLY the
+        // original MFT object (moved_c2) and leave replacement target_c2's ACLs
+        // 100% untouched!
+        // -------------------------------------------------------------------------
+        let target_c2 = workspace.join("target_c2");
+        let moved_c2 = workspace.join("target_c2_moved_orig");
+        std::fs::create_dir(&target_c2).expect("create target_c2");
+        let orig_id_c2 = win32::query_dir_identity(&target_c2).expect("query orig_id_c2");
+
+        let profile_c2 = format!("codex.py.u1a.c2.{}.{nonce}", std::process::id());
+        let _ = win32::delete_appcontainer_profile(&profile_c2);
+        let (sid_c2, _created_c2, restore_hex_c2) =
+            win32::test_helpers_apply_and_protect_for_recovery(&dummy_root, &target_c2, &profile_c2)
+                .expect("protect target_c2");
+        let protected_c2_icacls = capture_icacls(&target_c2);
+        assert!(
+            protected_c2_icacls.contains(&sid_c2),
+            "target_c2 should contain AppContainer SID before restore"
+        );
+        let saved_c2 = win32::SavedDacl {
+            path: target_c2.clone(),
+            was_protected: false,
+            acl_words: decode_u32_words_hex(&restore_hex_c2).expect("decode restore_hex_c2"),
+        };
+
+        let ext_delete_handle_c2 = win32::test_helpers_open_shared_delete_dir_handle(&target_c2)
+            .expect("open external shared DELETE handle on target_c2");
+
+        let repl_state_c2: RefCell<Option<(win32::DirIdentity, String)>> = RefCell::new(None);
+        let restored_c2 = win32::restore_verified_placeholder_dacl_by_handle(
+            &saved_c2,
+            &orig_id_c2,
+            Some(&|| {
+                std::fs::rename(&target_c2, &moved_c2)
+                    .expect("U1a C2: external holder renames original dir in fallback sharing mode");
+                std::fs::create_dir(&target_c2)
+                    .expect("U1a C2: attacker creates replacement dir at exact same path");
+                let repl_id =
+                    win32::query_dir_identity(&target_c2).expect("query replacement id C2");
+                assert_ne!(repl_id, orig_id_c2);
+                let icacls_out = Command::new("icacls")
+                    .args([target_c2.to_string_lossy().as_ref(), "/inheritance:d"])
+                    .output()
+                    .expect("set custom protected ACL on C2 replacement");
+                assert!(icacls_out.status.success());
+                let repl_acl = capture_icacls(&target_c2);
+                *repl_state_c2.borrow_mut() = Some((repl_id, repl_acl));
+            }),
+        )
+        .expect("U1a Part C2 restore_verified_placeholder_dacl_by_handle must succeed");
+        drop(ext_delete_handle_c2);
+        assert!(restored_c2, "U1a Part C2 must report restored=true");
+        let (expected_repl_id_c2, expected_repl_acl_c2) = repl_state_c2
+            .into_inner()
+            .expect("U1a C2 interposition hook must have run");
+        assert_eq!(
+            win32::query_dir_identity(&target_c2).expect("query surviving target_c2"),
+            expected_repl_id_c2
+        );
+        assert_eq!(
+            capture_icacls(&target_c2),
+            expected_repl_acl_c2,
+            "U1a C2: replacement directory ACLs MUST remain 100% untouched by handle SetSecurityInfo"
+        );
+        let moved_c2_icacls = capture_icacls(&moved_c2);
+        assert!(
+            !moved_c2_icacls.contains(&sid_c2),
+            "U1a C2: original verified object (moved_c2) MUST have its DACL restored via handle, got:\n{moved_c2_icacls}"
+        );
+
+        let _ = win32::delete_appcontainer_profile(&profile_c2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_u1b_staged_placeholder_creation_and_crash_recovery() {
+        use std::process::Command;
+
+        let dir = make_test_dir("u1b-staged-creation");
+        let workspace = dir.join("ws");
+        let journal_dir = dir.join("journals");
+        std::fs::create_dir_all(&workspace).expect("create ws");
+        std::fs::create_dir_all(&journal_dir).expect("create journals");
+
+        let spawn_dead_pid = || {
+            let mut child = Command::new("cmd.exe")
+                .args(["/d", "/c", "exit 0"])
+                .spawn()
+                .expect("spawn dummy dead pid");
+            let pid = child.id();
+            let _ = child.wait();
+            pid
+        };
+
+        // -------------------------------------------------------------------------
+        // Case 1 (V1): External/legacy Stage 1 journal (staging_path: Some(s),
+        // identity: None) MUST NEVER delete surviving staging dir (nor mutate its
+        // DACLs). Recovery conservatively preserves it and finalizes the journal
+        // cleanly with zero errors.
+        // -------------------------------------------------------------------------
+        let target_1 = workspace.join(".codex_stage1");
+        let staging_1 = workspace.join(".codex-sandbox-stage-dead-1-0");
+        std::fs::create_dir(&staging_1).expect("create Stage 1 staging dir");
+        let staging_id_1 = win32::query_dir_identity(&staging_1).expect("query staging_1 id");
+        let dead_pid_1 = spawn_dead_pid();
+        let journal_1 = win32::AclJournalEntry {
+            pid: dead_pid_1,
+            pid_creation_time: Some(1),
+            sid: "S-1-15-2-1-2-3-4-5-6-1".to_string(),
+            profile_name: String::new(),
+            created_by_us: false,
+            granted_roots: vec![],
+            protected_paths: vec![],
+            created_placeholders: vec![win32::JournalPlaceholder {
+                path: target_1.clone(),
+                staging_path: Some(staging_1.clone()),
+                identity: None,
+                pending_create: false,
+                unconfirmed_post_drop: false,
+            }],
+        };
+        let raw_1 = journal_1.to_json();
+        let parsed_1 = win32::AclJournalEntry::from_json(&raw_1).expect("parse Stage 1 journal");
+        assert_eq!(parsed_1.created_placeholders.len(), 1);
+        assert_eq!(
+            parsed_1.created_placeholders[0].staging_path.as_deref(),
+            Some(staging_1.as_path())
+        );
+        assert!(parsed_1.created_placeholders[0].identity.is_none());
+
+        let jf_1 = journal_dir.join(format!("run-{dead_pid_1}-1.json"));
+        std::fs::write(&jf_1, raw_1).expect("write Stage 1 journal");
+        let rep_1 = win32::recover_acl_journals_in_dir(&journal_dir);
+        assert_eq!(rep_1.recovered, 1, "U1b Case 1 recovery failed: {rep_1:?}");
+        assert!(rep_1.errors.is_empty(), "U1b Case 1 errors: {rep_1:?}");
+        assert!(
+            staging_1.exists(),
+            "V1 Case 1: identity-less Stage 1 staging dir MUST be conservatively preserved"
+        );
+        assert_eq!(
+            win32::query_dir_identity(&staging_1).expect("re-query staging_1"),
+            staging_id_1
+        );
+        assert!(!target_1.exists(), "U1b Case 1: target dir never existed");
+        assert!(!jf_1.exists(), "U1b Case 1: journal must be deleted");
+        std::fs::remove_dir(&staging_1).expect("clean up preserved staging_1");
+
+        // Case 1b (V1): Identity-less Stage 1 recovery with an existing unrelated target MUST
+        // preserve BOTH staging and target untouched!
+        let target_1b = workspace.join(".codex_stage1_unrelated_target");
+        let staging_1b = workspace.join(".codex-sandbox-stage-dead-1b-0");
+        std::fs::create_dir(&staging_1b).expect("create Stage 1b staging dir");
+        std::fs::create_dir(&target_1b).expect("create unrelated target_1b");
+        let dead_pid_1b = spawn_dead_pid();
+        let journal_1b = win32::AclJournalEntry {
+            pid: dead_pid_1b,
+            pid_creation_time: Some(1),
+            sid: "S-1-15-2-1-2-3-4-5-6-1".to_string(),
+            profile_name: String::new(),
+            created_by_us: false,
+            granted_roots: vec![],
+            protected_paths: vec![],
+            created_placeholders: vec![win32::JournalPlaceholder {
+                path: target_1b.clone(),
+                staging_path: Some(staging_1b.clone()),
+                identity: None,
+                pending_create: false,
+                unconfirmed_post_drop: false,
+            }],
+        };
+        let jf_1b = journal_dir.join(format!("run-{dead_pid_1b}-1b.json"));
+        std::fs::write(&jf_1b, journal_1b.to_json()).expect("write Stage 1b journal");
+        let rep_1b = win32::recover_acl_journals_in_dir(&journal_dir);
+        assert_eq!(rep_1b.recovered, 1, "U1b Case 1b recovery failed: {rep_1b:?}");
+        assert!(rep_1b.errors.is_empty(), "U1b Case 1b errors: {rep_1b:?}");
+        assert!(
+            staging_1b.exists(),
+            "V1 Case 1b: identity-less staging dir MUST be conservatively preserved"
+        );
+        assert!(target_1b.exists(), "U1b Case 1b: unrelated target MUST NOT be touched");
+        std::fs::remove_dir(&staging_1b).expect("clean up preserved staging_1b");
+        std::fs::remove_dir(&target_1b).expect("clean up target_1b");
+
+        // -------------------------------------------------------------------------
+        // Case 2: Crash after Stage 2 (staging, target, id) persisted BEFORE
+        // MoveFileExW -> recovery deletes verified staging dir and leaves an
+        // unrelated target directory intact!
+        // -------------------------------------------------------------------------
+        let target_2 = workspace.join(".codex_stage2_before_move");
+        let staging_2 = workspace.join(".codex-sandbox-stage-dead-2-0");
+        std::fs::create_dir(&staging_2).expect("create Stage 2 staging dir");
+        let staging_id_2 = win32::query_dir_identity(&staging_2).expect("query staging_2 id");
+        // Unrelated target directory with distinct identity:
+        std::fs::create_dir(&target_2).expect("create unrelated target_2");
+        let unrelated_id_2 = win32::query_dir_identity(&target_2).expect("query target_2 id");
+        assert_ne!(staging_id_2, unrelated_id_2);
+
+        let dead_pid_2 = spawn_dead_pid();
+        let journal_2 = win32::AclJournalEntry {
+            pid: dead_pid_2,
+            pid_creation_time: Some(1),
+            sid: "S-1-15-2-1-2-3-4-5-6-2".to_string(),
+            profile_name: String::new(),
+            created_by_us: false,
+            granted_roots: vec![],
+            protected_paths: vec![],
+            created_placeholders: vec![win32::JournalPlaceholder {
+                path: target_2.clone(),
+                staging_path: Some(staging_2.clone()),
+                identity: Some(staging_id_2),
+                pending_create: false,
+                unconfirmed_post_drop: false,
+            }],
+        };
+        let raw_2 = journal_2.to_json();
+        let parsed_2 = win32::AclJournalEntry::from_json(&raw_2).expect("parse Stage 2 journal");
+        assert_eq!(
+            parsed_2.created_placeholders[0].staging_path.as_deref(),
+            Some(staging_2.as_path())
+        );
+        assert_eq!(parsed_2.created_placeholders[0].identity, Some(staging_id_2));
+
+        let jf_2 = journal_dir.join(format!("run-{dead_pid_2}-2.json"));
+        std::fs::write(&jf_2, raw_2).expect("write Stage 2a journal");
+        let rep_2 = win32::recover_acl_journals_in_dir(&journal_dir);
+        assert_eq!(rep_2.recovered, 1, "U1b Case 2 recovery failed: {rep_2:?}");
+        assert!(rep_2.errors.is_empty(), "U1b Case 2 errors: {rep_2:?}");
+        assert!(!staging_2.exists(), "U1b Case 2: verified staging dir MUST be deleted");
+        assert!(
+            target_2.exists(),
+            "U1b Case 2: unrelated target dir MUST remain intact"
+        );
+        assert_eq!(
+            win32::query_dir_identity(&target_2).expect("re-query target_2"),
+            unrelated_id_2
+        );
+        std::fs::remove_dir(&target_2).expect("clean up unrelated target_2");
+
+        // -------------------------------------------------------------------------
+        // Case 3: Crash right AFTER MoveFileExW(staging -> target) BEFORE
+        // staging_path was cleared -> recovery sees staging gone, verifies target
+        // matches id, and deletes target cleanly!
+        // -------------------------------------------------------------------------
+        let target_3 = workspace.join(".codex_stage2_after_move");
+        let staging_3 = workspace.join(".codex-sandbox-stage-dead-3-0");
+        std::fs::create_dir(&staging_3).expect("create Stage 2b staging dir");
+        let staging_id_3 = win32::query_dir_identity(&staging_3).expect("query staging_3 id");
+        std::fs::rename(&staging_3, &target_3).expect("simulate MoveFileExW(staging -> target)");
+        assert!(!staging_3.exists());
+        assert_eq!(
+            win32::query_dir_identity(&target_3).expect("query renamed target_3 id"),
+            staging_id_3,
+            "U1b: same-volume NTFS rename must preserve DirIdentity identically"
+        );
+
+        let dead_pid_3 = spawn_dead_pid();
+        let journal_3 = win32::AclJournalEntry {
+            pid: dead_pid_3,
+            pid_creation_time: Some(1),
+            sid: "S-1-15-2-1-2-3-4-5-6-3".to_string(),
+            profile_name: String::new(),
+            created_by_us: false,
+            granted_roots: vec![],
+            protected_paths: vec![],
+            created_placeholders: vec![win32::JournalPlaceholder {
+                path: target_3.clone(),
+                staging_path: Some(staging_3.clone()),
+                identity: Some(staging_id_3),
+                pending_create: false,
+                unconfirmed_post_drop: false,
+            }],
+        };
+        let jf_3 = journal_dir.join(format!("run-{dead_pid_3}-3.json"));
+        std::fs::write(&jf_3, journal_3.to_json()).expect("write Stage 2b journal");
+        let rep_3 = win32::recover_acl_journals_in_dir(&journal_dir);
+        assert_eq!(rep_3.recovered, 1, "U1b Case 3 recovery failed: {rep_3:?}");
+        assert!(rep_3.errors.is_empty(), "U1b Case 3 errors: {rep_3:?}");
+        assert!(!staging_3.exists());
+        assert!(
+            !target_3.exists(),
+            "U1b Case 3: post-move target matching Stage 2 identity MUST be deleted cleanly"
+        );
+        assert!(!jf_3.exists());
+
+        // -------------------------------------------------------------------------
+        // Case 4 (V7): Concurrent external creation of target right BEFORE atomic
+        // NtCreateFile(FILE_CREATE) -> STATUS_OBJECT_NAME_COLLISION, zero staging
+        // directory created, pre-existing external target is preserved (and AclGuard
+        // does NOT take delete ownership of it)!
+        // -------------------------------------------------------------------------
+        let target_4 = workspace.join(".codex_concurrent");
+        let profile_4 = win32::AppContainerProfile::create_or_open(None).expect("create profile 4");
+        let mut guard_4 =
+            win32::AclGuard::new_in_journal_dir(profile_4, &journal_dir).expect("create guard 4");
+
+        let mut external_target_id_4: Option<win32::DirIdentity> = None;
+        let marker_file_4 = target_4.join("external_user.txt");
+
+        let ensured_4 = guard_4
+            .ensure_placeholder_dir_with_hook(
+                &target_4,
+                std::slice::from_ref(&workspace),
+                Some(&mut |tgt| {
+                    std::fs::create_dir(tgt)
+                        .expect("U1b Case 4: external process creates target before NtCreateFile");
+                    std::fs::write(&marker_file_4, "EXTERNAL_USER_DATA")
+                        .expect("write external marker file");
+                    external_target_id_4 =
+                        Some(win32::query_dir_identity(tgt).expect("query external target id"));
+                }),
+            )
+            .expect("U1b Case 4: ensure_placeholder_dir must recover cleanly on concurrent creation");
+        assert_eq!(ensured_4, target_4);
+        assert!(target_4.exists(), "U1b Case 4: external target must exist");
+        assert_eq!(
+            std::fs::read_to_string(&marker_file_4).expect("read external marker"),
+            "EXTERNAL_USER_DATA"
+        );
+        // Remove marker file so external target is empty, then finish guard_4:
+        // guard_4 MUST NOT delete external target because it never took delete ownership!
+        std::fs::remove_file(&marker_file_4).expect("remove marker file");
+        guard_4.finish().expect("finish guard 4");
+        assert!(
+            target_4.exists(),
+            "U1b Case 4: AclGuard::finish MUST NOT delete concurrently created external target"
+        );
+        assert_eq!(
+            win32::query_dir_identity(&target_4).expect("re-query external target after finish"),
+            external_target_id_4.expect("external id")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_v1_stage1_identityless_replacement_staging_preserved_with_custom_acls() {
+        use std::process::Command;
+
+        if env::var_os("CODEX_TEST_V1_RECOVER_CLI").is_some() {
+            let cmd = parse_args(["--recover-acl-journal"]).expect("parse --recover-acl-journal");
+            let code = execute_cli_command(cmd);
+            if code == ExitCode::SUCCESS {
+                std::process::exit(0);
+            }
+            std::process::exit(1);
+        }
+
+        let dir = make_test_dir("v1-stage1-replacement-staging");
+        let workspace = dir.join("ws");
+        let journal_dir = dir.join("journals");
+        std::fs::create_dir_all(&workspace).expect("create ws");
+        std::fs::create_dir_all(&journal_dir).expect("create journals");
+
+        let mut child = Command::new("cmd.exe")
+            .args(["/d", "/c", "exit 0"])
+            .spawn()
+            .expect("spawn dead pid");
+        let dead_pid = child.id();
+        let _ = child.wait();
+
+        let target = workspace.join(".codex_v1_target");
+        let staging = workspace.join(".codex-sandbox-stage-dead-v1-0");
+
+        // Create original staging dir, capture its identity, then replace it with a fresh
+        // empty directory having custom protected ACLs (exact V1 live probe!).
+        std::fs::create_dir(&staging).expect("create original staging");
+        let original_id = win32::query_dir_identity(&staging).expect("query original staging id");
+        std::fs::remove_dir(&staging).expect("remove original staging");
+        std::fs::create_dir(&staging).expect("create replacement staging");
+        let replacement_id =
+            win32::query_dir_identity(&staging).expect("query replacement staging id");
+        assert_ne!(
+            original_id, replacement_id,
+            "V1 test setup: replacement staging must have a distinct DirIdentity"
+        );
+        let icacls_out = Command::new("icacls")
+            .args([staging.to_string_lossy().as_ref(), "/inheritance:d"])
+            .output()
+            .expect("set custom protected ACL on replacement staging");
+        assert!(
+            icacls_out.status.success(),
+            "icacls /inheritance:d failed: {}",
+            String::from_utf8_lossy(&icacls_out.stderr)
+        );
+        let replacement_acl_before = capture_icacls(&staging);
+
+        // Write a dead-PID Stage 1 journal (staging_path: Some(staging), identity: None).
+        let journal = win32::AclJournalEntry {
+            pid: dead_pid,
+            pid_creation_time: Some(1),
+            sid: "S-1-15-2-1-2-3-4-5-6-11".to_string(),
+            profile_name: String::new(),
+            created_by_us: false,
+            granted_roots: vec![],
+            protected_paths: vec![],
+            created_placeholders: vec![win32::JournalPlaceholder {
+                path: target.clone(),
+                staging_path: Some(staging.clone()),
+                identity: None,
+                pending_create: false,
+                unconfirmed_post_drop: false,
+            }],
+        };
+        let jf = journal_dir.join(format!("run-{dead_pid}-v1.json"));
+        std::fs::write(&jf, journal.to_json()).expect("write V1 Stage 1 journal");
+
+        // Run production `--recover-acl-journal` CLI path in a subprocess.
+        let exe = env::current_exe().expect("current_exe");
+        let out = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::win32_v1_stage1_identityless_replacement_staging_preserved_with_custom_acls",
+                "--nocapture",
+            ])
+            .env("CODEX_TEST_V1_RECOVER_CLI", "1")
+            .env("CODEX_WIN_SANDBOX_JOURNAL_DIR", &journal_dir)
+            .output()
+            .expect("spawn --recover-acl-journal child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "V1: --recover-acl-journal must exit 0; stdout={stdout}\nstderr={stderr}"
+        );
+        let json_line = stdout
+            .lines()
+            .find(|line| line.trim_start().starts_with('{'))
+            .unwrap_or_else(|| panic!("expected JSON report on stdout, got:\n{stdout}"));
+        let parsed = mini_json::parse(json_line).expect("parse --recover-acl-journal JSON");
+        assert_eq!(
+            parsed.get("recovered").and_then(mini_json::Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            parsed.get("skipped_alive").and_then(mini_json::Value::as_u64),
+            Some(0)
+        );
+        assert_eq!(
+            parsed
+                .get("errors")
+                .and_then(mini_json::Value::as_array)
+                .map(|a| a.len()),
+            Some(0),
+            "V1: --recover-acl-journal must report errors == [], got: {json_line}"
+        );
+
+        assert!(
+            staging.exists(),
+            "V1: replacement staging directory MUST survive identity-less Stage 1 recovery"
+        );
+        assert_eq!(
+            win32::query_dir_identity(&staging).expect("re-query replacement staging id"),
+            replacement_id,
+            "V1: replacement staging identity must be unchanged"
+        );
+        assert_eq!(
+            capture_icacls(&staging),
+            replacement_acl_before,
+            "V1: replacement staging custom protected ACLs MUST remain byte-identical"
+        );
+        assert!(
+            !jf.exists(),
+            "V1: dead-PID Stage 1 journal must be finalized cleanly after conservative preservation"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_v1_delete_on_close_persist_failure_leaves_zero_leak() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let dir = make_test_dir("v1-delete-on-close-persist-fail");
+        let workspace = dir.join("ws");
+        let journal_dir = dir.join("journals");
+        std::fs::create_dir_all(&workspace).expect("create ws");
+        std::fs::create_dir_all(&journal_dir).expect("create journals");
+
+        // -------------------------------------------------------------------------
+        // Subcase 1 (R8-2 pre-create write-ahead persist failure):
+        // 1st persist (`pending_create: true, identity: None`) runs BEFORE NtCreateFile!
+        // Failing here creates ZERO directory on disk and leaves journal clean.
+        // -------------------------------------------------------------------------
+        let profile_pre =
+            win32::AppContainerProfile::create_or_open(None).expect("create profile_pre");
+        let mut guard_pre = win32::AclGuard::new_in_journal_dir(profile_pre, &journal_dir)
+            .expect("create guard_pre");
+        let jp_pre = guard_pre.journal_path().expect("jp_pre").to_path_buf();
+        let target_pre = workspace.join(".codex_v1_pre");
+        let saw_pre_hook = Rc::new(RefCell::new(false));
+        let saw_pre_hook_clone = Rc::clone(&saw_pre_hook);
+        guard_pre.set_on_persist_journal(Some(Box::new(move |entry| {
+            let ph = entry
+                .created_placeholders
+                .last()
+                .expect("pending placeholder must be staged before pre-create persist");
+            assert!(ph.pending_create, "1st persist must be pending_create=true");
+            assert!(ph.identity.is_none(), "1st persist must be pre-identity");
+            assert!(
+                std::fs::symlink_metadata(&ph.path).is_err(),
+                "R8-2: pre-create write-ahead persist MUST run before NtCreateFile creates directory"
+            );
+            *saw_pre_hook_clone.borrow_mut() = true;
+            Err("injected pre-create journal persist failure".to_string())
+        })));
+        let err_pre = guard_pre
+            .ensure_placeholder_dir_with_hook(&target_pre, std::slice::from_ref(&workspace), None)
+            .expect_err("pre-create persist failure must return Err");
+        assert!(err_pre.contains("injected pre-create journal persist failure"));
+        guard_pre.set_on_persist_journal(None);
+        assert!(*saw_pre_hook.borrow());
+        assert!(!target_pre.exists(), "no directory may be created when pre-create persist fails");
+        let disk_pre = win32::AclJournalEntry::from_json(
+            &std::fs::read_to_string(&jp_pre).expect("read jp_pre"),
+        )
+        .expect("parse jp_pre");
+        assert!(disk_pre.created_placeholders.is_empty());
+        guard_pre.finish().expect("finish guard_pre");
+        assert!(!jp_pre.exists());
+
+        // -------------------------------------------------------------------------
+        // Subcase 2 (Post-create identity persist failure):
+        // 1st persist (`pending_create: true`) succeeds, NtCreateFile creates `target`
+        // with exclusive held handle, 2nd persist (`identity: Some(seg_id)`) fails ->
+        // handle drop atomically auto-deletes empty `target` and cleans up journal!
+        // -------------------------------------------------------------------------
+        let profile = win32::AppContainerProfile::create_or_open(None).expect("create profile");
+        let mut guard =
+            win32::AclGuard::new_in_journal_dir(profile, &journal_dir).expect("create guard");
+        let jp = guard.journal_path().expect("journal path").to_path_buf();
+
+        let target = workspace.join(".codex_v1_doc");
+        let observed_target: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(None));
+        let observed_target_hook = Rc::clone(&observed_target);
+        let injected_post = Rc::new(RefCell::new(false));
+        let injected_post_hook = Rc::clone(&injected_post);
+        let stolen_path = workspace.join(".codex_v1_stolen");
+
+        guard.set_on_persist_journal(Some(Box::new(move |entry| {
+            let Some(ph) = entry.created_placeholders.last() else {
+                // Best-effort rollback persist after popping `created_placeholders`.
+                return Ok(());
+            };
+            if ph.pending_create {
+                assert!(
+                    ph.identity.is_none() && std::fs::symlink_metadata(&ph.path).is_err(),
+                    "R8-2: 1st persist must be pre-create write-ahead intent"
+                );
+                return Ok(());
+            }
+            if *injected_post_hook.borrow() {
+                return Ok(());
+            }
+            *injected_post_hook.borrow_mut() = true;
+            assert!(
+                ph.staging_path.is_none(),
+                "V7/V8: atomic NtCreateFile must not use staging directories"
+            );
+            assert!(
+                ph.identity.is_some(),
+                "V1: post-create journal persist MUST carry verified DirIdentity"
+            );
+            // Prove `target` exists right now AND is exclusively held with FILE_DELETE_ON_CLOSE
+            // and NO FILE_SHARE_DELETE on the open handle:
+            assert!(
+                std::fs::symlink_metadata(&ph.path).is_ok(),
+                "V1: placeholder directory must exist while delete-on-close handle is held"
+            );
+            let rn_err = std::fs::rename(&ph.path, &stolen_path)
+                .expect_err("V1/V8: external rename MUST fail while exclusive handle is held");
+            assert_eq!(rn_err.raw_os_error(), Some(32));
+            let rm_err = std::fs::remove_dir(&ph.path)
+                .expect_err("V1/V8: external remove_dir MUST fail while exclusive handle is held");
+            assert_eq!(rm_err.raw_os_error(), Some(32));
+            *observed_target_hook.borrow_mut() = Some(ph.path.clone());
+            Err("injected journal persist failure".to_string())
+        })));
+
+        let err = guard
+            .ensure_placeholder_dir_with_hook(&target, std::slice::from_ref(&workspace), None)
+            .expect_err("V1: persist failure must return Err");
+        assert!(
+            err.contains("injected journal persist failure"),
+            "unexpected persist failure error: {err}"
+        );
+        guard.set_on_persist_journal(None);
+
+        let observed = observed_target
+            .borrow()
+            .clone()
+            .expect("V1: persist hook must have executed");
+        assert_eq!(observed, target);
+        assert!(
+            !target.exists(),
+            "V1/V9: NT kernel MUST auto-delete target on handle drop (zero crash/error leak!)"
+        );
+        assert_eq!(
+            std::fs::read_dir(&workspace)
+                .expect("read ws after persist failure")
+                .count(),
+            0,
+            "V1: workspace must contain zero leaked directories"
+        );
+
+        let disk_entry = win32::AclJournalEntry::from_json(
+            &std::fs::read_to_string(&jp).expect("read journal"),
+        )
+        .expect("parse journal");
+        assert!(
+            disk_entry.created_placeholders.is_empty(),
+            "V1: failed persist must not leave phantom placeholder in journal"
+        );
+
+        guard
+            .finish()
+            .expect("V1: AclGuard::finish must succeed cleanly after NT kernel auto-deleted target");
+        assert!(!jp.exists(), "V1: journal must be removed after clean finish");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_v4_blocked_persist_rollback_and_finish_retain_journal_and_recover_later() {
+        use std::cell::RefCell;
+        use std::process::Command;
+        use std::rc::Rc;
+
+        if env::var_os("CODEX_TEST_V4_RECOVER_CLI").is_some() {
+            let cmd = parse_args(["--recover-acl-journal"]).expect("parse --recover-acl-journal");
+            let code = execute_cli_command(cmd);
+            if code == ExitCode::SUCCESS {
+                std::process::exit(0);
+            }
+            std::process::exit(1);
+        }
+
+        let dir = make_test_dir("v4-blocked-rollback-retains-journal");
+        let workspace = dir.join("ws");
+        let journal_dir = dir.join("journals");
+        std::fs::create_dir_all(&workspace).expect("create ws");
+        std::fs::create_dir_all(&journal_dir).expect("create journals");
+
+        let spawn_dead_pid = || {
+            let mut child = Command::new("cmd.exe")
+                .args(["/d", "/c", "exit 0"])
+                .spawn()
+                .expect("spawn dead pid");
+            let pid = child.id();
+            let _ = child.wait();
+            pid
+        };
+
+        // -------------------------------------------------------------------------
+        // Case A0: Pre-create persist fails BEFORE NtCreateFile -> zero directory
+        // created on disk, nothing retained, finish() cleans up cleanly.
+        // -------------------------------------------------------------------------
+        let target_a0 = workspace.join(".codex_v4_pre_persist_fail");
+        let profile_a0 =
+            win32::AppContainerProfile::create_or_open(None).expect("create profile A0");
+        let mut guard_a0 = win32::AclGuard::new_in_journal_dir(profile_a0, &journal_dir)
+            .expect("create guard A0");
+        let jp_a0 = guard_a0.journal_path().expect("jp A0").to_path_buf();
+        guard_a0.set_on_persist_journal(Some(Box::new(|entry| {
+            let ph = entry.created_placeholders.last().expect("pending ph");
+            assert!(ph.pending_create && ph.identity.is_none());
+            Err("injected pre-create persist failure".to_string())
+        })));
+        let err_a0 = guard_a0
+            .ensure_placeholder_dir_with_hook(&target_a0, std::slice::from_ref(&workspace), None)
+            .expect_err("V4 Case A0: pre-create persist failure must return Err");
+        assert!(err_a0.contains("injected pre-create persist failure"));
+        guard_a0.set_on_persist_journal(None);
+        assert!(!target_a0.exists(), "V4 Case A0: directory must never be created");
+        guard_a0.finish().expect("V4 Case A0: finish must succeed cleanly");
+        assert!(!jp_a0.exists());
+
+        // -------------------------------------------------------------------------
+        // Case A: Post-create identity persist fails AND a file was dropped into `target`
+        // before handle drop (so NT kernel cannot delete non-empty `target`).
+        // ensure_placeholder_dir MUST retain verified ownership, AclGuard::finish()
+        // MUST return Err and persist the retained journal, and `--recover-acl-journal`
+        // cleans up once unblocked!
+        // -------------------------------------------------------------------------
+        let target_a = workspace.join(".codex_v4_persist_blocked");
+        let profile_a = win32::AppContainerProfile::create_or_open(None).expect("create profile A");
+        let mut guard_a =
+            win32::AclGuard::new_in_journal_dir(profile_a, &journal_dir).expect("create guard A");
+        let jp_a = guard_a.journal_path().expect("jp A").to_path_buf();
+
+        let captured_id_a: Rc<RefCell<Option<win32::DirIdentity>>> = Rc::new(RefCell::new(None));
+        let captured_id_a_hook = Rc::clone(&captured_id_a);
+        let injected_a = Rc::new(RefCell::new(false));
+        let injected_a_hook = Rc::clone(&injected_a);
+        let target_a_hook = target_a.clone();
+        guard_a.set_on_persist_journal(Some(Box::new(move |entry| {
+            let Some(ph) = entry.created_placeholders.last() else {
+                return Ok(());
+            };
+            if ph.pending_create {
+                return Ok(());
+            }
+            if !*injected_a_hook.borrow() {
+                *injected_a_hook.borrow_mut() = true;
+                *captured_id_a_hook.borrow_mut() = ph.identity;
+                std::fs::write(target_a_hook.join("blocker.txt"), "BLOCK_ROLLBACK")
+                    .expect("drop blocking file inside target_a");
+            }
+            Err("injected persist failure with blocked rollback".to_string())
+        })));
+
+        let ensure_err_a = guard_a
+            .ensure_placeholder_dir_with_hook(&target_a, std::slice::from_ref(&workspace), None)
+            .expect_err("V4 Case A: persist failure + non-empty target must return Err");
+        guard_a.set_on_persist_journal(None);
+        assert!(
+            ensure_err_a.contains("injected persist failure")
+                && ensure_err_a.contains("retained in ACL journal"),
+            "V4 Case A: unexpected error: {ensure_err_a}"
+        );
+        let id_a = captured_id_a.borrow().expect("captured id_a");
+        assert!(target_a.exists());
+        assert_eq!(win32::query_dir_identity(&target_a).expect("query target_a"), id_a);
+
+        let finish_err_a = guard_a
+            .finish()
+            .expect_err("V4 Case A: AclGuard::finish MUST return Err while target_a is non-empty");
+        assert!(
+            finish_err_a.contains("remove placeholder") || finish_err_a.contains("not empty"),
+            "unexpected finish error: {finish_err_a}"
+        );
+        assert!(jp_a.exists(), "V4 Case A: retained journal must remain on disk");
+        let mut retained_a = win32::AclJournalEntry::from_json(
+            &std::fs::read_to_string(&jp_a).expect("read retained journal A"),
+        )
+        .expect("parse retained journal A");
+        assert_eq!(retained_a.created_placeholders.len(), 1);
+        assert_eq!(retained_a.created_placeholders[0].path, target_a);
+        assert_eq!(retained_a.created_placeholders[0].identity, Some(id_a));
+
+        let dead_pid_a = spawn_dead_pid();
+        retained_a.pid = dead_pid_a;
+        retained_a.pid_creation_time = Some(1);
+        let dead_jf_a = journal_dir.join(format!("run-{dead_pid_a}-v4a.json"));
+        std::fs::remove_file(&jp_a).expect("remove live journal A");
+        std::fs::write(&dead_jf_a, retained_a.to_json()).expect("write dead journal A");
+        std::fs::remove_file(target_a.join("blocker.txt")).expect("unblock target_a");
+
+        let exe = env::current_exe().expect("current_exe");
+        let out_a = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::win32_v4_blocked_persist_rollback_and_finish_retain_journal_and_recover_later",
+                "--nocapture",
+            ])
+            .env("CODEX_TEST_V4_RECOVER_CLI", "1")
+            .env("CODEX_WIN_SANDBOX_JOURNAL_DIR", &journal_dir)
+            .output()
+            .expect("spawn --recover-acl-journal for V4 Case A");
+        assert_eq!(out_a.status.code(), Some(0));
+        assert!(!target_a.exists(), "V4 Case A: recovery must delete unblocked target_a");
+        assert!(!dead_jf_a.exists(), "V4 Case A: recovery must finalize journal A");
+
+        // -------------------------------------------------------------------------
+        // Case B: Normal ensure_placeholder_dir succeeds, then a blocking file is
+        // dropped into protected leaf `target_b` before `AclGuard::finish()`.
+        // `finish()` MUST fail, retain the journal with verified DirIdentity, and
+        // `--recover-acl-journal` cleans up once unblocked!
+        // -------------------------------------------------------------------------
+        let target_b = workspace.join(".codex_v4_finish_blocked");
+        let profile_b = win32::AppContainerProfile::create_or_open(None).expect("create profile B");
+        let mut guard_b =
+            win32::AclGuard::new_in_journal_dir(profile_b, &journal_dir).expect("create guard B");
+        let jp_b = guard_b.journal_path().expect("jp B").to_path_buf();
+        guard_b
+            .ensure_placeholder_dir(&target_b, std::slice::from_ref(&workspace))
+            .expect("ensure target_b");
+        let id_b = win32::query_dir_identity(&target_b).expect("query id_b");
+        std::fs::write(target_b.join("blocker.txt"), "BLOCK_FINISH").expect("drop blocker B");
+
+        let finish_err_b = guard_b
+            .finish()
+            .expect_err("V4 Case B: finish MUST fail while target_b is non-empty");
+        assert!(
+            finish_err_b.contains("remove placeholder") || finish_err_b.contains("not empty"),
+            "unexpected finish_err_b: {finish_err_b}"
+        );
+        assert!(jp_b.exists(), "V4 Case B: retained journal B must remain on disk");
+        let mut retained_b = win32::AclJournalEntry::from_json(
+            &std::fs::read_to_string(&jp_b).expect("read retained journal B"),
+        )
+        .expect("parse retained journal B");
+        assert_eq!(retained_b.created_placeholders.len(), 1);
+        assert_eq!(retained_b.created_placeholders[0].identity, Some(id_b));
+
+        let dead_pid_b = spawn_dead_pid();
+        retained_b.pid = dead_pid_b;
+        retained_b.pid_creation_time = Some(1);
+        let dead_jf_b = journal_dir.join(format!("run-{dead_pid_b}-v4b.json"));
+        std::fs::remove_file(&jp_b).expect("remove live journal B");
+        std::fs::write(&dead_jf_b, retained_b.to_json()).expect("write dead journal B");
+        std::fs::remove_file(target_b.join("blocker.txt")).expect("unblock target_b");
+
+        let out_b = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::win32_v4_blocked_persist_rollback_and_finish_retain_journal_and_recover_later",
+                "--nocapture",
+            ])
+            .env("CODEX_TEST_V4_RECOVER_CLI", "1")
+            .env("CODEX_WIN_SANDBOX_JOURNAL_DIR", &journal_dir)
+            .output()
+            .expect("spawn --recover-acl-journal for V4 Case B");
+        assert_eq!(out_b.status.code(), Some(0));
+        assert!(!target_b.exists(), "V4 Case B: recovery must delete unblocked target_b");
+        assert!(!dead_jf_b.exists(), "V4 Case B: recovery must finalize journal B");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_v7_atomic_nt_create_collision_preserves_external_target_with_zero_path_deletion() {
+        use std::process::Command;
+
+        let dir = make_test_dir("v7-atomic-nt-create-collision");
+        let workspace = dir.join("ws");
+        let outside = dir.join("outside");
+        let journal_dir = dir.join("journals");
+        std::fs::create_dir_all(&workspace).expect("create ws");
+        std::fs::create_dir_all(&outside).expect("create outside");
+        std::fs::create_dir_all(&journal_dir).expect("create journals");
+
+        // 1. Concurrent external directory creation + external DELETE handle right before
+        //    NtCreateFile(FILE_CREATE): returns STATUS_OBJECT_NAME_COLLISION, zero path-based
+        //    deletion ever runs, external directory & contents survive intact, and AclGuard
+        //    does NOT take delete ownership!
+        let target_dir = workspace.join(".codex_v7_dir");
+        let marker_file = target_dir.join("external_user.txt");
+        let profile_1 = win32::AppContainerProfile::create_or_open(None).expect("create profile 1");
+        let mut guard_1 =
+            win32::AclGuard::new_in_journal_dir(profile_1, &journal_dir).expect("create guard 1");
+        let jp_1 = guard_1.journal_path().expect("jp 1").to_path_buf();
+
+        let mut ext_handle: Option<win32::SafeHandle> = None;
+        let mut ext_id: Option<win32::DirIdentity> = None;
+        let ensured = guard_1
+            .ensure_placeholder_dir_with_hook(
+                &target_dir,
+                std::slice::from_ref(&workspace),
+                Some(&mut |cur| {
+                    std::fs::create_dir(cur).expect("V7: concurrent external create_dir");
+                    std::fs::write(&marker_file, "V7_EXTERNAL_DATA")
+                        .expect("V7: write external marker");
+                    ext_id = Some(win32::query_dir_identity(cur).expect("query ext_id"));
+                    ext_handle = Some(
+                        win32::test_helpers_open_shared_delete_dir_handle(cur)
+                            .expect("V7: open external shared DELETE handle on colliding target"),
+                    );
+                }),
+            )
+            .expect("V7: STATUS_OBJECT_NAME_COLLISION on real dir must succeed cleanly");
+        assert_eq!(ensured, target_dir);
+        let expected_id = ext_id.expect("V7 hook must have run");
+        drop(ext_handle);
+
+        let disk_entry = win32::AclJournalEntry::from_json(
+            &std::fs::read_to_string(&jp_1).expect("read journal 1"),
+        )
+        .expect("parse journal 1");
+        assert!(
+            disk_entry.created_placeholders.is_empty(),
+            "V7: collision on pre-existing dir must NOT record placeholder delete ownership"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&marker_file).expect("read external marker"),
+            "V7_EXTERNAL_DATA"
+        );
+        // Empty the directory and finish guard_1: external dir MUST STILL survive!
+        std::fs::remove_file(&marker_file).expect("remove marker");
+        guard_1.finish().expect("finish guard 1");
+        assert!(
+            target_dir.exists(),
+            "V7: pre-existing colliding dir MUST survive AclGuard::finish"
+        );
+        assert_eq!(
+            win32::query_dir_identity(&target_dir).expect("re-query colliding dir"),
+            expected_id
+        );
+
+        // 2. Concurrent external creation of a regular file at `target`: MUST fail closed
+        //    WITHOUT deleting or mutating the external file!
+        let target_file = workspace.join(".codex_v7_file");
+        let profile_2 = win32::AppContainerProfile::create_or_open(None).expect("create profile 2");
+        let mut guard_2 =
+            win32::AclGuard::new_in_journal_dir(profile_2, &journal_dir).expect("create guard 2");
+        let file_err = guard_2
+            .ensure_placeholder_dir_with_hook(
+                &target_file,
+                std::slice::from_ref(&workspace),
+                Some(&mut |cur| {
+                    std::fs::write(cur, "V7_REGULAR_FILE").expect("create concurrent file");
+                }),
+            )
+            .expect_err("V7: collision with regular file MUST fail closed");
+        assert!(
+            file_err.contains("not a valid non-reparse directory")
+                || file_err.contains("not a directory"),
+            "V7: unexpected file collision error: {file_err}"
+        );
+        guard_2.finish().expect("finish guard 2");
+        assert_eq!(
+            std::fs::read_to_string(&target_file).expect("external file must survive intact"),
+            "V7_REGULAR_FILE"
+        );
+
+        // 3. Concurrent external creation of an NTFS junction at `target`: MUST fail closed
+        //    WITHOUT deleting or following the junction!
+        let target_junc = workspace.join(".codex_v7_junction");
+        let profile_3 = win32::AppContainerProfile::create_or_open(None).expect("create profile 3");
+        let mut guard_3 =
+            win32::AclGuard::new_in_journal_dir(profile_3, &journal_dir).expect("create guard 3");
+        let junc_err = guard_3
+            .ensure_placeholder_dir_with_hook(
+                &target_junc,
+                std::slice::from_ref(&workspace),
+                Some(&mut |cur| {
+                    let out = Command::new("cmd.exe")
+                        .args([
+                            "/d",
+                            "/c",
+                            "mklink",
+                            "/J",
+                            &cur.to_string_lossy(),
+                            &outside.to_string_lossy(),
+                        ])
+                        .output()
+                        .expect("create concurrent junction");
+                    assert!(out.status.success());
+                }),
+            )
+            .expect_err("V7: collision with NTFS junction MUST fail closed");
+        assert!(
+            junc_err.contains("reparse") || junc_err.contains("not a valid non-reparse directory"),
+            "V7: unexpected junction collision error: {junc_err}"
+        );
+        guard_3.finish().expect("finish guard 3");
+        assert!(
+            std::fs::symlink_metadata(&target_junc).is_ok(),
+            "V7: colliding NTFS junction MUST survive untouched"
+        );
+        std::fs::remove_dir(&target_junc).expect("remove test junction");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_v8_held_exclusive_placeholder_handle_blocks_rename_and_rmdir_substitution() {
+        const ERROR_SHARING_VIOLATION_OS: i32 = 32;
+
+        let dir = make_test_dir("v8-held-handle-blocks-substitution");
+        let workspace = dir.join("ws");
+        let journal_dir = dir.join("journals");
+        std::fs::create_dir_all(&workspace).expect("create ws");
+        std::fs::create_dir_all(&journal_dir).expect("create journals");
+
+        let target = workspace.join(".codex_v8");
+        let stolen = workspace.join(".codex_v8_stolen");
+        let before_ws = capture_icacls(&workspace);
+
+        let profile = win32::AppContainerProfile::create_or_open(None).expect("create profile");
+        let mut guard =
+            win32::AclGuard::new_in_journal_dir(profile, &journal_dir).expect("create guard");
+        let jp = guard.journal_path().expect("jp").to_path_buf();
+
+        let ensured = guard
+            .ensure_placeholder_dir(&target, std::slice::from_ref(&workspace))
+            .expect("V8: ensure_placeholder_dir must succeed");
+        assert_eq!(ensured, target);
+        let orig_id = win32::query_dir_identity(&target).expect("V8: query target identity");
+
+        // While AclGuard holds the NtCreateFile handle (NO FILE_SHARE_DELETE), external
+        // rename, remove_dir, and CreateFileW(DELETE) MUST ALL fail with ERROR_SHARING_VIOLATION (32)!
+        let rn_err = std::fs::rename(&target, &stolen)
+            .expect_err("V8: external rename MUST be blocked while AclGuard holds handle");
+        assert_eq!(
+            rn_err.raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION_OS),
+            "V8: expected ERROR_SHARING_VIOLATION (32) on rename, got {rn_err:?}"
+        );
+        let rm_err = std::fs::remove_dir(&target)
+            .expect_err("V8: external remove_dir MUST be blocked while AclGuard holds handle");
+        assert_eq!(
+            rm_err.raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION_OS),
+            "V8: expected ERROR_SHARING_VIOLATION (32) on remove_dir, got {rm_err:?}"
+        );
+        let ext_del_err = win32::test_helpers_open_shared_delete_dir_handle(&target)
+            .err()
+            .expect("V8: external CreateFileW(DELETE) MUST be blocked while AclGuard holds handle");
+        assert_eq!(
+            ext_del_err.raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION_OS),
+            "V8: expected ERROR_SHARING_VIOLATION (32) on CreateFileW(DELETE), got {ext_del_err:?}"
+        );
+
+        // Apply DACL protection directly on the held handle and re-verify substitution is STILL blocked!
+        guard
+            .deny_write_delete(&target)
+            .expect("V8: deny_write_delete on held placeholder handle must succeed");
+        assert_eq!(
+            std::fs::rename(&target, &stolen)
+                .expect_err("V8: rename must stay blocked after deny_write_delete")
+                .raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION_OS)
+        );
+        assert_eq!(
+            win32::query_dir_identity(&target).expect("re-query target identity"),
+            orig_id
+        );
+
+        // Finish guard: restores DACL on held handle, drops FILE_DELETE_ON_CLOSE handle -> target gone!
+        guard
+            .finish()
+            .expect("V8: AclGuard::finish must cleanly restore DACL and atomically delete target");
+        assert!(!target.exists(), "V8: target must be atomically gone after finish");
+        assert!(!stolen.exists(), "V8: stolen path must never exist");
+        assert!(!jp.exists(), "V8: journal must be finalized cleanly");
+        assert_eq!(capture_icacls(&workspace), before_ws);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_v9_hard_kill_after_nt_create_auto_deletes_placeholder_and_recovers_multilevel() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        use std::time::Duration;
+
+        if let Some(mode) = env::var_os("CODEX_TEST_V9_CHILD_MODE") {
+            let mode = mode.to_string_lossy().into_owned();
+            if mode == "recover" {
+                let cmd =
+                    parse_args(["--recover-acl-journal"]).expect("parse --recover-acl-journal");
+                let code = execute_cli_command(cmd);
+                std::process::exit(if code == ExitCode::SUCCESS { 0 } else { 1 });
+            } else if mode == "single_pre_journal" {
+                let ws = PathBuf::from(env::var("CODEX_TEST_V9_WS").expect("ws"));
+                let _held = win32::test_helpers_nt_create_dir_delete_on_close(&ws, ".codex_v9_single")
+                    .expect("V9 child NtCreateFile")
+                    .expect("V9 child must freshly create .codex_v9_single");
+                println!("V9_READY");
+                // Block until parent kills us with TerminateProcess (child.kill()).
+                loop {
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+            } else if mode == "multilevel_held" {
+                let ws = PathBuf::from(env::var("CODEX_TEST_V9_WS").expect("ws"));
+                let journal_dir = PathBuf::from(env::var("CODEX_WIN_SANDBOX_JOURNAL_DIR").expect("jdir"));
+                let target = ws.join("new_parent").join(".codex");
+                let profile =
+                    win32::AppContainerProfile::create_or_open(None).expect("V9 child profile");
+                let mut guard = win32::AclGuard::new_in_journal_dir(profile, &journal_dir)
+                    .expect("V9 child guard");
+                guard
+                    .ensure_placeholder_dir(&target, std::slice::from_ref(&ws))
+                    .expect("V9 child ensure_placeholder_dir");
+                println!("V9_READY");
+                // Hold `guard` (and both FILE_DELETE_ON_CLOSE handles) until hard-killed!
+                loop {
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+            }
+        }
+
+        let dir = make_test_dir("v9-hard-kill-auto-delete");
+        let workspace = dir.join("ws");
+        let journal_dir = dir.join("journals");
+        std::fs::create_dir_all(&workspace).expect("create ws");
+        std::fs::create_dir_all(&journal_dir).expect("create journals");
+        let exe = env::current_exe().expect("current_exe");
+
+        // -------------------------------------------------------------------------
+        // Part A: Hard-kill (`TerminateProcess`) right after NtCreateFile(FILE_DELETE_ON_CLOSE)
+        // BEFORE ANY journal persist -> NT kernel automatically deletes `.codex_v9_single`!
+        // -------------------------------------------------------------------------
+        let single_codex = workspace.join(".codex_v9_single");
+        let mut child_a = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::win32_v9_hard_kill_after_nt_create_auto_deletes_placeholder_and_recovers_multilevel",
+                "--nocapture",
+            ])
+            .env("CODEX_TEST_V9_CHILD_MODE", "single_pre_journal")
+            .env("CODEX_TEST_V9_WS", &workspace)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn V9 Part A child");
+        {
+            let mut reader = BufReader::new(child_a.stdout.take().expect("child_a stdout"));
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).expect("read child_a ready");
+                assert!(n > 0, "V9 Part A child exited before V9_READY");
+                if line.trim() == "V9_READY" {
+                    break;
+                }
+            }
+        }
+        assert!(
+            single_codex.exists(),
+            "V9 Part A: .codex_v9_single must exist while child holds handle"
+        );
+        child_a.kill().expect("V9 Part A: TerminateProcess child_a");
+        let _ = child_a.wait();
+        assert!(
+            !single_codex.exists(),
+            "V9 Part A: NT kernel MUST automatically delete .codex_v9_single upon hard-kill (ZERO untracked leak!)"
+        );
+
+        // -------------------------------------------------------------------------
+        // Part B: Multi-level `new_parent/.codex` hard-kill -> NT kernel auto-deletes
+        // `.codex`, and production `--recover-acl-journal` cleans up now-empty
+        // `new_parent` using its verified DirIdentity and finalizes the journal!
+        // -------------------------------------------------------------------------
+        let new_parent = workspace.join("new_parent");
+        let nested_codex = new_parent.join(".codex");
+        let mut child_b = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::win32_v9_hard_kill_after_nt_create_auto_deletes_placeholder_and_recovers_multilevel",
+                "--nocapture",
+            ])
+            .env("CODEX_TEST_V9_CHILD_MODE", "multilevel_held")
+            .env("CODEX_TEST_V9_WS", &workspace)
+            .env("CODEX_WIN_SANDBOX_JOURNAL_DIR", &journal_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn V9 Part B child");
+        {
+            let mut reader = BufReader::new(child_b.stdout.take().expect("child_b stdout"));
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).expect("read child_b ready");
+                assert!(n > 0, "V9 Part B child exited before V9_READY");
+                if line.trim() == "V9_READY" {
+                    break;
+                }
+            }
+        }
+        assert!(new_parent.exists(), "V9 Part B: new_parent must exist while child is alive");
+        assert!(nested_codex.exists(), "V9 Part B: new_parent/.codex must exist while child is alive");
+        child_b.kill().expect("V9 Part B: TerminateProcess child_b");
+        let _ = child_b.wait();
+
+        assert!(
+            !nested_codex.exists(),
+            "V9 Part B: NT kernel MUST automatically delete leaf .codex upon hard-kill"
+        );
+
+        let rec_out = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::win32_v9_hard_kill_after_nt_create_auto_deletes_placeholder_and_recovers_multilevel",
+                "--nocapture",
+            ])
+            .env("CODEX_TEST_V9_CHILD_MODE", "recover")
+            .env("CODEX_WIN_SANDBOX_JOURNAL_DIR", &journal_dir)
+            .output()
+            .expect("spawn V9 Part B --recover-acl-journal");
+        let stdout = String::from_utf8_lossy(&rec_out.stdout);
+        let stderr = String::from_utf8_lossy(&rec_out.stderr);
+        assert_eq!(
+            rec_out.status.code(),
+            Some(0),
+            "V9 Part B: --recover-acl-journal must exit 0; stdout={stdout}\nstderr={stderr}"
+        );
+        let json_line = stdout
+            .lines()
+            .find(|line| line.trim_start().starts_with('{'))
+            .unwrap_or_else(|| panic!("expected JSON report, got:\n{stdout}"));
+        let parsed = mini_json::parse(json_line).expect("parse V9 recovery JSON");
+        assert_eq!(parsed.get("recovered").and_then(mini_json::Value::as_u64), Some(1));
+        assert_eq!(
+            parsed
+                .get("errors")
+                .and_then(mini_json::Value::as_array)
+                .map(<[mini_json::Value]>::len),
+            Some(0),
+            "V9 Part B: recovery errors must be empty, got: {json_line}"
+        );
+        assert!(
+            !new_parent.exists(),
+            "V9 Part B: --recover-acl-journal MUST clean up now-empty new_parent"
+        );
+        assert_eq!(
+            std::fs::read_dir(&journal_dir).expect("read journal_dir").count(),
+            0,
+            "V9 Part B: journal must be finalized after recovery"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_v10_external_shared_delete_handle_blocks_recovery_and_retains_journal_until_closed() {
+        use std::process::Command;
+
+        if env::var_os("CODEX_TEST_V10_RECOVER_CLI").is_some() {
+            let cmd = parse_args(["--recover-acl-journal"]).expect("parse --recover-acl-journal");
+            let code = execute_cli_command(cmd);
+            std::process::exit(if code == ExitCode::SUCCESS { 0 } else { 1 });
+        }
+
+        let dir = make_test_dir("v10-shared-delete-blocks-recovery");
+        let workspace = dir.join("ws");
+        let journal_dir = dir.join("journals");
+        std::fs::create_dir_all(&workspace).expect("create ws");
+        std::fs::create_dir_all(&journal_dir).expect("create journals");
+
+        let codex_dir = workspace.join(".codex_v10");
+        std::fs::create_dir(&codex_dir).expect("create .codex_v10");
+        let orig_id = win32::query_dir_identity(&codex_dir).expect("query orig_id");
+
+        let mut dead_child = Command::new("cmd.exe")
+            .args(["/d", "/c", "exit 0"])
+            .spawn()
+            .expect("spawn dead pid");
+        let dead_pid = dead_child.id();
+        let _ = dead_child.wait();
+
+        let journal = win32::AclJournalEntry {
+            pid: dead_pid,
+            pid_creation_time: Some(1),
+            sid: "S-1-15-2-1-2-3-4-5-6-10".to_string(),
+            profile_name: String::new(),
+            created_by_us: false,
+            granted_roots: vec![],
+            protected_paths: vec![],
+            created_placeholders: vec![win32::JournalPlaceholder {
+                path: codex_dir.clone(),
+                staging_path: None,
+                identity: Some(orig_id),
+                pending_create: false,
+                unconfirmed_post_drop: false,
+            }],
+        };
+        let jf = journal_dir.join(format!("run-{dead_pid}-v10.json"));
+        std::fs::write(&jf, journal.to_json()).expect("write V10 dead-PID journal");
+
+        // Exact reviewer V10 production-recovery probe: hold an external DELETE |
+        // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE handle on `.codex_v10`.
+        let ext_delete_handle = win32::test_helpers_open_shared_delete_dir_handle(&codex_dir)
+            .expect("open external shared DELETE handle on .codex_v10");
+
+        let exe = env::current_exe().expect("current_exe");
+        let out_blocked = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::win32_v10_external_shared_delete_handle_blocks_recovery_and_retains_journal_until_closed",
+                "--nocapture",
+            ])
+            .env("CODEX_TEST_V10_RECOVER_CLI", "1")
+            .env("CODEX_WIN_SANDBOX_JOURNAL_DIR", &journal_dir)
+            .output()
+            .expect("spawn blocked --recover-acl-journal");
+        let stdout_blocked = String::from_utf8_lossy(&out_blocked.stdout);
+        let stderr_blocked = String::from_utf8_lossy(&out_blocked.stderr);
+        assert_eq!(
+            out_blocked.status.code(),
+            Some(1),
+            "V10: --recover-acl-journal MUST exit 1 when external DELETE handle blocks deletion; stdout={stdout_blocked}\nstderr={stderr_blocked}"
+        );
+        let json_blocked = stdout_blocked
+            .lines()
+            .find(|l| l.trim_start().starts_with('{'))
+            .unwrap_or_else(|| panic!("expected JSON report, got:\n{stdout_blocked}"));
+        let parsed_blocked = mini_json::parse(json_blocked).expect("parse blocked recovery JSON");
+        assert_eq!(
+            parsed_blocked
+                .get("recovered")
+                .and_then(mini_json::Value::as_u64),
+            Some(0),
+            "V10: recovered MUST be 0 while blocked: {json_blocked}"
+        );
+        let errs_blocked = parsed_blocked
+            .get("errors")
+            .and_then(mini_json::Value::as_array)
+            .expect("V10: errors array");
+        assert!(
+            !errs_blocked.is_empty(),
+            "V10: errors MUST be non-empty on sharing violation: {json_blocked}"
+        );
+        assert!(
+            errs_blocked.iter().any(|e| {
+                let s = e.as_str().unwrap_or("");
+                s.contains("os error 32") || s.contains("being used by another process")
+            }),
+            "V10: error must report ERROR_SHARING_VIOLATION (32), got: {json_blocked}"
+        );
+        assert!(
+            jf.exists(),
+            "V10: ACL journal file MUST remain on disk (NOT finalized/deleted) while blocked"
+        );
+        assert!(
+            codex_dir.exists(),
+            "V10: directory MUST still exist while external DELETE handle is open"
+        );
+        assert_eq!(
+            win32::query_dir_identity(&codex_dir).expect("re-query .codex_v10"),
+            orig_id,
+            "V10: directory identity must remain unchanged"
+        );
+        // Prove delete-pending was NOT set: creating and removing a probe file inside `.codex_v10`
+        // would fail with STATUS_DELETE_PENDING (ERROR_ACCESS_DENIED) if delete-pending had been set!
+        let probe_file = codex_dir.join("not_delete_pending.txt");
+        std::fs::write(&probe_file, "OK")
+            .expect("V10: delete-pending MUST NOT have been set on .codex_v10");
+        std::fs::remove_file(&probe_file).expect("remove probe file");
+
+        // Close external handle and re-run `--recover-acl-journal`: now MUST succeed cleanly!
+        drop(ext_delete_handle);
+        let out_ok = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::win32_v10_external_shared_delete_handle_blocks_recovery_and_retains_journal_until_closed",
+                "--nocapture",
+            ])
+            .env("CODEX_TEST_V10_RECOVER_CLI", "1")
+            .env("CODEX_WIN_SANDBOX_JOURNAL_DIR", &journal_dir)
+            .output()
+            .expect("spawn unblocked --recover-acl-journal");
+        let stdout_ok = String::from_utf8_lossy(&out_ok.stdout);
+        let stderr_ok = String::from_utf8_lossy(&out_ok.stderr);
+        assert_eq!(
+            out_ok.status.code(),
+            Some(0),
+            "V10: --recover-acl-journal MUST exit 0 once external handle closes; stdout={stdout_ok}\nstderr={stderr_ok}"
+        );
+        let json_ok = stdout_ok
+            .lines()
+            .find(|l| l.trim_start().starts_with('{'))
+            .unwrap_or_else(|| panic!("expected JSON report, got:\n{stdout_ok}"));
+        let parsed_ok = mini_json::parse(json_ok).expect("parse unblocked recovery JSON");
+        assert_eq!(
+            parsed_ok.get("recovered").and_then(mini_json::Value::as_u64),
+            Some(1),
+            "V10: expected recovered=1 after closing handle: {json_ok}"
+        );
+        assert_eq!(
+            parsed_ok
+                .get("errors")
+                .and_then(mini_json::Value::as_array)
+                .map(<[mini_json::Value]>::len),
+            Some(0),
+            "V10: expected errors=[] after closing handle: {json_ok}"
+        );
+        assert!(
+            !codex_dir.exists(),
+            "V10: .codex_v10 MUST be irrevocably deleted once external handle is closed"
+        );
+        assert!(
+            !jf.exists(),
+            "V10: ACL journal MUST be finalized/deleted after successful recovery"
+        );
+
+        // Part B: Also verify AclGuard::finish() fallback cleanup rejects an external shared
+        // DELETE handle (ERROR_SHARING_VIOLATION) and retains the journal without setting
+        // delete-pending, then recovers cleanly once the external handle closes!
+        let target_b = workspace.join(".codex_v10_finish");
+        let profile_b = win32::AppContainerProfile::create_or_open(None).expect("create profile B");
+        let mut guard_b =
+            win32::AclGuard::new_in_journal_dir(profile_b, &journal_dir).expect("create guard B");
+        let jp_b = guard_b.journal_path().expect("jp_b").to_path_buf();
+        let target_b_hook = target_b.clone();
+        let injected_b = std::rc::Rc::new(std::cell::RefCell::new(false));
+        let injected_b_hook = std::rc::Rc::clone(&injected_b);
+        guard_b.set_on_persist_journal(Some(Box::new(move |entry| {
+            let Some(ph) = entry.created_placeholders.last() else {
+                return Ok(());
+            };
+            if ph.pending_create {
+                return Ok(());
+            }
+            if !*injected_b_hook.borrow() {
+                *injected_b_hook.borrow_mut() = true;
+                std::fs::write(target_b_hook.join("tmp.txt"), "x").expect("create blocker");
+            }
+            Err("injected persist failure for V10 finish test".to_string())
+        })));
+        let _ = guard_b
+            .ensure_placeholder_dir(&target_b, std::slice::from_ref(&workspace))
+            .expect_err("persist failure expected");
+        guard_b.set_on_persist_journal(None);
+        // Remove blocker file so target_b is now empty, then open an external shared DELETE handle!
+        std::fs::remove_file(target_b.join("tmp.txt")).expect("remove blocker");
+        let ext_finish_handle = win32::test_helpers_open_shared_delete_dir_handle(&target_b)
+            .expect("open external shared DELETE handle before finish");
+        let finish_err = guard_b
+            .finish()
+            .expect_err("V10: AclGuard::finish MUST return Err on external DELETE sharing violation");
+        assert!(
+            finish_err.contains("os error 32") || finish_err.contains("being used by another process"),
+            "V10 finish error must report sharing violation, got: {finish_err}"
+        );
+        assert!(jp_b.exists(), "V10: finish MUST retain journal when blocked by external DELETE handle");
+        assert!(target_b.exists(), "V10: target_b MUST survive while blocked");
+        // Verify delete-pending was NOT set on target_b.
+        let probe_b = target_b.join("probe_b.txt");
+        std::fs::write(&probe_b, "OK").expect("V10: delete-pending must not be set on target_b");
+        std::fs::remove_file(&probe_b).expect("remove probe_b");
+        drop(ext_finish_handle);
+        let _ = std::fs::remove_file(&jp_b);
+        let _ = std::fs::remove_dir(&target_b);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_r8_1_failed_persist_post_drop_rename_retains_journal_when_disp_not_ok() {
+        use std::cell::RefCell;
+        use std::process::Command;
+        use std::rc::Rc;
+
+        if env::var_os("CODEX_TEST_R8_1_RECOVER_CLI").is_some() {
+            let cmd = parse_args(["--recover-acl-journal"]).expect("parse --recover-acl-journal");
+            let code = execute_cli_command(cmd);
+            std::process::exit(if code == ExitCode::SUCCESS { 0 } else { 1 });
+        }
+
+        let dir = make_test_dir("r8-1-post-drop-rename");
+        let workspace = dir.join("ws");
+        let journal_dir = dir.join("journals");
+        std::fs::create_dir_all(&workspace).expect("create ws");
+        std::fs::create_dir_all(&journal_dir).expect("create journals");
+        let exe = env::current_exe().expect("current_exe");
+
+        let spawn_dead_pid = || {
+            let mut child = Command::new("cmd.exe")
+                .args(["/d", "/c", "exit 0"])
+                .spawn()
+                .expect("spawn dead pid");
+            let pid = child.id();
+            let _ = child.wait();
+            pid
+        };
+
+        // -------------------------------------------------------------------------
+        // Subcase A (`disp_ok == false` + post-drop rename -> `NotFound`):
+        // Make created placeholder non-empty before post-create `persist_journal()`
+        // fails so `disp_ok == false`, then rename `cur` to `moved_original` right
+        // after `drop(seg_h)` before the post-drop probe!
+        // -------------------------------------------------------------------------
+        let target_a = workspace.join(".codex_r8_1_a");
+        let moved_original = workspace.join(".codex_r8_1_a_moved_original");
+        let profile_a = win32::AppContainerProfile::create_or_open(None).expect("profile A");
+        let mut guard_a =
+            win32::AclGuard::new_in_journal_dir(profile_a, &journal_dir).expect("guard A");
+        let jp_a = guard_a.journal_path().expect("jp A").to_path_buf();
+
+        let captured_id_a: Rc<RefCell<Option<win32::DirIdentity>>> = Rc::new(RefCell::new(None));
+        let captured_id_a_hook = Rc::clone(&captured_id_a);
+        let injected_a = Rc::new(RefCell::new(false));
+        let injected_a_hook = Rc::clone(&injected_a);
+        let target_a_persist = target_a.clone();
+        guard_a.set_on_persist_journal(Some(Box::new(move |entry| {
+            let Some(ph) = entry.created_placeholders.last() else {
+                return Ok(());
+            };
+            if ph.pending_create {
+                return Ok(());
+            }
+            if !*injected_a_hook.borrow() {
+                *injected_a_hook.borrow_mut() = true;
+                *captured_id_a_hook.borrow_mut() = ph.identity;
+                std::fs::write(target_a_persist.join("marker.txt"), "SURVIVING_ORIGINAL")
+                    .expect("R8-1 A: write file inside placeholder so disp_ok == false");
+            }
+            Err("review8 forced persist failure".to_string())
+        })));
+
+        let drop_observed_a = Rc::new(RefCell::new(None));
+        let drop_observed_a_hook = Rc::clone(&drop_observed_a);
+        let moved_original_hook = moved_original.clone();
+        guard_a.set_on_after_rollback_handle_drop(Some(Box::new(move |cur, disp_ok| {
+            *drop_observed_a_hook.borrow_mut() = Some(disp_ok);
+            assert!(
+                !disp_ok,
+                "R8-1 Subcase A: disp_ok MUST be false on non-empty placeholder"
+            );
+            std::fs::rename(cur, &moved_original_hook)
+                .expect("R8-1 Subcase A: external rename right after drop(seg_h)");
+        })));
+
+        let err_a = guard_a
+            .ensure_placeholder_dir(&target_a, std::slice::from_ref(&workspace))
+            .expect_err("R8-1 Subcase A: ensure_placeholder_dir must return Err");
+        guard_a.set_on_persist_journal(None);
+        guard_a.set_on_after_rollback_handle_drop(None);
+
+        assert_eq!(*drop_observed_a.borrow(), Some(false));
+        assert!(
+            err_a.contains("review8 forced persist failure")
+                && err_a.contains("could not be confirmed"),
+            "R8-1 Subcase A: unexpected ensure_placeholder_dir error: {err_a}"
+        );
+        assert!(!target_a.exists(), "target_a was renamed away");
+        assert!(
+            moved_original.exists(),
+            "R8-1 Subcase A: moved_original MUST survive"
+        );
+        assert_eq!(
+            std::fs::read_to_string(moved_original.join("marker.txt")).expect("read marker"),
+            "SURVIVING_ORIGINAL"
+        );
+        let orig_id_a = captured_id_a.borrow().expect("orig_id_a");
+        assert_eq!(
+            win32::query_dir_identity(&moved_original).expect("query moved_original"),
+            orig_id_a
+        );
+
+        // Critical R8-1 check: AclGuard::finish() MUST return Err and RETAIN the journal on disk!
+        let finish_err_a = guard_a.finish().expect_err(
+            "R8-1 Subcase A: AclGuard::finish MUST return Err when unconfirmed post-drop placeholder disappeared",
+        );
+        assert!(
+            finish_err_a.contains("unconfirmed delete-on-close handle drop")
+                && finish_err_a.contains("retaining journal ownership"),
+            "R8-1 Subcase A: unexpected finish error: {finish_err_a}"
+        );
+        assert!(
+            jp_a.exists(),
+            "R8-1 Subcase A: ACL journal MUST remain on disk (NOT deleted by finish)"
+        );
+        assert!(
+            moved_original.exists(),
+            "R8-1 Subcase A: moved_original must still survive after finish"
+        );
+        let mut retained_a = win32::AclJournalEntry::from_json(
+            &std::fs::read_to_string(&jp_a).expect("read retained journal A"),
+        )
+        .expect("parse retained journal A");
+        assert_eq!(retained_a.created_placeholders.len(), 1);
+        assert_eq!(retained_a.created_placeholders[0].path, target_a);
+        assert_eq!(retained_a.created_placeholders[0].identity, Some(orig_id_a));
+        assert!(
+            retained_a.created_placeholders[0].unconfirmed_post_drop,
+            "retained journal must persist unconfirmed_post_drop=true"
+        );
+
+        // Verify `--recover-acl-journal` ALSO refuses to finalize while moved_original is missing
+        // (even if an unrelated replacement directory now occupies `target_a`!), and finalizes
+        // cleanly once `moved_original` is returned to `target_a` and emptied!
+        let dead_pid_a = spawn_dead_pid();
+        retained_a.pid = dead_pid_a;
+        retained_a.pid_creation_time = Some(1);
+        let dead_jf_a = journal_dir.join(format!("run-{dead_pid_a}-r8-1a.json"));
+        std::fs::remove_file(&jp_a).expect("remove live jp_a");
+        std::fs::write(&dead_jf_a, retained_a.to_json()).expect("write dead_jf_a");
+
+        std::fs::create_dir(&target_a).expect("create unrelated replacement at target_a");
+        let repl_id_a = win32::query_dir_identity(&target_a).expect("query repl_id_a");
+        assert_ne!(repl_id_a, orig_id_a);
+
+        let rec_missing = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::win32_r8_1_failed_persist_post_drop_rename_retains_journal_when_disp_not_ok",
+                "--nocapture",
+            ])
+            .env("CODEX_TEST_R8_1_RECOVER_CLI", "1")
+            .env("CODEX_WIN_SANDBOX_JOURNAL_DIR", &journal_dir)
+            .output()
+            .expect("spawn --recover-acl-journal while moved away");
+        assert_eq!(
+            rec_missing.status.code(),
+            Some(1),
+            "R8-1: --recover-acl-journal MUST exit 1 when unconfirmed post-drop placeholder was replaced"
+        );
+        assert!(
+            dead_jf_a.exists(),
+            "R8-1: --recover-acl-journal MUST retain journal when unconfirmed post-drop original is missing/replaced"
+        );
+        assert!(
+            target_a.exists()
+                && win32::query_dir_identity(&target_a).expect("re-query replacement") == repl_id_a,
+            "R8-1: unrelated replacement at target_a MUST NOT be deleted"
+        );
+
+        // Now remove replacement, move original back to `target_a`, empty it, and recover cleanly.
+        std::fs::remove_dir(&target_a).expect("remove unrelated replacement");
+        std::fs::rename(&moved_original, &target_a).expect("move original back to target_a");
+        std::fs::remove_file(target_a.join("marker.txt")).expect("empty returned original");
+        let rec_returned = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::win32_r8_1_failed_persist_post_drop_rename_retains_journal_when_disp_not_ok",
+                "--nocapture",
+            ])
+            .env("CODEX_TEST_R8_1_RECOVER_CLI", "1")
+            .env("CODEX_WIN_SANDBOX_JOURNAL_DIR", &journal_dir)
+            .output()
+            .expect("spawn --recover-acl-journal after returning original");
+        assert_eq!(rec_returned.status.code(), Some(0));
+        assert!(!target_a.exists(), "returned & emptied verified original must be deleted");
+        assert!(!dead_jf_a.exists(), "journal must be finalized once verified original is deleted");
+
+        // Also check `cleanup_inner()`'s own failed delete-disposition + post-drop rename path!
+        let target_a2 = workspace.join(".codex_r8_1_finish_drop_rename");
+        let moved_a2 = workspace.join(".codex_r8_1_finish_moved");
+        let profile_a2 = win32::AppContainerProfile::create_or_open(None).expect("profile A2");
+        let mut guard_a2 =
+            win32::AclGuard::new_in_journal_dir(profile_a2, &journal_dir).expect("guard A2");
+        let jp_a2 = guard_a2.journal_path().expect("jp A2").to_path_buf();
+        guard_a2
+            .ensure_placeholder_dir(&target_a2, std::slice::from_ref(&workspace))
+            .expect("ensure target_a2");
+        std::fs::write(target_a2.join("keep.txt"), "NON_EMPTY_AT_FINISH").expect("write keep.txt");
+        let moved_a2_hook = moved_a2.clone();
+        guard_a2.set_on_after_rollback_handle_drop(Some(Box::new(move |cur, disp_ok| {
+            assert!(!disp_ok);
+            std::fs::rename(cur, &moved_a2_hook).expect("rename right after finish handle drop");
+        })));
+        let _ = guard_a2
+            .finish()
+            .expect_err("finish must fail when target_a2 was non-empty at handle drop");
+        assert!(jp_a2.exists(), "jp_a2 must be retained");
+        let parsed_a2 = win32::AclJournalEntry::from_json(
+            &std::fs::read_to_string(&jp_a2).expect("read jp_a2"),
+        )
+        .expect("parse jp_a2");
+        assert_eq!(parsed_a2.created_placeholders.len(), 1);
+        assert!(
+            parsed_a2.created_placeholders[0].unconfirmed_post_drop,
+            "cleanup_inner post-drop rename must record unconfirmed_post_drop=true"
+        );
+        let _ = std::fs::remove_file(&jp_a2);
+        let _ = std::fs::remove_dir_all(&moved_a2);
+
+        // -------------------------------------------------------------------------
+        // Subcase B (`disp_ok == true` + post-drop `NotFound` / `Replaced`):
+        // Empty created placeholder, post-create `persist_journal()` fails,
+        // `disp_ok == true` deletes `cur` on handle drop -> even if a brand-new
+        // replacement is created right after `drop(seg_h)`, `ensure_placeholder_dir`
+        // pops cleanly and `AclGuard::finish()` finalizes cleanly leaving replacement
+        // untouched!
+        // -------------------------------------------------------------------------
+        for create_replacement in [false, true] {
+            let suffix = if create_replacement { "replaced" } else { "notfound" };
+            let target_b = workspace.join(format!(".codex_r8_1_b_{suffix}"));
+            let profile_b = win32::AppContainerProfile::create_or_open(None).expect("profile B");
+            let mut guard_b =
+                win32::AclGuard::new_in_journal_dir(profile_b, &journal_dir).expect("guard B");
+            let jp_b = guard_b.journal_path().expect("jp B").to_path_buf();
+
+            let orig_id_b: Rc<RefCell<Option<win32::DirIdentity>>> = Rc::new(RefCell::new(None));
+            let orig_id_b_hook = Rc::clone(&orig_id_b);
+            let injected_b = Rc::new(RefCell::new(false));
+            let injected_b_hook = Rc::clone(&injected_b);
+            guard_b.set_on_persist_journal(Some(Box::new(move |entry| {
+                let Some(ph) = entry.created_placeholders.last() else {
+                    return Ok(());
+                };
+                if ph.pending_create || *injected_b_hook.borrow() {
+                    return Ok(());
+                }
+                *injected_b_hook.borrow_mut() = true;
+                *orig_id_b_hook.borrow_mut() = ph.identity;
+                Err("review8 forced persist failure on empty dir".to_string())
+            })));
+
+            let repl_id_b: Rc<RefCell<Option<win32::DirIdentity>>> = Rc::new(RefCell::new(None));
+            let repl_id_b_hook = Rc::clone(&repl_id_b);
+            guard_b.set_on_after_rollback_handle_drop(Some(Box::new(move |cur, disp_ok| {
+                assert!(disp_ok, "R8-1 Subcase B: disp_ok MUST be true on empty placeholder");
+                assert!(
+                    !cur.exists(),
+                    "R8-1 Subcase B: NT kernel must delete empty placeholder immediately on drop(seg_h)"
+                );
+                if create_replacement {
+                    std::fs::create_dir(cur).expect("create immediate post-drop replacement");
+                    std::fs::write(cur.join("user_repl.txt"), "USER_REPLACEMENT")
+                        .expect("write replacement marker");
+                    *repl_id_b_hook.borrow_mut() =
+                        Some(win32::query_dir_identity(cur).expect("query replacement id"));
+                }
+            })));
+
+            let err_b = guard_b
+                .ensure_placeholder_dir(&target_b, std::slice::from_ref(&workspace))
+                .expect_err("R8-1 Subcase B: persist failure must return Err");
+            guard_b.set_on_persist_journal(None);
+            guard_b.set_on_after_rollback_handle_drop(None);
+            assert!(
+                err_b.contains("review8 forced persist failure on empty dir")
+                    && !err_b.contains("retained in ACL journal"),
+                "R8-1 Subcase B ({suffix}): unexpected error: {err_b}"
+            );
+
+            guard_b
+                .finish()
+                .expect("R8-1 Subcase B: AclGuard::finish MUST finalize cleanly when disp_ok == true");
+            assert!(
+                !jp_b.exists(),
+                "R8-1 Subcase B ({suffix}): journal must be deleted on clean finish"
+            );
+            if create_replacement {
+                let rid = repl_id_b.borrow().expect("repl_id_b");
+                assert_ne!(rid, orig_id_b.borrow().expect("orig_id_b"));
+                assert!(target_b.exists(), "replacement must survive untouched");
+                assert_eq!(
+                    std::fs::read_to_string(target_b.join("user_repl.txt")).expect("read repl"),
+                    "USER_REPLACEMENT"
+                );
+                assert_eq!(win32::query_dir_identity(&target_b).expect("re-query repl"), rid);
+                std::fs::remove_dir_all(&target_b).expect("clean up replacement");
+            } else {
+                assert!(!target_b.exists());
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_r8_2_nonempty_pre_journal_and_pre_drop_hard_kill_retain_durable_journal() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+        use std::time::Duration;
+
+        if let Some(mode) = env::var_os("CODEX_TEST_R8_2_CHILD_MODE") {
+            let mode = mode.to_string_lossy().into_owned();
+            if mode == "recover" {
+                let cmd =
+                    parse_args(["--recover-acl-journal"]).expect("parse --recover-acl-journal");
+                let code = execute_cli_command(cmd);
+                std::process::exit(if code == ExitCode::SUCCESS { 0 } else { 1 });
+            } else if mode == "recover_reconcile" {
+                let cmd = parse_args(["--recover-acl-journal", "--reconcile-pending"])
+                    .expect("parse --recover-acl-journal --reconcile-pending");
+                let code = execute_cli_command(cmd);
+                std::process::exit(if code == ExitCode::SUCCESS { 0 } else { 1 });
+            } else if mode == "pre_identity_nonempty_kill" {
+                let ws = PathBuf::from(env::var("CODEX_TEST_R8_2_WS").expect("ws"));
+                let target = PathBuf::from(env::var("CODEX_TEST_R8_2_TARGET").expect("target"));
+                let journal_dir =
+                    PathBuf::from(env::var("CODEX_WIN_SANDBOX_JOURNAL_DIR").expect("jdir"));
+                let profile =
+                    win32::AppContainerProfile::create_or_open(None).expect("R8-2 A profile");
+                let mut guard = win32::AclGuard::new_in_journal_dir(profile, &journal_dir)
+                    .expect("R8-2 A guard");
+                let target_for_hook = target.clone();
+                guard.set_on_after_create_placeholder(Some(Box::new(move |cur| {
+                    if cur == target_for_hook {
+                        std::fs::write(cur.join("pre_journal.txt"), "NONEMPTY_PRE_IDENTITY")
+                            .expect("R8-2 A: inject external file before post-create identity persist");
+                        println!("R8_2_READY");
+                        let _ = std::io::stdout().flush();
+                        // Block right BEFORE `query_dir_identity_from_handle` and BEFORE
+                        // post-create identity `persist_journal()` until parent calls `child.kill()`.
+                        loop {
+                            std::thread::sleep(Duration::from_secs(60));
+                        }
+                    }
+                })));
+                let _ = guard.ensure_placeholder_dir(&target, std::slice::from_ref(&ws));
+                std::process::exit(2);
+            } else if mode == "failed_persist_pre_drop_kill" {
+                let ws = PathBuf::from(env::var("CODEX_TEST_R8_2_WS").expect("ws"));
+                let target = PathBuf::from(env::var("CODEX_TEST_R8_2_TARGET").expect("target"));
+                let journal_dir =
+                    PathBuf::from(env::var("CODEX_WIN_SANDBOX_JOURNAL_DIR").expect("jdir"));
+                let profile =
+                    win32::AppContainerProfile::create_or_open(None).expect("R8-2 B profile");
+                let mut guard = win32::AclGuard::new_in_journal_dir(profile, &journal_dir)
+                    .expect("R8-2 B guard");
+                let injected = std::rc::Rc::new(std::cell::RefCell::new(false));
+                let injected_hook = std::rc::Rc::clone(&injected);
+                guard.set_on_persist_journal(Some(Box::new(move |entry| {
+                    let Some(ph) = entry.created_placeholders.last() else {
+                        return Ok(());
+                    };
+                    if ph.pending_create {
+                        return Ok(());
+                    }
+                    if !*injected_hook.borrow() {
+                        *injected_hook.borrow_mut() = true;
+                        std::fs::write(ph.path.join("post_create.txt"), "NONEMPTY_FAILED_PERSIST")
+                            .expect("R8-2 B: add file before failed post-create persist");
+                    }
+                    Err("review8 forced post-create persist failure".to_string())
+                })));
+                let res = guard.ensure_placeholder_dir(&target, std::slice::from_ref(&ws));
+                assert!(res.is_err(), "R8-2 B child expected ensure_placeholder_dir Err");
+                println!("R8_2_READY");
+                let _ = std::io::stdout().flush();
+                // Hold `guard` alive without running `AclGuard::Drop` until hard-killed!
+                loop {
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+            }
+        }
+
+        let dir = make_test_dir("r8-2-nonempty-hard-kill-journal");
+        let workspace = dir.join("ws");
+        let journal_dir_a = dir.join("journals_a");
+        let journal_dir_b = dir.join("journals_b");
+        let journal_dir_c = dir.join("journals_c");
+        std::fs::create_dir_all(&workspace).expect("create ws");
+        std::fs::create_dir_all(&journal_dir_a).expect("create journals_a");
+        std::fs::create_dir_all(&journal_dir_b).expect("create journals_b");
+        std::fs::create_dir_all(&journal_dir_c).expect("create journals_c");
+        let exe = env::current_exe().expect("current_exe");
+
+        let wait_ready_and_kill = |mut child: std::process::Child, label: &str| {
+            {
+                let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let n = reader.read_line(&mut line).expect("read child ready");
+                    assert!(n > 0, "{label}: child exited before R8_2_READY");
+                    if line.trim() == "R8_2_READY" {
+                        break;
+                    }
+                }
+            }
+            child.kill().expect("TerminateProcess child");
+            let _ = child.wait();
+        };
+
+        let find_single_journal = |jdir: &std::path::Path| -> PathBuf {
+            let mut files: Vec<PathBuf> = std::fs::read_dir(jdir)
+                .expect("read journal_dir")
+                .filter_map(|e| e.ok().map(|it| it.path()))
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+                .collect();
+            assert_eq!(files.len(), 1, "expected exactly 1 ACL journal in '{}': {files:?}", jdir.display());
+            files.remove(0)
+        };
+
+        let run_recover_r8_2 = |jdir: &std::path::Path,
+                                reconcile: bool,
+                                phase: &str|
+         -> (Option<i32>, mini_json::Value, String, String) {
+            let mode = if reconcile {
+                "recover_reconcile"
+            } else {
+                "recover"
+            };
+            let out = Command::new(&exe)
+                .args([
+                    "--exact",
+                    "tests::win32_r8_2_nonempty_pre_journal_and_pre_drop_hard_kill_retain_durable_journal",
+                    "--nocapture",
+                ])
+                .env("CODEX_TEST_R8_2_CHILD_MODE", mode)
+                .env("CODEX_WIN_SANDBOX_JOURNAL_DIR", jdir)
+                .output()
+                .unwrap_or_else(|e| panic!("{phase}: failed to spawn recovery CLI: {e}"));
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            let json_line = stdout
+                .lines()
+                .find(|l| l.trim_start().starts_with('{'))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{phase}: expected JSON recovery report, status={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                        out.status.code()
+                    )
+                });
+            let parsed = mini_json::parse(json_line).unwrap_or_else(|e| {
+                panic!("{phase}: failed to parse recovery JSON ({e}):\nstdout:\n{stdout}\nstderr:\n{stderr}")
+            });
+            (out.status.code(), parsed, stdout, stderr)
+        };
+
+        // -------------------------------------------------------------------------
+        // Subcase A: Real child creates placeholder via NtCreateFile, file added
+        // inside BEFORE post-create identity persist, hard-killed with TerminateProcess!
+        // -------------------------------------------------------------------------
+        let target_a = workspace.join(".codex_r8_2_a");
+        let child_a = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::win32_r8_2_nonempty_pre_journal_and_pre_drop_hard_kill_retain_durable_journal",
+                "--nocapture",
+            ])
+            .env("CODEX_TEST_R8_2_CHILD_MODE", "pre_identity_nonempty_kill")
+            .env("CODEX_TEST_R8_2_WS", &workspace)
+            .env("CODEX_TEST_R8_2_TARGET", &target_a)
+            .env("CODEX_WIN_SANDBOX_JOURNAL_DIR", &journal_dir_a)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn R8-2 Subcase A child");
+        wait_ready_and_kill(child_a, "R8-2 Subcase A");
+
+        assert!(
+            target_a.exists() && target_a.join("pre_journal.txt").exists(),
+            "R8-2 Subcase A: non-empty placeholder must survive kernel FILE_DELETE_ON_CLOSE"
+        );
+        let jf_a = find_single_journal(&journal_dir_a);
+        let entry_a = win32::AclJournalEntry::from_json(
+            &std::fs::read_to_string(&jf_a).expect("read jf_a"),
+        )
+        .expect("parse jf_a");
+        assert!(
+            entry_a.pid_creation_time.is_some(),
+            "R8-2 Subcase A: journal must record pid_creation_time"
+        );
+        assert_eq!(
+            entry_a.created_placeholders.len(),
+            1,
+            "R8-2 Subcase A: on-disk journal MUST already contain 1 pending placeholder"
+        );
+        assert_eq!(entry_a.created_placeholders[0].path, target_a);
+        assert!(entry_a.created_placeholders[0].pending_create);
+        assert!(entry_a.created_placeholders[0].identity.is_none());
+
+        // `--recover-acl-journal` MUST preserve `target_a` untouched (even if emptied and given
+        // custom protected ACLs!) while retaining the journal (`errors` non-empty, `jf_a` exists).
+        let (code_a1, parsed_a1, stdout_a1, stderr_a1) =
+            run_recover_r8_2(&journal_dir_a, false, "R8-2 A1");
+        assert_eq!(
+            code_a1,
+            Some(1),
+            "R8-2 A1 recovery must exit 1\nstdout:\n{stdout_a1}\nstderr:\n{stderr_a1}"
+        );
+        assert_eq!(
+            parsed_a1.get("recovered").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R8-2 A1 recovered\nstdout:\n{stdout_a1}\nstderr:\n{stderr_a1}"
+        );
+        assert_eq!(
+            parsed_a1.get("skipped_alive").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R8-2 A1 skipped_alive\nstdout:\n{stdout_a1}\nstderr:\n{stderr_a1}"
+        );
+        assert!(
+            !parsed_a1
+                .get("errors")
+                .and_then(mini_json::Value::as_array)
+                .expect("errors A1")
+                .is_empty(),
+            "R8-2 A1: errors must be non-empty\nstdout:\n{stdout_a1}\nstderr:\n{stderr_a1}"
+        );
+        assert!(target_a.join("pre_journal.txt").exists(), "target_a content must be untouched");
+        assert!(
+            jf_a.exists(),
+            "R8-2 A1: journal MUST be retained on disk\nstdout:\n{stdout_a1}\nstderr:\n{stderr_a1}"
+        );
+
+        // Even if `target_a` is emptied (or replaced by an empty user directory with custom ACLs),
+        // recovery MUST still NOT delete identity-less `pending_create` directory and MUST retain journal!
+        std::fs::remove_file(target_a.join("pre_journal.txt")).expect("remove pre_journal.txt");
+        let icacls_a = Command::new("icacls")
+            .args([target_a.to_string_lossy().as_ref(), "/inheritance:d"])
+            .output()
+            .expect("set custom ACL on target_a");
+        assert!(icacls_a.status.success());
+        let before_acl_a = capture_icacls(&target_a);
+        let (code_a2, parsed_a2, stdout_a2, stderr_a2) =
+            run_recover_r8_2(&journal_dir_a, false, "R8-2 A2");
+        assert_eq!(
+            code_a2,
+            Some(1),
+            "R8-2 A2 recovery must exit 1\nstdout:\n{stdout_a2}\nstderr:\n{stderr_a2}"
+        );
+        assert_eq!(
+            parsed_a2.get("recovered").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R8-2 A2 recovered\nstdout:\n{stdout_a2}\nstderr:\n{stderr_a2}"
+        );
+        assert_eq!(
+            parsed_a2.get("skipped_alive").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R8-2 A2 skipped_alive\nstdout:\n{stdout_a2}\nstderr:\n{stderr_a2}"
+        );
+        assert!(target_a.exists(), "V1/R8-2: empty pre-identity dir MUST NOT be blindly deleted");
+        assert_eq!(capture_icacls(&target_a), before_acl_a, "custom ACLs MUST remain untouched");
+        assert!(
+            jf_a.exists(),
+            "R8-2 A2: journal must remain retained while target_a exists\nstdout:\n{stdout_a2}\nstderr:\n{stderr_a2}"
+        );
+
+        // R9-1 Part B: Once operator removes `target_a`, plain `--recover-acl-journal` MUST still
+        // retain the ambiguous identity-less `pending_create` journal (`exit 1`, `jf_a.exists()`),
+        // and explicit `--recover-acl-journal --reconcile-pending` exits 0 and finalizes `jf_a`!
+        std::fs::remove_dir(&target_a).expect("operator removes target_a");
+        let (code_a3_plain, parsed_a3_plain, stdout_a3_plain, stderr_a3_plain) =
+            run_recover_r8_2(&journal_dir_a, false, "R8-2 A3 plain");
+        assert_eq!(
+            code_a3_plain,
+            Some(1),
+            "R9-1: plain --recover-acl-journal MUST retain ambiguous pending_create journal\nstdout:\n{stdout_a3_plain}\nstderr:\n{stderr_a3_plain}"
+        );
+        assert_eq!(
+            parsed_a3_plain.get("recovered").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R8-2 A3 plain recovered\nstdout:\n{stdout_a3_plain}\nstderr:\n{stderr_a3_plain}"
+        );
+        assert_eq!(
+            parsed_a3_plain.get("skipped_alive").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R8-2 A3 plain skipped_alive\nstdout:\n{stdout_a3_plain}\nstderr:\n{stderr_a3_plain}"
+        );
+        assert!(
+            jf_a.exists(),
+            "R9-1: jf_a must remain retained until --reconcile-pending is passed\nstdout:\n{stdout_a3_plain}\nstderr:\n{stderr_a3_plain}"
+        );
+        let (code_a3, parsed_a3, stdout_a3, stderr_a3) =
+            run_recover_r8_2(&journal_dir_a, true, "R8-2 A3 reconcile");
+        assert_eq!(
+            code_a3,
+            Some(0),
+            "R8-2 A3 reconcile must exit 0\nstdout:\n{stdout_a3}\nstderr:\n{stderr_a3}"
+        );
+        assert_eq!(
+            parsed_a3.get("recovered").and_then(mini_json::Value::as_u64),
+            Some(1),
+            "R8-2 A3 reconcile recovered\nstdout:\n{stdout_a3}\nstderr:\n{stderr_a3}"
+        );
+        assert_eq!(
+            parsed_a3.get("skipped_alive").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R8-2 A3 reconcile skipped_alive\nstdout:\n{stdout_a3}\nstderr:\n{stderr_a3}"
+        );
+        assert!(
+            !jf_a.exists(),
+            "R8-2/R9-1 A3: journal must be finalized after --reconcile-pending\nstdout:\n{stdout_a3}\nstderr:\n{stderr_a3}"
+        );
+
+        // -------------------------------------------------------------------------
+        // Subcase B: Real child runs `ensure_placeholder_dir`, pre-create persist
+        // succeeds, file added inside `target_b`, post-create identity persist fails,
+        // and child is hard-killed BEFORE `AclGuard::Drop`!
+        // -------------------------------------------------------------------------
+        let target_b = workspace.join(".codex_r8_2_b");
+        let child_b = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::win32_r8_2_nonempty_pre_journal_and_pre_drop_hard_kill_retain_durable_journal",
+                "--nocapture",
+            ])
+            .env("CODEX_TEST_R8_2_CHILD_MODE", "failed_persist_pre_drop_kill")
+            .env("CODEX_TEST_R8_2_WS", &workspace)
+            .env("CODEX_TEST_R8_2_TARGET", &target_b)
+            .env("CODEX_WIN_SANDBOX_JOURNAL_DIR", &journal_dir_b)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn R8-2 Subcase B child");
+        wait_ready_and_kill(child_b, "R8-2 Subcase B");
+
+        assert!(
+            target_b.exists() && target_b.join("post_create.txt").exists(),
+            "R8-2 Subcase B: non-empty target_b must survive hard kill"
+        );
+        let jf_b = find_single_journal(&journal_dir_b);
+        let entry_b = win32::AclJournalEntry::from_json(
+            &std::fs::read_to_string(&jf_b).expect("read jf_b"),
+        )
+        .expect("parse jf_b");
+        assert!(
+            entry_b.pid_creation_time.is_some(),
+            "R8-2 Subcase B: journal must record pid_creation_time"
+        );
+        assert_eq!(
+            entry_b.created_placeholders.len(),
+            1,
+            "R8-2 Subcase B: disk_placeholders MUST be 1 (NEVER 0!) after failed identity persist + hard kill before Drop"
+        );
+        assert_eq!(entry_b.created_placeholders[0].path, target_b);
+        assert!(entry_b.created_placeholders[0].pending_create);
+
+        let (code_b1, parsed_b1, stdout_b1, stderr_b1) =
+            run_recover_r8_2(&journal_dir_b, false, "R8-2 B1");
+        assert_eq!(
+            code_b1,
+            Some(1),
+            "R8-2 B1 must exit 1\nstdout:\n{stdout_b1}\nstderr:\n{stderr_b1}"
+        );
+        assert_eq!(
+            parsed_b1.get("recovered").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R8-2 B1 recovered\nstdout:\n{stdout_b1}\nstderr:\n{stderr_b1}"
+        );
+        assert_eq!(
+            parsed_b1.get("skipped_alive").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R8-2 B1 skipped_alive\nstdout:\n{stdout_b1}\nstderr:\n{stderr_b1}"
+        );
+        assert!(
+            jf_b.exists(),
+            "R8-2 Subcase B: journal must stay retained while target_b exists\nstdout:\n{stdout_b1}\nstderr:\n{stderr_b1}"
+        );
+        std::fs::remove_dir_all(&target_b).expect("operator removes target_b");
+        let (code_b2_plain, parsed_b2_plain, stdout_b2_plain, stderr_b2_plain) =
+            run_recover_r8_2(&journal_dir_b, false, "R8-2 B2 plain");
+        assert_eq!(
+            code_b2_plain,
+            Some(1),
+            "R8-2 B2 plain must exit 1\nstdout:\n{stdout_b2_plain}\nstderr:\n{stderr_b2_plain}"
+        );
+        assert_eq!(
+            parsed_b2_plain.get("recovered").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R8-2 B2 plain recovered\nstdout:\n{stdout_b2_plain}\nstderr:\n{stderr_b2_plain}"
+        );
+        assert_eq!(
+            parsed_b2_plain.get("skipped_alive").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R8-2 B2 plain skipped_alive\nstdout:\n{stdout_b2_plain}\nstderr:\n{stderr_b2_plain}"
+        );
+        assert!(
+            jf_b.exists(),
+            "R8-2 B2 plain: jf_b must remain retained\nstdout:\n{stdout_b2_plain}\nstderr:\n{stderr_b2_plain}"
+        );
+        let (code_b2, parsed_b2, stdout_b2, stderr_b2) =
+            run_recover_r8_2(&journal_dir_b, true, "R8-2 B2 reconcile");
+        assert_eq!(
+            code_b2,
+            Some(0),
+            "R8-2 B2 reconcile must exit 0\nstdout:\n{stdout_b2}\nstderr:\n{stderr_b2}"
+        );
+        assert_eq!(
+            parsed_b2.get("recovered").and_then(mini_json::Value::as_u64),
+            Some(1),
+            "R8-2 B2 reconcile recovered\nstdout:\n{stdout_b2}\nstderr:\n{stderr_b2}"
+        );
+        assert_eq!(
+            parsed_b2.get("skipped_alive").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R8-2 B2 reconcile skipped_alive\nstdout:\n{stdout_b2}\nstderr:\n{stderr_b2}"
+        );
+        assert!(
+            !jf_b.exists(),
+            "R8-2 B2 reconcile: jf_b must be finalized\nstdout:\n{stdout_b2}\nstderr:\n{stderr_b2}"
+        );
+
+        // -------------------------------------------------------------------------
+        // Subcase C: Multi-level chain `multi_parent/.codex_leaf` where `multi_parent`
+        // persisted verified identity and non-empty `.codex_leaf` is hard-killed
+        // before leaf identity persist!
+        // -------------------------------------------------------------------------
+        let parent_c = workspace.join("multi_parent_r8_2");
+        let leaf_c = parent_c.join(".codex_leaf");
+        let child_c = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::win32_r8_2_nonempty_pre_journal_and_pre_drop_hard_kill_retain_durable_journal",
+                "--nocapture",
+            ])
+            .env("CODEX_TEST_R8_2_CHILD_MODE", "pre_identity_nonempty_kill")
+            .env("CODEX_TEST_R8_2_WS", &workspace)
+            .env("CODEX_TEST_R8_2_TARGET", &leaf_c)
+            .env("CODEX_WIN_SANDBOX_JOURNAL_DIR", &journal_dir_c)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn R8-2 Subcase C child");
+        wait_ready_and_kill(child_c, "R8-2 Subcase C");
+
+        let jf_c = find_single_journal(&journal_dir_c);
+        let entry_c = win32::AclJournalEntry::from_json(
+            &std::fs::read_to_string(&jf_c).expect("read jf_c"),
+        )
+        .expect("parse jf_c");
+        assert!(
+            entry_c.pid_creation_time.is_some(),
+            "R8-2 Subcase C: journal must record pid_creation_time"
+        );
+        assert_eq!(entry_c.created_placeholders.len(), 2);
+        assert_eq!(entry_c.created_placeholders[0].path, parent_c);
+        assert!(entry_c.created_placeholders[0].identity.is_some());
+        assert!(!entry_c.created_placeholders[0].pending_create);
+        assert_eq!(entry_c.created_placeholders[1].path, leaf_c);
+        assert!(entry_c.created_placeholders[1].identity.is_none());
+        assert!(entry_c.created_placeholders[1].pending_create);
+
+        let (code_c1, parsed_c1, stdout_c1, stderr_c1) =
+            run_recover_r8_2(&journal_dir_c, false, "R8-2 C1");
+        assert_eq!(
+            code_c1,
+            Some(1),
+            "R8-2 C1 must exit 1\nstdout:\n{stdout_c1}\nstderr:\n{stderr_c1}"
+        );
+        assert_eq!(
+            parsed_c1.get("recovered").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R8-2 C1 recovered\nstdout:\n{stdout_c1}\nstderr:\n{stderr_c1}"
+        );
+        assert_eq!(
+            parsed_c1.get("skipped_alive").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R8-2 C1 skipped_alive\nstdout:\n{stdout_c1}\nstderr:\n{stderr_c1}"
+        );
+        assert!(
+            jf_c.exists(),
+            "R8-2 C1: jf_c must remain retained\nstdout:\n{stdout_c1}\nstderr:\n{stderr_c1}"
+        );
+        assert!(leaf_c.exists());
+        std::fs::remove_dir_all(&leaf_c).expect("operator removes leaf_c");
+        let (code_c2_plain, parsed_c2_plain, stdout_c2_plain, stderr_c2_plain) =
+            run_recover_r8_2(&journal_dir_c, false, "R8-2 C2 plain");
+        assert_eq!(
+            code_c2_plain,
+            Some(1),
+            "R8-2 C2 plain must exit 1\nstdout:\n{stdout_c2_plain}\nstderr:\n{stderr_c2_plain}"
+        );
+        assert_eq!(
+            parsed_c2_plain.get("recovered").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R8-2 C2 plain recovered\nstdout:\n{stdout_c2_plain}\nstderr:\n{stderr_c2_plain}"
+        );
+        assert_eq!(
+            parsed_c2_plain.get("skipped_alive").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R8-2 C2 plain skipped_alive\nstdout:\n{stdout_c2_plain}\nstderr:\n{stderr_c2_plain}"
+        );
+        assert!(
+            !parent_c.exists(),
+            "R8-2/R9-1 Subcase C: recovery must automatically delete verified multi_parent once leaf is cleared\nstdout:\n{stdout_c2_plain}\nstderr:\n{stderr_c2_plain}"
+        );
+        assert!(
+            jf_c.exists(),
+            "R9-1 Subcase C: pending leaf record must remain retained until --reconcile-pending\nstdout:\n{stdout_c2_plain}\nstderr:\n{stderr_c2_plain}"
+        );
+        let (code_c2, parsed_c2, stdout_c2, stderr_c2) =
+            run_recover_r8_2(&journal_dir_c, true, "R8-2 C2 reconcile");
+        assert_eq!(
+            code_c2,
+            Some(0),
+            "R8-2 C2 reconcile must exit 0\nstdout:\n{stdout_c2}\nstderr:\n{stderr_c2}"
+        );
+        assert_eq!(
+            parsed_c2.get("recovered").and_then(mini_json::Value::as_u64),
+            Some(1),
+            "R8-2 C2 reconcile recovered\nstdout:\n{stdout_c2}\nstderr:\n{stderr_c2}"
+        );
+        assert_eq!(
+            parsed_c2.get("skipped_alive").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R8-2 C2 reconcile skipped_alive\nstdout:\n{stdout_c2}\nstderr:\n{stderr_c2}"
+        );
+        assert!(
+            !jf_c.exists(),
+            "R8-2 C2 reconcile: jf_c must be finalized\nstdout:\n{stdout_c2}\nstderr:\n{stderr_c2}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_r9_1_moved_nonempty_crash_survivors_retain_journal_via_file_id_and_pending_reconcile()
+    {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+        use std::time::Duration;
+
+        if let Some(mode) = env::var_os("CODEX_TEST_R9_1_CHILD_MODE") {
+            let mode = mode.to_string_lossy().into_owned();
+            if mode == "recover" {
+                let cmd =
+                    parse_args(["--recover-acl-journal"]).expect("parse --recover-acl-journal");
+                let code = execute_cli_command(cmd);
+                std::process::exit(if code == ExitCode::SUCCESS { 0 } else { 1 });
+            } else if mode == "recover_reconcile" {
+                let cmd = parse_args(["--recover-acl-journal", "--reconcile-pending"])
+                    .expect("parse --recover-acl-journal --reconcile-pending");
+                let code = execute_cli_command(cmd);
+                std::process::exit(if code == ExitCode::SUCCESS { 0 } else { 1 });
+            } else if mode == "verified_nonempty_hard_kill" {
+                let ws = PathBuf::from(env::var("CODEX_TEST_R9_1_WS").expect("ws"));
+                let target = PathBuf::from(env::var("CODEX_TEST_R9_1_TARGET").expect("target"));
+                let journal_dir =
+                    PathBuf::from(env::var("CODEX_WIN_SANDBOX_JOURNAL_DIR").expect("jdir"));
+                let profile =
+                    win32::AppContainerProfile::create_or_open(None).expect("R9-1 S1 profile");
+                let mut guard = win32::AclGuard::new_in_journal_dir(profile, &journal_dir)
+                    .expect("R9-1 S1 guard");
+                guard
+                    .ensure_placeholder_dir(&target, std::slice::from_ref(&ws))
+                    .expect("R9-1 S1 ensure_placeholder_dir");
+                std::fs::write(target.join("marker.txt"), "VERIFIED_SURVIVOR_PAYLOAD")
+                    .expect("R9-1 S1 write marker inside verified placeholder");
+                println!("R9_1_READY");
+                let _ = std::io::stdout().flush();
+                loop {
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+            } else if mode == "pending_nonempty_hard_kill" {
+                let ws = PathBuf::from(env::var("CODEX_TEST_R9_1_WS").expect("ws"));
+                let target = PathBuf::from(env::var("CODEX_TEST_R9_1_TARGET").expect("target"));
+                let journal_dir =
+                    PathBuf::from(env::var("CODEX_WIN_SANDBOX_JOURNAL_DIR").expect("jdir"));
+                let profile =
+                    win32::AppContainerProfile::create_or_open(None).expect("R9-1 S2 profile");
+                let mut guard = win32::AclGuard::new_in_journal_dir(profile, &journal_dir)
+                    .expect("R9-1 S2 guard");
+                let target_hook = target.clone();
+                guard.set_on_after_create_placeholder(Some(Box::new(move |cur| {
+                    if cur == target_hook {
+                        std::fs::write(cur.join("pending_marker.txt"), "PENDING_SURVIVOR_PAYLOAD")
+                            .expect("R9-1 S2 write marker inside pre-identity placeholder");
+                        println!("R9_1_READY");
+                        let _ = std::io::stdout().flush();
+                        loop {
+                            std::thread::sleep(Duration::from_secs(60));
+                        }
+                    }
+                })));
+                let _ = guard.ensure_placeholder_dir(&target, std::slice::from_ref(&ws));
+                std::process::exit(2);
+            } else if mode == "persistent_fail_post_drop_rename_hard_kill" {
+                let ws = PathBuf::from(env::var("CODEX_TEST_R9_1_WS").expect("ws"));
+                let target = PathBuf::from(env::var("CODEX_TEST_R9_1_TARGET").expect("target"));
+                let moved = PathBuf::from(env::var("CODEX_TEST_R9_1_MOVED").expect("moved"));
+                let journal_dir =
+                    PathBuf::from(env::var("CODEX_WIN_SANDBOX_JOURNAL_DIR").expect("jdir"));
+                let profile =
+                    win32::AppContainerProfile::create_or_open(None).expect("R9-1 S3 profile");
+                let mut guard = win32::AclGuard::new_in_journal_dir(profile, &journal_dir)
+                    .expect("R9-1 S3 guard");
+                let fail_all = std::rc::Rc::new(std::cell::RefCell::new(false));
+                let fail_all_hook = std::rc::Rc::clone(&fail_all);
+                guard.set_on_persist_journal(Some(Box::new(move |entry| {
+                    if *fail_all_hook.borrow() {
+                        return Err("R9-1 persistent journal failure".to_string());
+                    }
+                    let Some(ph) = entry.created_placeholders.last() else {
+                        return Ok(());
+                    };
+                    if ph.pending_create {
+                        return Ok(());
+                    }
+                    *fail_all_hook.borrow_mut() = true;
+                    std::fs::write(
+                        ph.path.join("persistent_marker.txt"),
+                        "PERSISTENT_FAIL_SURVIVOR",
+                    )
+                    .expect("R9-1 S3 write marker before persistent fail");
+                    Err("R9-1 persistent journal failure".to_string())
+                })));
+                guard.set_on_after_rollback_handle_drop(Some(Box::new(move |cur, disp_ok| {
+                    assert!(!disp_ok, "R9-1 S3: disp_ok must be false");
+                    std::fs::rename(cur, &moved).expect("R9-1 S3: post-drop rename");
+                })));
+                let res = guard.ensure_placeholder_dir(&target, std::slice::from_ref(&ws));
+                assert!(res.is_err(), "R9-1 S3: expected ensure_placeholder_dir Err");
+                println!("R9_1_READY");
+                let _ = std::io::stdout().flush();
+                loop {
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+            }
+        }
+
+        let dir = make_test_dir("r9-1-moved-survivors-fileid");
+        let workspace = dir.join("ws");
+        let jdir_1 = dir.join("j1");
+        let jdir_2 = dir.join("j2");
+        let jdir_3 = dir.join("j3");
+        let jdir_4 = dir.join("j4");
+        std::fs::create_dir_all(&workspace).expect("create ws");
+        std::fs::create_dir_all(&jdir_1).expect("create j1");
+        std::fs::create_dir_all(&jdir_2).expect("create j2");
+        std::fs::create_dir_all(&jdir_3).expect("create j3");
+        std::fs::create_dir_all(&jdir_4).expect("create j4");
+        let exe = env::current_exe().expect("current_exe");
+
+        let wait_ready_and_kill = |mut child: std::process::Child, label: &str| {
+            {
+                let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let n = reader.read_line(&mut line).expect("read child ready");
+                    assert!(n > 0, "{label}: child exited before R9_1_READY");
+                    if line.trim() == "R9_1_READY" {
+                        break;
+                    }
+                }
+            }
+            child.kill().expect("TerminateProcess child");
+            let _ = child.wait();
+        };
+
+        let find_single_journal = |jdir: &std::path::Path| -> PathBuf {
+            let mut files: Vec<PathBuf> = std::fs::read_dir(jdir)
+                .expect("read journal_dir")
+                .filter_map(|e| e.ok().map(|it| it.path()))
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+                .collect();
+            assert_eq!(
+                files.len(),
+                1,
+                "expected exactly 1 ACL journal in '{}': {files:?}",
+                jdir.display()
+            );
+            files.remove(0)
+        };
+
+        let run_recover = |jdir: &std::path::Path,
+                           reconcile: bool|
+         -> (Option<i32>, mini_json::Value, String, String) {
+            let mode = if reconcile {
+                "recover_reconcile"
+            } else {
+                "recover"
+            };
+            let out = Command::new(&exe)
+                .args([
+                    "--exact",
+                    "tests::win32_r9_1_moved_nonempty_crash_survivors_retain_journal_via_file_id_and_pending_reconcile",
+                    "--nocapture",
+                ])
+                .env("CODEX_TEST_R9_1_CHILD_MODE", mode)
+                .env("CODEX_WIN_SANDBOX_JOURNAL_DIR", jdir)
+                .output()
+                .expect("spawn R9-1 recovery CLI");
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            let json_line = stdout
+                .lines()
+                .find(|l| l.trim_start().starts_with('{'))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "expected JSON output, status={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                        out.status.code()
+                    )
+                });
+            let parsed = mini_json::parse(json_line).unwrap_or_else(|e| {
+                panic!("parse recovery JSON ({e}):\nstdout:\n{stdout}\nstderr:\n{stderr}")
+            });
+            (out.status.code(), parsed, stdout, stderr)
+        };
+
+        // -------------------------------------------------------------------------
+        // Subcase 1: Verified DirIdentity non-empty crash survivor renamed away ->
+        // tested for BOTH NotFound and Replaced at original path via OpenFileById!
+        // -------------------------------------------------------------------------
+        let target_1 = workspace.join(".codex_r9_1_verified");
+        let moved_1 = workspace.join(".codex_r9_1_verified_moved");
+        let child_1 = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::win32_r9_1_moved_nonempty_crash_survivors_retain_journal_via_file_id_and_pending_reconcile",
+                "--nocapture",
+            ])
+            .env("CODEX_TEST_R9_1_CHILD_MODE", "verified_nonempty_hard_kill")
+            .env("CODEX_TEST_R9_1_WS", &workspace)
+            .env("CODEX_TEST_R9_1_TARGET", &target_1)
+            .env("CODEX_WIN_SANDBOX_JOURNAL_DIR", &jdir_1)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn R9-1 Subcase 1 child");
+        wait_ready_and_kill(child_1, "R9-1 Subcase 1");
+
+        let jf_1 = find_single_journal(&jdir_1);
+        let entry_1 = win32::AclJournalEntry::from_json(
+            &std::fs::read_to_string(&jf_1).expect("read jf_1"),
+        )
+        .expect("parse jf_1");
+        let orig_id_1 = entry_1.created_placeholders[0]
+            .identity
+            .expect("Subcase 1 must have verified DirIdentity");
+        assert!(!entry_1.created_placeholders[0].pending_create);
+
+        // Rename surviving non-empty placeholder away (`NotFound` at original path).
+        std::fs::rename(&target_1, &moved_1).expect("rename target_1 -> moved_1");
+        assert!(!target_1.exists() && moved_1.join("marker.txt").exists());
+        assert_eq!(
+            win32::query_dir_identity(&moved_1).expect("query moved_1"),
+            orig_id_1
+        );
+
+        let (code_1_nf, json_1_nf, out_1_nf, err_1_nf) = run_recover(&jdir_1, false);
+        assert_eq!(
+            code_1_nf,
+            Some(1),
+            "R9-1 S1 (NotFound): --recover-acl-journal MUST detect moved survivor via OpenFileById and exit 1\nstdout:\n{out_1_nf}\nstderr:\n{err_1_nf}"
+        );
+        assert_eq!(
+            json_1_nf.get("recovered").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R9-1 S1 (NotFound) recovered\nstdout:\n{out_1_nf}\nstderr:\n{err_1_nf}"
+        );
+        assert_eq!(
+            json_1_nf.get("skipped_alive").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R9-1 S1 (NotFound) skipped_alive\nstdout:\n{out_1_nf}\nstderr:\n{err_1_nf}"
+        );
+        let errs_1_nf = json_1_nf
+            .get("errors")
+            .and_then(mini_json::Value::as_array)
+            .expect("errors 1_nf");
+        assert!(
+            errs_1_nf
+                .iter()
+                .any(|v| v.as_str().unwrap_or("").contains("verified by NTFS FileId")),
+            "R9-1 S1 (NotFound): error must report NTFS FileId detection\nstdout:\n{out_1_nf}\nstderr:\n{err_1_nf}"
+        );
+        assert!(jf_1.exists(), "R9-1 S1 (NotFound): journal MUST remain on disk");
+        assert!(moved_1.join("marker.txt").exists(), "moved_1 must remain untouched");
+
+        // Create a replacement directory at `target_1` (`Replaced` at original path).
+        std::fs::create_dir(&target_1).expect("create replacement at target_1");
+        std::fs::write(target_1.join("user_repl.txt"), "USER_REPLACEMENT_DATA")
+            .expect("write replacement file");
+        let repl_id_1 = win32::query_dir_identity(&target_1).expect("query repl_id_1");
+        assert_ne!(repl_id_1, orig_id_1);
+
+        let (code_1_rep, json_1_rep, out_1_rep, err_1_rep) = run_recover(&jdir_1, false);
+        assert_eq!(
+            code_1_rep,
+            Some(1),
+            "R9-1 S1 (Replaced): --recover-acl-journal MUST detect moved survivor via OpenFileById and exit 1\nstdout:\n{out_1_rep}\nstderr:\n{err_1_rep}"
+        );
+        assert_eq!(
+            json_1_rep.get("recovered").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R9-1 S1 (Replaced) recovered\nstdout:\n{out_1_rep}\nstderr:\n{err_1_rep}"
+        );
+        assert_eq!(
+            json_1_rep.get("skipped_alive").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R9-1 S1 (Replaced) skipped_alive\nstdout:\n{out_1_rep}\nstderr:\n{err_1_rep}"
+        );
+        assert!(jf_1.exists(), "R9-1 S1 (Replaced): journal MUST remain on disk");
+        assert!(
+            target_1.join("user_repl.txt").exists(),
+            "replacement at target_1 must remain untouched"
+        );
+
+        // Once `moved_1` is emptied and deleted, `--recover-acl-journal` proves via OpenFileById
+        // that `orig_id_1` is destroyed on the volume, preserves replacement at `target_1`, and
+        // finalizes `jf_1` cleanly!
+        std::fs::remove_file(moved_1.join("marker.txt")).expect("empty moved_1");
+        std::fs::remove_dir(&moved_1).expect("delete moved_1");
+        let (code_1_done, json_1_done, out_1_done, err_1_done) = run_recover(&jdir_1, false);
+        assert_eq!(
+            code_1_done,
+            Some(0),
+            "R9-1 S1 (after deleting moved_1): recovery must exit 0\nstdout:\n{out_1_done}\nstderr:\n{err_1_done}"
+        );
+        assert_eq!(
+            json_1_done.get("recovered").and_then(mini_json::Value::as_u64),
+            Some(1),
+            "R9-1 S1 done recovered\nstdout:\n{out_1_done}\nstderr:\n{err_1_done}"
+        );
+        assert_eq!(
+            json_1_done.get("skipped_alive").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R9-1 S1 done skipped_alive\nstdout:\n{out_1_done}\nstderr:\n{err_1_done}"
+        );
+        assert_eq!(
+            json_1_done
+                .get("errors")
+                .and_then(mini_json::Value::as_array)
+                .map(<[mini_json::Value]>::len),
+            Some(0),
+            "R9-1 S1 done errors\nstdout:\n{out_1_done}\nstderr:\n{err_1_done}"
+        );
+        assert!(
+            !jf_1.exists(),
+            "R9-1 S1: journal must be finalized once FileId is destroyed\nstdout:\n{out_1_done}\nstderr:\n{err_1_done}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target_1.join("user_repl.txt")).expect("read repl"),
+            "USER_REPLACEMENT_DATA",
+            "R9-1 S1: replacement directory at original path MUST be preserved untouched"
+        );
+        std::fs::remove_dir_all(&target_1).expect("clean up replacement target_1");
+
+        // -------------------------------------------------------------------------
+        // Subcase 2: Pre-identity `pending_create: true` non-empty survivor renamed
+        // to `moved_pending` before recovery!
+        // -------------------------------------------------------------------------
+        let target_2 = workspace.join(".codex_r9_1_pending");
+        let moved_pending = workspace.join(".codex_r9_1_pending_moved");
+        let child_2 = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::win32_r9_1_moved_nonempty_crash_survivors_retain_journal_via_file_id_and_pending_reconcile",
+                "--nocapture",
+            ])
+            .env("CODEX_TEST_R9_1_CHILD_MODE", "pending_nonempty_hard_kill")
+            .env("CODEX_TEST_R9_1_WS", &workspace)
+            .env("CODEX_TEST_R9_1_TARGET", &target_2)
+            .env("CODEX_WIN_SANDBOX_JOURNAL_DIR", &jdir_2)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn R9-1 Subcase 2 child");
+        wait_ready_and_kill(child_2, "R9-1 Subcase 2");
+
+        let jf_2 = find_single_journal(&jdir_2);
+        std::fs::rename(&target_2, &moved_pending).expect("rename target_2 -> moved_pending");
+        assert!(!target_2.exists() && moved_pending.join("pending_marker.txt").exists());
+
+        let (code_2_moved, json_2_moved, out_2_moved, err_2_moved) = run_recover(&jdir_2, false);
+        assert_eq!(
+            code_2_moved,
+            Some(1),
+            "R9-1 S2: --recover-acl-journal MUST retain journal when pending_create original was renamed away\nstdout:\n{out_2_moved}\nstderr:\n{err_2_moved}"
+        );
+        assert_eq!(
+            json_2_moved.get("recovered").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R9-1 S2 moved recovered\nstdout:\n{out_2_moved}\nstderr:\n{err_2_moved}"
+        );
+        assert_eq!(
+            json_2_moved.get("skipped_alive").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R9-1 S2 moved skipped_alive\nstdout:\n{out_2_moved}\nstderr:\n{err_2_moved}"
+        );
+        assert!(jf_2.exists(), "R9-1 S2: pending journal MUST survive on disk");
+        assert!(moved_pending.join("pending_marker.txt").exists());
+
+        // Even WITH `--reconcile-pending`, if a directory still exists at `target_2`, it MUST NOT
+        // be deleted and recovery MUST still fail closed (`exit 1`)!
+        std::fs::create_dir(&target_2).expect("create existing dir at target_2");
+        let (code_2_existing, json_2_existing, out_2_existing, err_2_existing) =
+            run_recover(&jdir_2, true);
+        assert_eq!(
+            code_2_existing,
+            Some(1),
+            "R9-1 S2: --reconcile-pending MUST refuse to finalize while target_2 exists\nstdout:\n{out_2_existing}\nstderr:\n{err_2_existing}"
+        );
+        assert_eq!(
+            json_2_existing.get("recovered").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R9-1 S2 existing recovered\nstdout:\n{out_2_existing}\nstderr:\n{err_2_existing}"
+        );
+        assert_eq!(
+            json_2_existing.get("skipped_alive").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R9-1 S2 existing skipped_alive\nstdout:\n{out_2_existing}\nstderr:\n{err_2_existing}"
+        );
+        assert!(target_2.exists() && jf_2.exists());
+        std::fs::remove_dir(&target_2).expect("remove temporary target_2");
+
+        // Operator deletes `moved_pending` and runs `--recover-acl-journal --reconcile-pending` -> exits 0!
+        std::fs::remove_dir_all(&moved_pending).expect("operator removes moved_pending");
+        let (code_2_reconcile, json_2_reconcile, out_2_rec, err_2_rec) = run_recover(&jdir_2, true);
+        assert_eq!(
+            code_2_reconcile,
+            Some(0),
+            "R9-1 S2 reconcile must exit 0\nstdout:\n{out_2_rec}\nstderr:\n{err_2_rec}"
+        );
+        assert_eq!(
+            json_2_reconcile
+                .get("recovered")
+                .and_then(mini_json::Value::as_u64),
+            Some(1),
+            "R9-1 S2 reconcile recovered\nstdout:\n{out_2_rec}\nstderr:\n{err_2_rec}"
+        );
+        assert_eq!(
+            json_2_reconcile
+                .get("skipped_alive")
+                .and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R9-1 S2 reconcile skipped_alive\nstdout:\n{out_2_rec}\nstderr:\n{err_2_rec}"
+        );
+        assert!(
+            !jf_2.exists(),
+            "R9-1 S2: journal finalized after --reconcile-pending\nstdout:\n{out_2_rec}\nstderr:\n{err_2_rec}"
+        );
+
+        // -------------------------------------------------------------------------
+        // Subcase 3: Persistent journal failure + disp_ok == false + post-drop
+        // rename + hard-kill -> on-disk `pending_create: true` journal is retained!
+        // -------------------------------------------------------------------------
+        let target_3 = workspace.join(".codex_r9_1_persist_fail");
+        let moved_3 = workspace.join(".codex_r9_1_persist_fail_moved");
+        let child_3 = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::win32_r9_1_moved_nonempty_crash_survivors_retain_journal_via_file_id_and_pending_reconcile",
+                "--nocapture",
+            ])
+            .env(
+                "CODEX_TEST_R9_1_CHILD_MODE",
+                "persistent_fail_post_drop_rename_hard_kill",
+            )
+            .env("CODEX_TEST_R9_1_WS", &workspace)
+            .env("CODEX_TEST_R9_1_TARGET", &target_3)
+            .env("CODEX_TEST_R9_1_MOVED", &moved_3)
+            .env("CODEX_WIN_SANDBOX_JOURNAL_DIR", &jdir_3)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn R9-1 Subcase 3 child");
+        wait_ready_and_kill(child_3, "R9-1 Subcase 3");
+
+        let jf_3 = find_single_journal(&jdir_3);
+        let entry_3 = win32::AclJournalEntry::from_json(
+            &std::fs::read_to_string(&jf_3).expect("read jf_3"),
+        )
+        .expect("parse jf_3");
+        assert_eq!(entry_3.created_placeholders.len(), 1);
+        assert!(entry_3.created_placeholders[0].pending_create);
+        assert!(entry_3.created_placeholders[0].identity.is_none());
+        assert!(!target_3.exists() && moved_3.join("persistent_marker.txt").exists());
+
+        let (code_3_auto, json_3_auto, out_3_auto, err_3_auto) = run_recover(&jdir_3, false);
+        assert_eq!(
+            code_3_auto,
+            Some(1),
+            "R9-1 S3: --recover-acl-journal MUST retain pending_create journal after persistent fail + post-drop rename + hard-kill\nstdout:\n{out_3_auto}\nstderr:\n{err_3_auto}"
+        );
+        assert_eq!(
+            json_3_auto.get("recovered").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R9-1 S3 auto recovered\nstdout:\n{out_3_auto}\nstderr:\n{err_3_auto}"
+        );
+        assert_eq!(
+            json_3_auto.get("skipped_alive").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R9-1 S3 auto skipped_alive\nstdout:\n{out_3_auto}\nstderr:\n{err_3_auto}"
+        );
+        assert!(jf_3.exists(), "R9-1 S3: jf_3 MUST remain on disk");
+        std::fs::remove_dir_all(&moved_3).expect("operator removes moved_3");
+        let (code_3_reconcile, json_3_reconcile, out_3_rec, err_3_rec) = run_recover(&jdir_3, true);
+        assert_eq!(
+            code_3_reconcile,
+            Some(0),
+            "R9-1 S3 reconcile must exit 0\nstdout:\n{out_3_rec}\nstderr:\n{err_3_rec}"
+        );
+        assert_eq!(
+            json_3_reconcile.get("recovered").and_then(mini_json::Value::as_u64),
+            Some(1),
+            "R9-1 S3 reconcile recovered\nstdout:\n{out_3_rec}\nstderr:\n{err_3_rec}"
+        );
+        assert_eq!(
+            json_3_reconcile.get("skipped_alive").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R9-1 S3 reconcile skipped_alive\nstdout:\n{out_3_rec}\nstderr:\n{err_3_rec}"
+        );
+        assert!(
+            !jf_3.exists(),
+            "R9-1 S3 reconcile must finalize jf_3\nstdout:\n{out_3_rec}\nstderr:\n{err_3_rec}"
+        );
+
+        // -------------------------------------------------------------------------
+        // Subcase 4 (Part C retry progress): unconfirmed_post_drop placeholder IS
+        // deleted while DACL restore fails on a separate broken protected path ->
+        // retained journal durably removes the deleted placeholder so subsequent
+        // retry exits 0 instead of looping infinitely on unconfirmed NotFound!
+        // -------------------------------------------------------------------------
+        let mut dead_child = Command::new("cmd.exe")
+            .args(["/d", "/c", "exit 0"])
+            .spawn()
+            .expect("spawn dead pid");
+        let dead_pid = dead_child.id();
+        let _ = dead_child.wait();
+
+        let target_4 = workspace.join(".codex_r9_1_part_c");
+        std::fs::create_dir(&target_4).expect("create target_4");
+        let id_4 = win32::query_dir_identity(&target_4).expect("query id_4");
+        let bad_prot = workspace.join("bad_protected_hex_dir");
+        std::fs::create_dir(&bad_prot).expect("create bad_prot");
+
+        let journal_4 = win32::AclJournalEntry {
+            pid: dead_pid,
+            pid_creation_time: Some(1),
+            sid: "S-1-15-2-1-2-3-4-5-6-91".to_string(),
+            profile_name: String::new(),
+            created_by_us: false,
+            granted_roots: vec![],
+            protected_paths: vec![win32::JournalProtectedPath {
+                path: bad_prot.clone(),
+                was_protected: true,
+                restore_acl_hex: Some("not_valid_hex".to_string()),
+            }],
+            created_placeholders: vec![win32::JournalPlaceholder {
+                path: target_4.clone(),
+                staging_path: None,
+                identity: Some(id_4),
+                pending_create: false,
+                unconfirmed_post_drop: true,
+            }],
+        };
+        let jf_4 = jdir_4.join(format!("run-{dead_pid}-partc.json"));
+        std::fs::write(&jf_4, journal_4.to_json()).expect("write jf_4");
+
+        let (code_4_first, json_4_first, out_4_first, err_4_first) = run_recover(&jdir_4, false);
+        assert_eq!(
+            code_4_first,
+            Some(1),
+            "DACL decode failure must exit 1\nstdout:\n{out_4_first}\nstderr:\n{err_4_first}"
+        );
+        assert_eq!(
+            json_4_first.get("recovered").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R9-1 S4 first recovered\nstdout:\n{out_4_first}\nstderr:\n{err_4_first}"
+        );
+        assert_eq!(
+            json_4_first.get("skipped_alive").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R9-1 S4 first skipped_alive\nstdout:\n{out_4_first}\nstderr:\n{err_4_first}"
+        );
+        assert!(!target_4.exists(), "unconfirmed placeholder target_4 must be deleted");
+        assert!(jf_4.exists(), "jf_4 must be retained because dacl_ok == false");
+        let updated_4 = win32::AclJournalEntry::from_json(
+            &std::fs::read_to_string(&jf_4).expect("read updated jf_4"),
+        )
+        .expect("parse updated jf_4");
+        assert!(
+            updated_4.created_placeholders.is_empty(),
+            "R9-1 Part C: confirmed-deleted placeholder MUST be removed from retained journal even when !dacl_ok"
+        );
+        assert_eq!(updated_4.protected_paths.len(), 1);
+        std::fs::remove_dir(&bad_prot).expect("remove bad_prot so retry skips missing non-placeholder path");
+        let (code_4_retry, json_4_retry, out_4_retry, err_4_retry) = run_recover(&jdir_4, false);
+        assert_eq!(
+            code_4_retry,
+            Some(0),
+            "R9-1 Part C: retry must exit 0 without looping forever\nstdout:\n{out_4_retry}\nstderr:\n{err_4_retry}"
+        );
+        assert_eq!(
+            json_4_retry.get("recovered").and_then(mini_json::Value::as_u64),
+            Some(1),
+            "R9-1 S4 retry recovered\nstdout:\n{out_4_retry}\nstderr:\n{err_4_retry}"
+        );
+        assert_eq!(
+            json_4_retry.get("skipped_alive").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R9-1 S4 retry skipped_alive\nstdout:\n{out_4_retry}\nstderr:\n{err_4_retry}"
+        );
+        assert!(
+            !jf_4.exists(),
+            "R9-1 S4 retry must finalize jf_4\nstdout:\n{out_4_retry}\nstderr:\n{err_4_retry}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_r9_2_disp_false_matched_sets_unconfirmed_and_blocks_post_probe_rename() {
+        use std::cell::RefCell;
+        use std::process::Command;
+        use std::rc::Rc;
+
+        if env::var_os("CODEX_TEST_R9_2_RECOVER_CLI").is_some() {
+            let cmd = parse_args(["--recover-acl-journal"]).expect("parse --recover-acl-journal");
+            let code = execute_cli_command(cmd);
+            std::process::exit(if code == ExitCode::SUCCESS { 0 } else { 1 });
+        }
+
+        let dir = make_test_dir("r9-2-disp-false-matched");
+        let workspace = dir.join("ws");
+        let jdir_a = dir.join("ja");
+        let jdir_b = dir.join("jb");
+        std::fs::create_dir_all(&workspace).expect("create ws");
+        std::fs::create_dir_all(&jdir_a).expect("create ja");
+        std::fs::create_dir_all(&jdir_b).expect("create jb");
+        let exe = env::current_exe().expect("current_exe");
+
+        let spawn_dead_pid = || {
+            let mut child = Command::new("cmd.exe")
+                .args(["/d", "/c", "exit 0"])
+                .spawn()
+                .expect("spawn dead pid");
+            let pid = child.id();
+            let _ = child.wait();
+            pid
+        };
+
+        // -------------------------------------------------------------------------
+        // Part A: Exact reviewer R9-2 scenario 1:
+        // 1. One-shot post-create persist failure; placeholder becomes non-empty.
+        // 2. disp_ok == false; post-drop probe returns Matched (NOT renamed yet!).
+        // 3. Rollback's next persist succeeds -> MUST record unconfirmed_post_drop=true!
+        // 4. Original renamed AFTER `ensure_placeholder_dir()` returns!
+        // 5. `AclGuard::finish()` MUST return Err and retain journal on disk!
+        // -------------------------------------------------------------------------
+        let target_a = workspace.join(".codex_r9_2_a");
+        let moved_a = workspace.join(".codex_r9_2_a_moved");
+        let profile_a = win32::AppContainerProfile::create_or_open(None).expect("profile A");
+        let mut guard_a =
+            win32::AclGuard::new_in_journal_dir(profile_a, &jdir_a).expect("guard A");
+        let jp_a = guard_a.journal_path().expect("jp_a").to_path_buf();
+
+        let one_shot_failed = Rc::new(RefCell::new(false));
+        let one_shot_failed_hook = Rc::clone(&one_shot_failed);
+        guard_a.set_on_persist_journal(Some(Box::new(move |entry| {
+            let Some(ph) = entry.created_placeholders.last() else {
+                return Ok(());
+            };
+            if ph.pending_create || *one_shot_failed_hook.borrow() {
+                return Ok(());
+            }
+            *one_shot_failed_hook.borrow_mut() = true;
+            std::fs::write(ph.path.join("marker.txt"), "R9_2_SURVIVING_ORIGINAL")
+                .expect("R9-2 A: make placeholder non-empty before one-shot persist fail");
+            Err("R9-2 one-shot post-create persist failure".to_string())
+        })));
+
+        let err_a = guard_a
+            .ensure_placeholder_dir(&target_a, std::slice::from_ref(&workspace))
+            .expect_err("R9-2 A: ensure_placeholder_dir must return Err on one-shot persist failure");
+        guard_a.set_on_persist_journal(None);
+        assert!(err_a.contains("R9-2 one-shot post-create persist failure"));
+        assert!(
+            target_a.exists(),
+            "R9-2 A: target_a still exists at original path when probe returned Matched"
+        );
+
+        let disk_after_ensure_a = win32::AclJournalEntry::from_json(
+            &std::fs::read_to_string(&jp_a).expect("read jp_a after ensure"),
+        )
+        .expect("parse jp_a after ensure");
+        assert_eq!(disk_after_ensure_a.created_placeholders.len(), 1);
+        assert!(
+            disk_after_ensure_a.created_placeholders[0].unconfirmed_post_drop,
+            "R9-2 A: rollback persist after Matched with disp_ok=false MUST persist unconfirmed_post_drop=true"
+        );
+
+        // Now rename `target_a` -> `moved_a` AFTER `ensure_placeholder_dir()` returned!
+        std::fs::rename(&target_a, &moved_a).expect("R9-2 A: rename after ensure_placeholder_dir");
+        assert!(!target_a.exists() && moved_a.join("marker.txt").exists());
+
+        let finish_err_a = guard_a.finish().expect_err(
+            "R9-2 A: AclGuard::finish() MUST return Err when post-probe renamed original survived!",
+        );
+        assert!(
+            finish_err_a.contains("unconfirmed delete-on-close handle drop")
+                && finish_err_a.contains("retaining journal ownership"),
+            "R9-2 A: unexpected finish_err_a: {finish_err_a}"
+        );
+        assert!(
+            jp_a.exists(),
+            "R9-2 A: ACL journal MUST remain on disk (NOT finalized by finish)"
+        );
+        assert!(moved_a.join("marker.txt").exists());
+        let _ = std::fs::remove_file(&jp_a);
+        let _ = std::fs::remove_dir_all(&moved_a);
+
+        // -------------------------------------------------------------------------
+        // Part B: Exact reviewer R9-2 scenario 2:
+        // Normal `ensure_placeholder_dir()` succeeds, placeholder becomes non-empty,
+        // `finish()` fails with ERROR_DIR_NOT_EMPTY (while still at `target_b`),
+        // original renamed AFTER `finish()`, dead-PID `--recover-acl-journal` MUST
+        // exit 1 and retain journal until `moved_b` is emptied & deleted!
+        // -------------------------------------------------------------------------
+        let target_b = workspace.join(".codex_r9_2_b");
+        let moved_b = workspace.join(".codex_r9_2_b_moved");
+        let profile_b = win32::AppContainerProfile::create_or_open(None).expect("profile B");
+        let mut guard_b =
+            win32::AclGuard::new_in_journal_dir(profile_b, &jdir_b).expect("guard B");
+        let jp_b = guard_b.journal_path().expect("jp_b").to_path_buf();
+        guard_b
+            .ensure_placeholder_dir(&target_b, std::slice::from_ref(&workspace))
+            .expect("ensure target_b");
+        std::fs::write(target_b.join("keep.txt"), "R9_2_FINISH_NONEMPTY")
+            .expect("make target_b non-empty before finish");
+
+        let _ = guard_b
+            .finish()
+            .expect_err("R9-2 B: finish must fail with ERROR_DIR_NOT_EMPTY");
+        assert!(jp_b.exists(), "R9-2 B: jp_b must be retained after failed finish");
+        let mut retained_b = win32::AclJournalEntry::from_json(
+            &std::fs::read_to_string(&jp_b).expect("read jp_b"),
+        )
+        .expect("parse jp_b");
+        assert_eq!(retained_b.created_placeholders.len(), 1);
+        assert!(
+            retained_b.created_placeholders[0].unconfirmed_post_drop,
+            "R9-2 B: failed finish with disp_ok=false MUST persist unconfirmed_post_drop=true even on Matched"
+        );
+
+        // Rename `target_b` -> `moved_b` AFTER `finish()` returned!
+        std::fs::rename(&target_b, &moved_b).expect("R9-2 B: rename after finish");
+        let dead_pid_b = spawn_dead_pid();
+        retained_b.pid = dead_pid_b;
+        retained_b.pid_creation_time = Some(1);
+        let dead_jf_b = jdir_b.join(format!("run-{dead_pid_b}-r9-2b.json"));
+        std::fs::remove_file(&jp_b).expect("remove live jp_b");
+        std::fs::write(&dead_jf_b, retained_b.to_json()).expect("write dead_jf_b");
+
+        let run_recover_r9_2 = |phase: &str| -> (Option<i32>, mini_json::Value, String, String) {
+            let out = Command::new(&exe)
+                .args([
+                    "--exact",
+                    "tests::win32_r9_2_disp_false_matched_sets_unconfirmed_and_blocks_post_probe_rename",
+                    "--nocapture",
+                ])
+                .env("CODEX_TEST_R9_2_RECOVER_CLI", "1")
+                .env("CODEX_WIN_SANDBOX_JOURNAL_DIR", &jdir_b)
+                .output()
+                .unwrap_or_else(|e| panic!("{phase}: spawn --recover-acl-journal failed: {e}"));
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            let json_line = stdout
+                .lines()
+                .find(|l| l.trim_start().starts_with('{'))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{phase}: expected JSON recovery report, status={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                        out.status.code()
+                    )
+                });
+            let parsed = mini_json::parse(json_line).unwrap_or_else(|e| {
+                panic!("{phase}: parse recovery JSON ({e}):\nstdout:\n{stdout}\nstderr:\n{stderr}")
+            });
+            (out.status.code(), parsed, stdout, stderr)
+        };
+
+        let (code_b1, parsed_b1, stdout_b1, stderr_b1) = run_recover_r9_2("R9-2 B1");
+        assert_eq!(
+            code_b1,
+            Some(1),
+            "R9-2 B1: --recover-acl-journal MUST exit 1 when post-finish renamed original survived\nstdout:\n{stdout_b1}\nstderr:\n{stderr_b1}"
+        );
+        assert_eq!(
+            parsed_b1.get("recovered").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R9-2 B1 recovered\nstdout:\n{stdout_b1}\nstderr:\n{stderr_b1}"
+        );
+        assert_eq!(
+            parsed_b1.get("skipped_alive").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R9-2 B1 skipped_alive\nstdout:\n{stdout_b1}\nstderr:\n{stderr_b1}"
+        );
+        assert!(
+            dead_jf_b.exists(),
+            "R9-2 B1: dead_jf_b MUST remain on disk\nstdout:\n{stdout_b1}\nstderr:\n{stderr_b1}"
+        );
+        assert!(moved_b.join("keep.txt").exists());
+
+        // Once operator empties and deletes `moved_b`, `--recover-acl-journal` proves via
+        // OpenFileById that the MFT record is destroyed and finalizes `dead_jf_b`!
+        std::fs::remove_file(moved_b.join("keep.txt")).expect("empty moved_b");
+        std::fs::remove_dir(&moved_b).expect("delete moved_b");
+        let (code_b2, parsed_b2, stdout_b2, stderr_b2) = run_recover_r9_2("R9-2 B2");
+        assert_eq!(
+            code_b2,
+            Some(0),
+            "R9-2 B2 must exit 0\nstdout:\n{stdout_b2}\nstderr:\n{stderr_b2}"
+        );
+        assert_eq!(
+            parsed_b2.get("recovered").and_then(mini_json::Value::as_u64),
+            Some(1),
+            "R9-2 B2 recovered\nstdout:\n{stdout_b2}\nstderr:\n{stderr_b2}"
+        );
+        assert_eq!(
+            parsed_b2.get("skipped_alive").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "R9-2 B2 skipped_alive\nstdout:\n{stdout_b2}\nstderr:\n{stderr_b2}"
+        );
+        assert!(
+            !dead_jf_b.exists(),
+            "R9-2 B2: journal must be finalized after moved_b deleted\nstdout:\n{stdout_b2}\nstderr:\n{stderr_b2}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_r9_3_malformed_json_safety_flags_and_contradictory_states_rejected() {
+        use std::process::Command;
+
+        if env::var_os("CODEX_TEST_R9_3_RECOVER_CLI").is_some() {
+            let cmd = parse_args(["--recover-acl-journal"]).expect("parse --recover-acl-journal");
+            let code = execute_cli_command(cmd);
+            std::process::exit(if code == ExitCode::SUCCESS { 0 } else { 1 });
+        }
+
+        let dir = make_test_dir("r9-3-malformed-json-flags");
+        let workspace = dir.join("ws");
+        let journal_dir = dir.join("journals");
+        std::fs::create_dir_all(&workspace).expect("create ws");
+        std::fs::create_dir_all(&journal_dir).expect("create journals");
+        let exe = env::current_exe().expect("current_exe");
+
+        let mut dead_child = Command::new("cmd.exe")
+            .args(["/d", "/c", "exit 0"])
+            .spawn()
+            .expect("spawn dead pid");
+        let dead_pid = dead_child.id();
+        let _ = dead_child.wait();
+
+        let target = workspace.join(".codex_r9_3");
+        let target_esc = json_escape(&target.to_string_lossy());
+        let stage_esc = json_escape(&workspace.join(".stage_r9_3").to_string_lossy());
+
+        let malformed_payloads: Vec<(&str, String)> = vec![
+            (
+                "unconfirmed_post_drop string 'true'",
+                format!(
+                    "{{\"pid\": {dead_pid}, \"sid\": \"S-1-15-2-1-2-3-4-5-6-93\", \"created_placeholders\": [\"{target_esc}\"], \"created_placeholder_identities\": [{{\"path\": \"{target_esc}\", \"volume_serial\": 1, \"file_index_high\": 0, \"file_index_low\": 2, \"creation_time_low\": 3, \"creation_time_high\": 4, \"unconfirmed_post_drop\": \"true\"}}]}}"
+                ),
+            ),
+            (
+                "pending_create integer 1",
+                format!(
+                    "{{\"pid\": {dead_pid}, \"sid\": \"S-1-15-2-1-2-3-4-5-6-93\", \"created_placeholders\": [\"{target_esc}\"], \"created_placeholder_identities\": [{{\"path\": \"{target_esc}\", \"pending_create\": 1}}]}}"
+                ),
+            ),
+            (
+                "pending_create null",
+                format!(
+                    "{{\"pid\": {dead_pid}, \"sid\": \"S-1-15-2-1-2-3-4-5-6-93\", \"created_placeholders\": [\"{target_esc}\"], \"created_placeholder_identities\": [{{\"path\": \"{target_esc}\", \"pending_create\": null}}]}}"
+                ),
+            ),
+            (
+                "created_by_us string 'false'",
+                format!(
+                    "{{\"pid\": {dead_pid}, \"sid\": \"S-1-15-2-1-2-3-4-5-6-93\", \"profile_name\": \"p\", \"created_by_us\": \"false\"}}"
+                ),
+            ),
+            (
+                "profile_name number",
+                format!(
+                    "{{\"pid\": {dead_pid}, \"sid\": \"S-1-15-2-1-2-3-4-5-6-93\", \"profile_name\": 123}}"
+                ),
+            ),
+            (
+                "was_protected string 'true'",
+                format!(
+                    "{{\"pid\": {dead_pid}, \"sid\": \"S-1-15-2-1-2-3-4-5-6-93\", \"protected_paths\": [{{\"path\": \"{target_esc}\", \"was_protected\": \"true\"}}]}}"
+                ),
+            ),
+            (
+                "restore_acl_hex number",
+                format!(
+                    "{{\"pid\": {dead_pid}, \"sid\": \"S-1-15-2-1-2-3-4-5-6-93\", \"protected_paths\": [{{\"path\": \"{target_esc}\", \"was_protected\": false, \"restore_acl_hex\": 99}}]}}"
+                ),
+            ),
+            (
+                "staging_path empty string",
+                format!(
+                    "{{\"pid\": {dead_pid}, \"sid\": \"S-1-15-2-1-2-3-4-5-6-93\", \"created_placeholder_identities\": [{{\"path\": \"{target_esc}\", \"staging_path\": \"\"}}]}}"
+                ),
+            ),
+            (
+                "staging_path boolean",
+                format!(
+                    "{{\"pid\": {dead_pid}, \"sid\": \"S-1-15-2-1-2-3-4-5-6-93\", \"created_placeholder_identities\": [{{\"path\": \"{target_esc}\", \"staging_path\": true}}]}}"
+                ),
+            ),
+            (
+                "created_placeholder_identities non-array",
+                format!(
+                    "{{\"pid\": {dead_pid}, \"sid\": \"S-1-15-2-1-2-3-4-5-6-93\", \"created_placeholders\": [\"{target_esc}\"], \"created_placeholder_identities\": {{}}}}"
+                ),
+            ),
+            (
+                "partial DirIdentity fields (3 of 5)",
+                format!(
+                    "{{\"pid\": {dead_pid}, \"sid\": \"S-1-15-2-1-2-3-4-5-6-93\", \"created_placeholder_identities\": [{{\"path\": \"{target_esc}\", \"volume_serial\": 1, \"file_index_high\": 0, \"file_index_low\": 2}}]}}"
+                ),
+            ),
+            (
+                "contradictory pending_create=true + DirIdentity",
+                format!(
+                    "{{\"pid\": {dead_pid}, \"sid\": \"S-1-15-2-1-2-3-4-5-6-93\", \"created_placeholder_identities\": [{{\"path\": \"{target_esc}\", \"pending_create\": true, \"volume_serial\": 1, \"file_index_high\": 0, \"file_index_low\": 2, \"creation_time_low\": 3, \"creation_time_high\": 4}}]}}"
+                ),
+            ),
+            (
+                "contradictory pending_create=true + staging_path",
+                format!(
+                    "{{\"pid\": {dead_pid}, \"sid\": \"S-1-15-2-1-2-3-4-5-6-93\", \"created_placeholder_identities\": [{{\"path\": \"{target_esc}\", \"pending_create\": true, \"staging_path\": \"{stage_esc}\"}}]}}"
+                ),
+            ),
+            (
+                "contradictory staging_path + unconfirmed_post_drop=true",
+                format!(
+                    "{{\"pid\": {dead_pid}, \"sid\": \"S-1-15-2-1-2-3-4-5-6-93\", \"created_placeholder_identities\": [{{\"path\": \"{target_esc}\", \"staging_path\": \"{stage_esc}\", \"unconfirmed_post_drop\": true}}]}}"
+                ),
+            ),
+            (
+                "identity object missing DirIdentity, staging_path, and pending_create",
+                format!(
+                    "{{\"pid\": {dead_pid}, \"sid\": \"S-1-15-2-1-2-3-4-5-6-93\", \"created_placeholder_identities\": [{{\"path\": \"{target_esc}\"}}]}}"
+                ),
+            ),
+            (
+                "pid_creation_time zero",
+                format!(
+                    "{{\"pid\": {dead_pid}, \"pid_creation_time\": 0, \"sid\": \"S-1-15-2-1-2-3-4-5-6-93\"}}"
+                ),
+            ),
+            (
+                "pid_creation_time string",
+                format!(
+                    "{{\"pid\": {dead_pid}, \"pid_creation_time\": \"12345\", \"sid\": \"S-1-15-2-1-2-3-4-5-6-93\"}}"
+                ),
+            ),
+            (
+                "pid_creation_time negative",
+                format!(
+                    "{{\"pid\": {dead_pid}, \"pid_creation_time\": -5, \"sid\": \"S-1-15-2-1-2-3-4-5-6-93\"}}"
+                ),
+            ),
+            (
+                "extended_file_id wrong length",
+                format!(
+                    "{{\"pid\": {dead_pid}, \"sid\": \"S-1-15-2-1-2-3-4-5-6-93\", \"created_placeholder_identities\": [{{\"path\": \"{target_esc}\", \"volume_serial\": 1, \"file_index_high\": 0, \"file_index_low\": 2, \"creation_time_low\": 3, \"creation_time_high\": 4, \"extended_file_id\": \"abcd\"}}]}}"
+                ),
+            ),
+            (
+                "extended_file_id non-hex 32 chars",
+                format!(
+                    "{{\"pid\": {dead_pid}, \"sid\": \"S-1-15-2-1-2-3-4-5-6-93\", \"created_placeholder_identities\": [{{\"path\": \"{target_esc}\", \"volume_serial\": 1, \"file_index_high\": 0, \"file_index_low\": 2, \"creation_time_low\": 3, \"creation_time_high\": 4, \"extended_file_id\": \"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\"}}]}}"
+                ),
+            ),
+            (
+                "extended_file_id wrong type",
+                format!(
+                    "{{\"pid\": {dead_pid}, \"sid\": \"S-1-15-2-1-2-3-4-5-6-93\", \"created_placeholder_identities\": [{{\"path\": \"{target_esc}\", \"volume_serial\": 1, \"file_index_high\": 0, \"file_index_low\": 2, \"creation_time_low\": 3, \"creation_time_high\": 4, \"extended_file_id\": 12345}}]}}"
+                ),
+            ),
+            (
+                "extended_file_id without 5 DirIdentity fields",
+                format!(
+                    "{{\"pid\": {dead_pid}, \"sid\": \"S-1-15-2-1-2-3-4-5-6-93\", \"created_placeholder_identities\": [{{\"path\": \"{target_esc}\", \"extended_file_id\": \"0123456789abcdef0123456789abcdef\"}}]}}"
+                ),
+            ),
+        ];
+
+        for (idx, (label, payload)) in malformed_payloads.iter().enumerate() {
+            let err = win32::AclJournalEntry::from_json(payload).expect_err(&format!(
+                "R9-3: AclJournalEntry::from_json MUST reject malformed case '{label}'"
+            ));
+            assert!(!err.is_empty(), "R9-3: error message must not be empty for '{label}'");
+
+            let jf = journal_dir.join(format!("run-{dead_pid}-bad-{idx}.json"));
+            std::fs::write(&jf, payload).expect("write malformed journal");
+            let out = Command::new(&exe)
+                .args([
+                    "--exact",
+                    "tests::win32_r9_3_malformed_json_safety_flags_and_contradictory_states_rejected",
+                    "--nocapture",
+                ])
+                .env("CODEX_TEST_R9_3_RECOVER_CLI", "1")
+                .env("CODEX_WIN_SANDBOX_JOURNAL_DIR", &journal_dir)
+                .output()
+                .expect("run --recover-acl-journal on malformed journal");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "R9-3: --recover-acl-journal MUST exit 1 on malformed case '{label}': {stdout}"
+            );
+            let json_line = stdout
+                .lines()
+                .find(|l| l.trim_start().starts_with('{'))
+                .expect("JSON line");
+            let parsed = mini_json::parse(json_line).expect("parse R9-3 recovery JSON");
+            assert_eq!(parsed.get("recovered").and_then(mini_json::Value::as_u64), Some(0));
+            assert!(
+                !parsed
+                    .get("errors")
+                    .and_then(mini_json::Value::as_array)
+                    .expect("errors")
+                    .is_empty()
+            );
+            assert!(
+                jf.exists(),
+                "R9-3: malformed journal '{label}' MUST remain retained on disk"
+            );
+            std::fs::remove_file(&jf).expect("clean up malformed journal");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_isolated_localappdata_and_temp_read_only_redirection_works() {
+        use std::process::Command;
+
+        if env::var_os("CODEX_TEST_ISOLATED_ENV_CHILD").is_some() {
+            let workspace = make_test_dir("iso-lad-ro-ws");
+            let existing = workspace.join("readme.txt");
+            let attempted = workspace.join("blocked.txt");
+            std::fs::write(&existing, "hello-isolated-localappdata")
+                .expect("write readme.txt in isolated child");
+
+            let read_cfg = RunConfig::minimal(
+                workspace.clone(),
+                SandboxMode::ReadOnly,
+                "cmd.exe",
+                vec![
+                    "/d".into(),
+                    "/s".into(),
+                    "/c".into(),
+                    format!(
+                        "type \"{}\" > \"%TEMP%\\ro_read_check.txt\" && type \"%TEMP%\\ro_read_check.txt\" > \"%TEMP%\\ro_read_check_verify.txt\"",
+                        existing.display()
+                    ),
+                ],
+            );
+            let read_exit = win32::run_sandboxed(&read_cfg)
+                .expect("read-only sandbox with redirected LOCALAPPDATA/TEMP must execute");
+            assert_eq!(
+                read_exit, 0,
+                "type readme.txt > \"%TEMP%\\ro_read_check.txt\" MUST exit 0 even when parent LOCALAPPDATA/TEMP/TMP/HOME are redirected"
+            );
+
+            let write_cfg = RunConfig::minimal(
+                workspace.clone(),
+                SandboxMode::ReadOnly,
+                "cmd.exe",
+                vec![
+                    "/d".into(),
+                    "/s".into(),
+                    "/c".into(),
+                    format!("echo blocked > \"{}\"", attempted.display()),
+                ],
+            );
+            let write_exit = win32::run_sandboxed(&write_cfg).expect("blocked write must run");
+            assert_ne!(write_exit, 0, "write in read-only workspace must still fail");
+            assert!(!attempted.exists());
+
+            let _ = std::fs::remove_dir_all(&workspace);
+            return;
+        }
+
+        let iso_root = make_test_dir("isolated-env-root");
+        let iso_temp = iso_root.join("temp");
+        let iso_home = iso_root.join("home");
+        let iso_localappdata = iso_root.join("localappdata");
+        let iso_journals = iso_root.join("journals");
+        std::fs::create_dir_all(&iso_temp).expect("create iso_temp");
+        std::fs::create_dir_all(&iso_home).expect("create iso_home");
+        std::fs::create_dir_all(&iso_localappdata).expect("create iso_localappdata");
+        std::fs::create_dir_all(&iso_journals).expect("create iso_journals");
+
+        let exe = env::current_exe().expect("current_exe");
+        let out = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::win32_isolated_localappdata_and_temp_read_only_redirection_works",
+                "--nocapture",
+            ])
+            .env("CODEX_TEST_ISOLATED_ENV_CHILD", "1")
+            .env("TEMP", &iso_temp)
+            .env("TMP", &iso_temp)
+            .env("HOME", &iso_home)
+            .env("USERPROFILE", &iso_home)
+            .env("LOCALAPPDATA", &iso_localappdata)
+            .env("CODEX_WIN_SANDBOX_JOURNAL_DIR", &iso_journals)
+            .output()
+            .expect("spawn isolated LOCALAPPDATA/TEMP child test");
+        assert!(
+            out.status.success(),
+            "isolated LOCALAPPDATA/TEMP child test failed: status={:?}\nstdout:\n{}\nstderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let _ = std::fs::remove_dir_all(&iso_root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_r10_1_file_id_verification_rejects_ambiguous_errors_and_non_ntfs_volumes() {
+        use std::path::Path;
+
+        // 1. Verify exact ABI layout of 128-bit `FileIdDescriptor` (24 bytes, 8-byte aligned)
+        //    and live NTFS `extended_file_id` query + journal JSON round-trip.
+        assert_eq!(std::mem::size_of::<win32::FileIdDescriptor>(), 24);
+        assert_eq!(std::mem::align_of::<win32::FileIdDescriptor>(), 8);
+
+        let dir = make_test_dir("r10-1-fileid-verification");
+        let live_dir = dir.join("live_ntfs_dir");
+        let moved_dir = dir.join("moved_ntfs_dir");
+        std::fs::create_dir(&live_dir).expect("create live_ntfs_dir");
+
+        let live_id = win32::query_dir_identity(&live_dir).expect("query_dir_identity on NTFS");
+        let live_ext = live_id
+            .extended_file_id
+            .expect("NTFS GetFileInformationByHandleEx(FileIdInfo) must populate extended_file_id");
+        assert!(
+            live_ext.iter().any(|&b| b != 0),
+            "NTFS extended_file_id must be non-zero"
+        );
+
+        let rt_entry = win32::AclJournalEntry {
+            pid: 4242,
+            pid_creation_time: Some(133_500_000_000_123_456),
+            sid: "S-1-15-2-1-2-3-4-5-6-101".to_string(),
+            profile_name: String::new(),
+            created_by_us: false,
+            granted_roots: vec![],
+            protected_paths: vec![],
+            created_placeholders: vec![win32::JournalPlaceholder {
+                path: live_dir.clone(),
+                staging_path: None,
+                identity: Some(live_id),
+                pending_create: false,
+                unconfirmed_post_drop: false,
+            }],
+        };
+        let rt_parsed =
+            win32::AclJournalEntry::from_json(&rt_entry.to_json()).expect("round-trip R10-1 JSON");
+        assert_eq!(rt_parsed.pid_creation_time, Some(133_500_000_000_123_456));
+        assert_eq!(
+            rt_parsed.created_placeholders[0].identity,
+            Some(live_id),
+            "DirIdentity including 128-bit extended_file_id must round-trip losslessly"
+        );
+
+        // Live NTFS OpenFileById check: Alive across rename, Destroyed once deleted.
+        std::fs::rename(&live_dir, &moved_dir).expect("rename live_dir -> moved_dir");
+        match win32::lookup_object_by_file_id(&live_dir, &live_id, win32::FILE_READ_ATTRIBUTES)
+            .expect("live NTFS lookup on moved dir must succeed")
+        {
+            win32::FileIdLookup::Alive(_h) => {}
+            win32::FileIdLookup::Destroyed => {
+                panic!("live NTFS lookup must find moved directory as Alive")
+            }
+        }
+        std::fs::remove_dir(&moved_dir).expect("delete moved_dir");
+        match win32::lookup_object_by_file_id(&live_dir, &live_id, win32::FILE_READ_ATTRIBUTES)
+            .expect("live NTFS lookup on deleted dir must succeed")
+        {
+            win32::FileIdLookup::Destroyed => {}
+            win32::FileIdLookup::Alive(_) => {
+                panic!("live NTFS lookup must classify deleted directory as Destroyed")
+            }
+        }
+
+        // 2. Deterministic fault-injected verification via `FileIdLookupOps` mock.
+        struct MockOps {
+            hint_id: win32::DirIdentity,
+            vol_info: win32::VolumeFsInfo,
+            self_probe_result: Result<u8, u32>,
+            self_probe_identity: Result<Option<win32::DirIdentity>, String>,
+            target_result: Result<u8, u32>,
+            target_identity: Result<Option<win32::DirIdentity>, String>,
+            observed_queries: Vec<win32::FileIdQuery>,
+        }
+
+        impl win32::FileIdLookupOps for MockOps {
+            type Handle = u8;
+
+            fn open_volume_hint(
+                &mut self,
+                _target_path: &Path,
+                _expected: &win32::DirIdentity,
+            ) -> Result<(u8, PathBuf, win32::DirIdentity), String> {
+                Ok((0, PathBuf::from(r"C:\mock_ws"), self.hint_id))
+            }
+
+            fn query_volume_fs_info(
+                &mut self,
+                _hint: &u8,
+            ) -> std::io::Result<win32::VolumeFsInfo> {
+                Ok(self.vol_info.clone())
+            }
+
+            fn open_by_id(
+                &mut self,
+                _hint: &u8,
+                query: win32::FileIdQuery,
+                _desired_access: u32,
+            ) -> Result<u8, u32> {
+                self.observed_queries.push(query);
+                if self.observed_queries.len() == 1 {
+                    self.self_probe_result
+                } else {
+                    self.target_result
+                }
+            }
+
+            fn inspect_handle(
+                &mut self,
+                handle: &u8,
+                _path_for_diag: &Path,
+                _allow_reparse_dir_fallback: bool,
+            ) -> Result<Option<win32::DirIdentity>, String> {
+                if *handle == 1 {
+                    self.self_probe_identity.clone()
+                } else {
+                    self.target_identity.clone()
+                }
+            }
+        }
+
+        let hint_ext = [
+            0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
+            0x07, 0x08,
+        ];
+        let target_ext = [
+            0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00,
+            0xfe, 0xed,
+        ];
+        let hint_id = win32::DirIdentity {
+            volume_serial: 0x1234_5678,
+            file_index_high: 0x0001,
+            file_index_low: 0x0002,
+            creation_time_low: 100,
+            creation_time_high: 200,
+            extended_file_id: Some(hint_ext),
+        };
+        let target_id = win32::DirIdentity {
+            volume_serial: 0x1234_5678,
+            file_index_high: 0x0003,
+            file_index_low: 0x0004,
+            creation_time_low: 300,
+            creation_time_high: 400,
+            extended_file_id: Some(target_ext),
+        };
+        let target_id_legacy64 = win32::DirIdentity {
+            extended_file_id: None,
+            ..target_id
+        };
+        let mock_path = Path::new(r"C:\mock_ws\.codex");
+
+        let make_ops = |fs_name: &str,
+                        fs_flags: u32,
+                        self_probe_result: Result<u8, u32>,
+                        target_result: Result<u8, u32>|
+         -> MockOps {
+            MockOps {
+                hint_id,
+                vol_info: win32::VolumeFsInfo {
+                    fs_name: fs_name.to_string(),
+                    fs_flags,
+                },
+                self_probe_result,
+                self_probe_identity: Ok(Some(hint_id)),
+                target_result,
+                target_identity: Ok(Some(target_id)),
+                observed_queries: Vec::new(),
+            }
+        };
+
+        // Case A: Forced ERROR_INVALID_PARAMETER (87) when self-probe ALSO fails with 87 -> MUST Err!
+        let mut ops = make_ops(
+            "NTFS",
+            win32::FILE_SUPPORTS_OPEN_BY_FILE_ID,
+            Err(win32::ERROR_INVALID_PARAMETER),
+            Err(win32::ERROR_INVALID_PARAMETER),
+        );
+        let err = win32::lookup_object_by_file_id_with_ops(
+            mock_path,
+            &target_id,
+            win32::FILE_READ_ATTRIBUTES,
+            &mut ops,
+        )
+        .expect_err("R10-1: failed self-probe with ERROR_INVALID_PARAMETER MUST fail closed");
+        assert!(
+            err.contains("self-probe"),
+            "expected self-probe diagnostic, got: {err}"
+        );
+        assert_eq!(
+            ops.observed_queries.len(),
+            1,
+            "must stop immediately after self-probe failure without probing target"
+        );
+
+        // Case B: Forced ERROR_INVALID_PARAMETER (87) on simulated ReFS / FAT32 / exFAT -> MUST Err!
+        for fs_name in ["ReFS", "FAT32", "exFAT"] {
+            let mut ops = make_ops(
+                fs_name,
+                win32::FILE_SUPPORTS_OPEN_BY_FILE_ID,
+                Ok(1),
+                Err(win32::ERROR_INVALID_PARAMETER),
+            );
+            let err = win32::lookup_object_by_file_id_with_ops(
+                mock_path,
+                &target_id,
+                win32::FILE_READ_ATTRIBUTES,
+                &mut ops,
+            )
+            .err()
+            .unwrap_or_else(|| {
+                panic!("R10-1: ERROR_INVALID_PARAMETER on '{fs_name}' MUST NOT be treated as Destroyed")
+            });
+            assert!(!err.is_empty());
+        }
+
+        // Case C: Missing FILE_SUPPORTS_OPEN_BY_FILE_ID capability flag -> MUST Err!
+        let mut ops = make_ops(
+            "NTFS",
+            0,
+            Ok(1),
+            Err(win32::ERROR_FILE_NOT_FOUND),
+        );
+        let err = win32::lookup_object_by_file_id_with_ops(
+            mock_path,
+            &target_id,
+            win32::FILE_READ_ATTRIBUTES,
+            &mut ops,
+        )
+        .expect_err("R10-1: missing FILE_SUPPORTS_OPEN_BY_FILE_ID MUST fail closed");
+        assert!(
+            err.contains("FILE_SUPPORTS_OPEN_BY_FILE_ID"),
+            "expected capability flag diagnostic, got: {err}"
+        );
+
+        // Case D: Non-definitive errors on verified NTFS (ACCESS_DENIED, NOT_SUPPORTED,
+        //         INVALID_FUNCTION, GEN_FAILURE) -> ALL MUST Err!
+        for code in [
+            win32::ERROR_ACCESS_DENIED,
+            win32::ERROR_NOT_SUPPORTED,
+            win32::ERROR_INVALID_FUNCTION,
+            win32::ERROR_GEN_FAILURE,
+        ] {
+            let mut ops = make_ops("NTFS", win32::FILE_SUPPORTS_OPEN_BY_FILE_ID, Ok(1), Err(code));
+            assert!(
+                win32::lookup_object_by_file_id_with_ops(
+                    mock_path,
+                    &target_id,
+                    win32::FILE_READ_ATTRIBUTES,
+                    &mut ops,
+                )
+                .is_err(),
+                "R10-1: non-definitive Win32 error {code} on NTFS MUST fail closed"
+            );
+        }
+
+        // Case E: All-zero 64-bit and all-zero 128-bit FileId -> MUST Err!
+        let zero_64 = win32::DirIdentity {
+            file_index_high: 0,
+            file_index_low: 0,
+            extended_file_id: None,
+            ..target_id
+        };
+        let mut ops = make_ops(
+            "NTFS",
+            win32::FILE_SUPPORTS_OPEN_BY_FILE_ID,
+            Ok(1),
+            Err(win32::ERROR_INVALID_PARAMETER),
+        );
+        let err_z64 = win32::lookup_object_by_file_id_with_ops(
+            mock_path,
+            &zero_64,
+            win32::FILE_READ_ATTRIBUTES,
+            &mut ops,
+        )
+        .expect_err("R10-1: all-zero 64-bit FileId MUST fail closed");
+        assert!(err_z64.contains("all-zero"), "got: {err_z64}");
+
+        let zero_128 = win32::DirIdentity {
+            extended_file_id: Some([0u8; 16]),
+            ..target_id
+        };
+        let mut ops = make_ops(
+            "NTFS",
+            win32::FILE_SUPPORTS_OPEN_BY_FILE_ID,
+            Ok(1),
+            Err(win32::ERROR_INVALID_PARAMETER),
+        );
+        let err_z128 = win32::lookup_object_by_file_id_with_ops(
+            mock_path,
+            &zero_128,
+            win32::FILE_READ_ATTRIBUTES,
+            &mut ops,
+        )
+        .expect_err("R10-1: all-zero 128-bit ExtendedFileId MUST fail closed");
+        assert!(err_z128.contains("all-zero"), "got: {err_z128}");
+
+        // Case F: ReFS rejects legacy 64-bit-only identity, accepts 128-bit + ERROR_FILE_NOT_FOUND
+        //         when live self-probe passes, and still rejects 128-bit + ERROR_INVALID_PARAMETER!
+        let mut ops_refs_64 = make_ops(
+            "ReFS",
+            win32::FILE_SUPPORTS_OPEN_BY_FILE_ID,
+            Ok(1),
+            Err(win32::ERROR_FILE_NOT_FOUND),
+        );
+        assert!(
+            win32::lookup_object_by_file_id_with_ops(
+                mock_path,
+                &target_id_legacy64,
+                win32::FILE_READ_ATTRIBUTES,
+                &mut ops_refs_64,
+            )
+            .is_err(),
+            "R10-1: ReFS with 64-bit-only DirIdentity MUST fail closed"
+        );
+        let mut ops_refs_128 = make_ops(
+            "ReFS",
+            win32::FILE_SUPPORTS_OPEN_BY_FILE_ID,
+            Ok(1),
+            Err(win32::ERROR_FILE_NOT_FOUND),
+        );
+        assert!(
+            matches!(
+                win32::lookup_object_by_file_id_with_ops(
+                    mock_path,
+                    &target_id,
+                    win32::FILE_READ_ATTRIBUTES,
+                    &mut ops_refs_128,
+                ),
+                Ok(win32::FileIdLookup::Destroyed)
+            ),
+            "R10-1: ReFS with 128-bit ExtendedFileId + passing self-probe + ERROR_FILE_NOT_FOUND must return Destroyed"
+        );
+
+        // Case G: Verified NTFS with passing live self-probe + ERROR_INVALID_PARAMETER (87) ->
+        //         Ok(Destroyed) for BOTH 128-bit ExtendedFileId and legacy 64-bit FileId!
+        for (label, id_case, expected_query) in [
+            (
+                "128-bit ExtendedFileId",
+                &target_id,
+                win32::FileIdQuery::Extended(target_ext),
+            ),
+            (
+                "legacy 64-bit FileId",
+                &target_id_legacy64,
+                win32::FileIdQuery::FileId64(target_id_legacy64.file_id_u64()),
+            ),
+        ] {
+            let mut ops = make_ops(
+                "NTFS",
+                win32::FILE_SUPPORTS_OPEN_BY_FILE_ID,
+                Ok(1),
+                Err(win32::ERROR_INVALID_PARAMETER),
+            );
+            let res = win32::lookup_object_by_file_id_with_ops(
+                mock_path,
+                id_case,
+                win32::FILE_READ_ATTRIBUTES,
+                &mut ops,
+            );
+            assert!(
+                matches!(res, Ok(win32::FileIdLookup::Destroyed)),
+                "R10-1 ({label}): verified NTFS with passing self-probe + 87 must return Destroyed, got: {res:?}"
+            );
+            assert_eq!(ops.observed_queries.len(), 2);
+            assert_eq!(ops.observed_queries[1], expected_query);
+        }
+
+        // Case H: Wire failed self-probe (ERROR_INVALID_PARAMETER) into recovery on a REAL moved
+        //         non-empty directory -> MUST fail closed and retain journal on disk!
+        let ws = dir.join("ws");
+        let jdir = dir.join("journals");
+        std::fs::create_dir_all(&ws).expect("create ws");
+        std::fs::create_dir_all(&jdir).expect("create jdir");
+        let orig = ws.join(".codex_r10_1");
+        let moved_survivor = ws.join(".codex_r10_1_moved");
+        std::fs::create_dir(&orig).expect("create orig");
+        std::fs::write(orig.join("keep.txt"), "SURVIVE").expect("write keep.txt");
+        let orig_id = win32::query_dir_identity(&orig).expect("query orig_id");
+        std::fs::rename(&orig, &moved_survivor).expect("rename orig -> moved_survivor");
+
+        let jf = jdir.join("run-999999-r10-1.json");
+        let entry = win32::AclJournalEntry {
+            pid: std::process::id(),
+            pid_creation_time: Some(1),
+            sid: "S-1-15-2-1-2-3-4-5-6-101".to_string(),
+            profile_name: String::new(),
+            created_by_us: false,
+            granted_roots: vec![],
+            protected_paths: vec![],
+            created_placeholders: vec![win32::JournalPlaceholder {
+                path: orig.clone(),
+                staging_path: None,
+                identity: Some(orig_id),
+                pending_create: false,
+                unconfirmed_post_drop: false,
+            }],
+        };
+        std::fs::write(&jf, entry.to_json()).expect("write R10-1 journal");
+
+        let report = win32::recover_acl_journals_in_dir_with_lookup(
+            &jdir,
+            5_000,
+            false,
+            |_| Ok(()),
+            |p, id, access| {
+                let mut failing_ops = make_ops(
+                    "NTFS",
+                    win32::FILE_SUPPORTS_OPEN_BY_FILE_ID,
+                    Err(win32::ERROR_INVALID_PARAMETER),
+                    Err(win32::ERROR_INVALID_PARAMETER),
+                );
+                failing_ops.hint_id.volume_serial = id.volume_serial;
+                win32::lookup_object_by_file_id_with_ops(p, id, access, &mut failing_ops)
+                    .map(|_| win32::FileIdLookup::Destroyed)
+            },
+        );
+        assert_eq!(report.recovered, 0, "R10-1: must NOT finalize journal on failed self-probe");
+        assert_eq!(report.skipped_alive, 0);
+        assert!(
+            !report.errors.is_empty(),
+            "R10-1: must report self-probe error"
+        );
+        assert!(
+            jf.exists(),
+            "R10-1: journal MUST remain retained on disk when OpenFileById self-probe fails"
+        );
+        assert!(
+            moved_survivor.join("keep.txt").exists(),
+            "R10-1: moved survivor must remain intact"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_r10_2_moved_survivor_restores_dacl_by_file_id_and_preserves_replacement_acl() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+        use std::time::Duration;
+
+        if let Some(mode) = env::var_os("CODEX_TEST_R10_2_CHILD_MODE") {
+            let mode = mode.to_string_lossy().into_owned();
+            if mode == "recover" {
+                let cmd =
+                    parse_args(["--recover-acl-journal"]).expect("parse --recover-acl-journal");
+                let code = execute_cli_command(cmd);
+                std::process::exit(if code == ExitCode::SUCCESS { 0 } else { 1 });
+            } else if mode == "setup_and_hard_kill" {
+                let ws = PathBuf::from(env::var("CODEX_TEST_R10_2_WS").expect("ws"));
+                let prot_target =
+                    PathBuf::from(env::var("CODEX_TEST_R10_2_PROT").expect("prot"));
+                let grant_target =
+                    PathBuf::from(env::var("CODEX_TEST_R10_2_GRANT").expect("grant"));
+                let journal_dir =
+                    PathBuf::from(env::var("CODEX_WIN_SANDBOX_JOURNAL_DIR").expect("jdir"));
+
+                let profile =
+                    win32::AppContainerProfile::create_or_open(None).expect("R10-2 profile");
+                let mut guard = win32::AclGuard::new_in_journal_dir(profile, &journal_dir)
+                    .expect("R10-2 guard");
+                guard.grant_rw(&ws).expect("R10-2 grant_rw(ws)");
+                guard
+                    .ensure_placeholder_dir(&prot_target, std::slice::from_ref(&ws))
+                    .expect("R10-2 ensure prot_target");
+                guard
+                    .deny_write_delete(&prot_target)
+                    .expect("R10-2 deny_write_delete(prot_target)");
+                guard
+                    .ensure_placeholder_dir(&grant_target, std::slice::from_ref(&ws))
+                    .expect("R10-2 ensure grant_target");
+                guard
+                    .grant_rw(&grant_target)
+                    .expect("R10-2 grant_rw(grant_target)");
+
+                std::fs::write(prot_target.join("prot_marker.txt"), "MOVED_PROT_PAYLOAD")
+                    .expect("write prot marker");
+                std::fs::write(grant_target.join("grant_marker.txt"), "MOVED_GRANT_PAYLOAD")
+                    .expect("write grant marker");
+
+                println!("R10_2_READY");
+                let _ = std::io::stdout().flush();
+                loop {
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+            }
+        }
+
+        let normalize_icacls = |raw: &str, path: &std::path::Path| -> String {
+            let prefix = path.to_string_lossy().to_ascii_lowercase();
+            raw.lines()
+                .map(|line| {
+                    let trimmed = line.trim();
+                    let lower = trimmed.to_ascii_lowercase();
+                    if lower.starts_with(&prefix) {
+                        format!("<DIR>{}", &trimmed[prefix.len()..])
+                    } else {
+                        trimmed.to_string()
+                    }
+                })
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let dir = make_test_dir("r10-2-moved-dacl-fileid");
+        let exe = env::current_exe().expect("current_exe");
+
+        let spawn_and_hard_kill = |ws: &std::path::Path,
+                                   prot: &std::path::Path,
+                                   grant: &std::path::Path,
+                                   jdir: &std::path::Path,
+                                   label: &str| {
+            let mut child = Command::new(&exe)
+                .args([
+                    "--exact",
+                    "tests::win32_r10_2_moved_survivor_restores_dacl_by_file_id_and_preserves_replacement_acl",
+                    "--nocapture",
+                ])
+                .env("CODEX_TEST_R10_2_CHILD_MODE", "setup_and_hard_kill")
+                .env("CODEX_TEST_R10_2_WS", ws)
+                .env("CODEX_TEST_R10_2_PROT", prot)
+                .env("CODEX_TEST_R10_2_GRANT", grant)
+                .env("CODEX_WIN_SANDBOX_JOURNAL_DIR", jdir)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn R10-2 setup child");
+            {
+                let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let n = reader.read_line(&mut line).expect("read R10_2_READY");
+                    assert!(n > 0, "{label}: child exited before R10_2_READY");
+                    if line.trim() == "R10_2_READY" {
+                        break;
+                    }
+                }
+            }
+            child.kill().expect("TerminateProcess R10-2 setup child");
+            let _ = child.wait();
+        };
+
+        let find_single_journal = |jdir: &std::path::Path| -> PathBuf {
+            let mut files: Vec<PathBuf> = std::fs::read_dir(jdir)
+                .expect("read jdir")
+                .filter_map(|e| e.ok().map(|it| it.path()))
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+                .collect();
+            assert_eq!(files.len(), 1, "expected 1 journal in '{}': {files:?}", jdir.display());
+            files.remove(0)
+        };
+
+        let disable_inheritance = |p: &std::path::Path| {
+            let out = Command::new("icacls")
+                .args([p.to_string_lossy().as_ref(), "/inheritance:d"])
+                .output()
+                .expect("icacls /inheritance:d");
+            assert!(
+                out.status.success(),
+                "icacls /inheritance:d failed for '{}': {}",
+                p.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // -------------------------------------------------------------------------
+        // Part 1: Production `--recover-acl-journal` CLI restores DACLs directly on
+        // moved protected AND granted placeholders via OpenFileById while leaving
+        // replacement directories' custom ACLs byte-identical!
+        // -------------------------------------------------------------------------
+        let ws1 = dir.join("ws1");
+        let jdir1 = dir.join("j1");
+        let ref_clean1 = ws1.join("ref_clean");
+        std::fs::create_dir_all(&ref_clean1).expect("create ws1/ref_clean");
+        std::fs::create_dir_all(&jdir1).expect("create jdir1");
+
+        let before_ws1 = capture_icacls(&ws1);
+        let before_ref1 = normalize_icacls(&capture_icacls(&ref_clean1), &ref_clean1);
+
+        let prot1 = ws1.join(".codex_prot");
+        let grant1 = ws1.join(".codex_grant");
+        let moved_prot1 = ws1.join(".codex_prot_moved");
+        let moved_grant1 = ws1.join(".codex_grant_moved");
+
+        spawn_and_hard_kill(&ws1, &prot1, &grant1, &jdir1, "R10-2 Part 1");
+
+        let jf1 = find_single_journal(&jdir1);
+        let entry1 = win32::AclJournalEntry::from_json(
+            &std::fs::read_to_string(&jf1).expect("read jf1"),
+        )
+        .expect("parse jf1");
+        let sid1 = entry1.sid.clone();
+        assert!(
+            capture_icacls(&ws1).contains(&sid1),
+            "precondition: ws1 must have AppContainer SID before recovery"
+        );
+        assert!(
+            capture_icacls(&prot1).contains(&sid1),
+            "precondition: prot1 must have AppContainer SID before rename"
+        );
+        assert!(
+            capture_icacls(&grant1).contains(&sid1),
+            "precondition: grant1 must have AppContainer SID before rename"
+        );
+
+        std::fs::rename(&prot1, &moved_prot1).expect("rename prot1 -> moved_prot1");
+        std::fs::rename(&grant1, &moved_grant1).expect("rename grant1 -> moved_grant1");
+        std::fs::create_dir(&prot1).expect("create replacement prot1");
+        std::fs::create_dir(&grant1).expect("create replacement grant1");
+        disable_inheritance(&prot1);
+        disable_inheritance(&grant1);
+        let repl_prot1_before = capture_icacls(&prot1);
+        let repl_grant1_before = capture_icacls(&grant1);
+
+        let run_recover_cli =
+            |jdir: &std::path::Path, phase: &str| -> (Option<i32>, mini_json::Value, String, String) {
+                let out = Command::new(&exe)
+                    .args([
+                        "--exact",
+                        "tests::win32_r10_2_moved_survivor_restores_dacl_by_file_id_and_preserves_replacement_acl",
+                        "--nocapture",
+                    ])
+                    .env("CODEX_TEST_R10_2_CHILD_MODE", "recover")
+                    .env("CODEX_WIN_SANDBOX_JOURNAL_DIR", jdir)
+                    .output()
+                    .expect("spawn R10-2 recovery CLI");
+                let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+                let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+                let json_line = stdout
+                    .lines()
+                    .find(|l| l.trim_start().starts_with('{'))
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{phase}: expected JSON recovery report, status={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                            out.status.code()
+                        )
+                    });
+                let parsed = mini_json::parse(json_line).unwrap_or_else(|e| {
+                    panic!("{phase}: parse JSON ({e})\nstdout:\n{stdout}\nstderr:\n{stderr}")
+                });
+                (out.status.code(), parsed, stdout, stderr)
+            };
+
+        let (code1, json1, out1, err1) = run_recover_cli(&jdir1, "R10-2 Part 1 first");
+        assert_eq!(
+            code1,
+            Some(1),
+            "R10-2 Part 1: recovery must exit 1 while moved placeholders survive\nstdout:\n{out1}\nstderr:\n{err1}"
+        );
+        assert_eq!(
+            json1.get("recovered").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "stdout:\n{out1}\nstderr:\n{err1}"
+        );
+        assert_eq!(
+            json1.get("skipped_alive").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "stdout:\n{out1}\nstderr:\n{err1}"
+        );
+        assert!(
+            out1.contains("verified by NTFS FileId"),
+            "R10-2 Part 1: expected FileId survivor diagnostic\nstdout:\n{out1}\nstderr:\n{err1}"
+        );
+
+        // Verify DACLs on ws1, moved_prot1, AND moved_grant1 were cleanly restored!
+        assert_eq!(
+            capture_icacls(&ws1),
+            before_ws1,
+            "R10-2 Part 1: ws1 DACL must match pre-sandbox state"
+        );
+        let after_moved_prot1 = capture_icacls(&moved_prot1);
+        assert!(
+            !after_moved_prot1.contains(&sid1),
+            "R10-2 Part 1: moved protected survivor MUST NOT retain AppContainer SID:\n{after_moved_prot1}"
+        );
+        assert_eq!(
+            normalize_icacls(&after_moved_prot1, &moved_prot1),
+            before_ref1,
+            "R10-2 Part 1: moved protected survivor must have exact original inherited DACL restored"
+        );
+        let after_moved_grant1 = capture_icacls(&moved_grant1);
+        assert!(
+            !after_moved_grant1.contains(&sid1),
+            "R10-2 Part 1: moved granted survivor MUST NOT retain AppContainer SID:\n{after_moved_grant1}"
+        );
+        assert_eq!(
+            normalize_icacls(&after_moved_grant1, &moved_grant1),
+            before_ref1,
+            "R10-2 Part 1: moved granted survivor must have clean inherited DACL restored"
+        );
+
+        // Verify replacement directories kept their custom protected ACLs byte-identical!
+        assert_eq!(
+            capture_icacls(&prot1),
+            repl_prot1_before,
+            "R10-2 Part 1: replacement directory at prot1 MUST NOT have its ACL modified"
+        );
+        assert_eq!(
+            capture_icacls(&grant1),
+            repl_grant1_before,
+            "R10-2 Part 1: replacement directory at grant1 MUST NOT have its ACL modified"
+        );
+
+        // Journal retained for moved placeholders, while completed DACL entries were cleared.
+        assert!(jf1.exists(), "R10-2 Part 1: journal must remain while moved survivors exist");
+        let retained1 = win32::AclJournalEntry::from_json(
+            &std::fs::read_to_string(&jf1).expect("read retained jf1"),
+        )
+        .expect("parse retained jf1");
+        assert!(retained1.protected_paths.is_empty());
+        assert!(retained1.granted_roots.is_empty());
+        assert_eq!(retained1.created_placeholders.len(), 2);
+
+        // Clean up moved survivors -> second recovery exits 0 and finalizes journal while
+        // replacement directories STILL keep their custom ACLs untouched!
+        std::fs::remove_dir_all(&moved_prot1).expect("remove moved_prot1");
+        std::fs::remove_dir_all(&moved_grant1).expect("remove moved_grant1");
+        let (code1_fin, json1_fin, out1_fin, err1_fin) =
+            run_recover_cli(&jdir1, "R10-2 Part 1 finalize");
+        assert_eq!(
+            code1_fin,
+            Some(0),
+            "R10-2 Part 1 finalize must exit 0\nstdout:\n{out1_fin}\nstderr:\n{err1_fin}"
+        );
+        assert_eq!(
+            json1_fin.get("recovered").and_then(mini_json::Value::as_u64),
+            Some(1),
+            "stdout:\n{out1_fin}\nstderr:\n{err1_fin}"
+        );
+        assert_eq!(
+            json1_fin.get("skipped_alive").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "stdout:\n{out1_fin}\nstderr:\n{err1_fin}"
+        );
+        assert!(!jf1.exists(), "R10-2 Part 1: journal must be finalized");
+        assert_eq!(capture_icacls(&prot1), repl_prot1_before);
+        assert_eq!(capture_icacls(&grant1), repl_grant1_before);
+
+        // -------------------------------------------------------------------------
+        // Part 2: Fault-injected DACL restore failure on moved survivor MUST retain
+        // `protected_paths` (with exact `restore_acl_hex`) and `granted_roots`
+        // snapshots in the rewritten journal so subsequent recovery succeeds!
+        // -------------------------------------------------------------------------
+        let ws2 = dir.join("ws2");
+        let jdir2 = dir.join("j2");
+        let ref_clean2 = ws2.join("ref_clean");
+        std::fs::create_dir_all(&ref_clean2).expect("create ws2/ref_clean");
+        std::fs::create_dir_all(&jdir2).expect("create jdir2");
+        let before_ref2 = normalize_icacls(&capture_icacls(&ref_clean2), &ref_clean2);
+
+        let prot2 = ws2.join(".codex_prot2");
+        let grant2 = ws2.join(".codex_grant2");
+        let moved_prot2 = ws2.join(".codex_prot2_moved");
+        let moved_grant2 = ws2.join(".codex_grant2_moved");
+
+        spawn_and_hard_kill(&ws2, &prot2, &grant2, &jdir2, "R10-2 Part 2");
+        let jf2 = find_single_journal(&jdir2);
+        let initial2 = win32::AclJournalEntry::from_json(
+            &std::fs::read_to_string(&jf2).expect("read jf2"),
+        )
+        .expect("parse jf2");
+        let sid2 = initial2.sid.clone();
+        let expected_prot_snapshot = initial2
+            .protected_paths
+            .iter()
+            .find(|p| p.path.file_name() == prot2.file_name())
+            .expect("prot2 snapshot must exist in jf2")
+            .clone();
+        assert!(
+            expected_prot_snapshot.restore_acl_hex.is_some(),
+            "prot2 snapshot must have restore_acl_hex"
+        );
+
+        std::fs::rename(&prot2, &moved_prot2).expect("rename prot2 -> moved_prot2");
+        std::fs::rename(&grant2, &moved_grant2).expect("rename grant2 -> moved_grant2");
+        std::fs::create_dir(&prot2).expect("create replacement prot2");
+        std::fs::create_dir(&grant2).expect("create replacement grant2");
+        disable_inheritance(&prot2);
+        disable_inheritance(&grant2);
+        let repl_prot2_before = capture_icacls(&prot2);
+        let repl_grant2_before = capture_icacls(&grant2);
+
+        // Subcase 2a: Return a handle opened ONLY with FILE_READ_ATTRIBUTES (no WRITE_DAC)
+        // during DACL restore so real Win32 `SetSecurityInfo` fails with ERROR_ACCESS_DENIED (5)!
+        let rep_2a = win32::recover_acl_journals_in_dir_with_lookup(
+            &jdir2,
+            5_000,
+            false,
+            |_| Ok(()),
+            |p, id, desired_access| {
+                let injected_access = if desired_access == win32::VERIFIED_DACL_RESTORE_ACCESS {
+                    win32::FILE_READ_ATTRIBUTES
+                } else {
+                    desired_access
+                };
+                win32::lookup_object_by_file_id(p, id, injected_access)
+            },
+        );
+        assert_eq!(rep_2a.recovered, 0);
+        assert_eq!(rep_2a.skipped_alive, 0);
+        assert!(
+            !rep_2a.errors.is_empty(),
+            "R10-2 2a: SetSecurityInfo without WRITE_DAC must fail"
+        );
+        assert!(jf2.exists(), "R10-2 2a: journal must remain on disk");
+        let retained_2a = win32::AclJournalEntry::from_json(
+            &std::fs::read_to_string(&jf2).expect("read jf2 after 2a"),
+        )
+        .expect("parse jf2 after 2a");
+        assert_eq!(
+            retained_2a.protected_paths,
+            vec![expected_prot_snapshot.clone()],
+            "R10-2 2a: failed DACL restore on moved protected placeholder MUST retain exact protected_paths snapshot"
+        );
+        assert_eq!(
+            retained_2a.granted_roots.len(),
+            1,
+            "R10-2 2a: failed SID revoke on moved granted placeholder MUST retain its granted_roots entry (while restored ws2 is cleared): {:?}",
+            retained_2a.granted_roots
+        );
+        assert_eq!(
+            retained_2a.granted_roots[0].file_name(),
+            grant2.file_name()
+        );
+        assert_eq!(retained_2a.created_placeholders.len(), 2);
+        assert!(
+            capture_icacls(&moved_prot2).contains(&sid2),
+            "R10-2 2a: moved_prot2 still has SID after injected SetSecurityInfo failure"
+        );
+        assert!(
+            capture_icacls(&moved_grant2).contains(&sid2),
+            "R10-2 2a: moved_grant2 still has SID after injected SetSecurityInfo failure"
+        );
+
+        // Subcase 2b: OpenFileById itself errors during DACL restore -> snapshots STILL retained!
+        let rep_2b = win32::recover_acl_journals_in_dir_with_lookup(
+            &jdir2,
+            5_000,
+            false,
+            |_| Ok(()),
+            |_p, _id, _access| Err("simulated OpenFileById ERROR_ACCESS_DENIED".to_string()),
+        );
+        assert_eq!(rep_2b.recovered, 0);
+        assert!(!rep_2b.errors.is_empty());
+        assert!(jf2.exists());
+        let retained_2b = win32::AclJournalEntry::from_json(
+            &std::fs::read_to_string(&jf2).expect("read jf2 after 2b"),
+        )
+        .expect("parse jf2 after 2b");
+        assert_eq!(retained_2b.protected_paths, vec![expected_prot_snapshot]);
+        assert_eq!(retained_2b.granted_roots.len(), 1);
+        assert_eq!(retained_2b.created_placeholders.len(), 2);
+
+        // Subcase 2c: Real recovery now restores both moved survivors using the retained snapshots!
+        let rep_2c = win32::recover_acl_journals_in_dir(&jdir2);
+        assert_eq!(rep_2c.recovered, 0, "moved placeholders still exist on disk");
+        assert_eq!(rep_2c.skipped_alive, 0);
+        assert!(
+            !capture_icacls(&moved_prot2).contains(&sid2),
+            "R10-2 2c: moved_prot2 DACL must now be restored from retained snapshot"
+        );
+        assert_eq!(
+            normalize_icacls(&capture_icacls(&moved_prot2), &moved_prot2),
+            before_ref2
+        );
+        assert!(
+            !capture_icacls(&moved_grant2).contains(&sid2),
+            "R10-2 2c: moved_grant2 SID must now be revoked from retained entry"
+        );
+        assert_eq!(
+            normalize_icacls(&capture_icacls(&moved_grant2), &moved_grant2),
+            before_ref2
+        );
+        assert_eq!(capture_icacls(&prot2), repl_prot2_before);
+        assert_eq!(capture_icacls(&grant2), repl_grant2_before);
+
+        let retained_2c = win32::AclJournalEntry::from_json(
+            &std::fs::read_to_string(&jf2).expect("read jf2 after 2c"),
+        )
+        .expect("parse jf2 after 2c");
+        assert!(retained_2c.protected_paths.is_empty());
+        assert!(retained_2c.granted_roots.is_empty());
+        assert_eq!(retained_2c.created_placeholders.len(), 2);
+
+        std::fs::remove_dir_all(&moved_prot2).expect("remove moved_prot2");
+        std::fs::remove_dir_all(&moved_grant2).expect("remove moved_grant2");
+        let rep_2d = win32::recover_acl_journals_in_dir(&jdir2);
+        assert_eq!(rep_2d.recovered, 1);
+        assert_eq!(rep_2d.skipped_alive, 0);
+        assert!(rep_2d.errors.is_empty(), "errors: {:?}", rep_2d.errors);
+        assert!(!jf2.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_pid_creation_time_distinguishes_recycled_pid_from_live_owner() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+        use std::time::Duration;
+
+        if let Some(mode) = env::var_os("CODEX_TEST_PID_CT_MODE") {
+            let mode = mode.to_string_lossy().into_owned();
+            if mode == "recover" {
+                let cmd =
+                    parse_args(["--recover-acl-journal"]).expect("parse --recover-acl-journal");
+                let code = execute_cli_command(cmd);
+                std::process::exit(if code == ExitCode::SUCCESS { 0 } else { 1 });
+            } else if mode == "live_owner" {
+                let ct = win32::current_process_creation_time()
+                    .expect("live_owner must query current_process_creation_time");
+                println!("PID_CT_READY:{}:{ct}", std::process::id());
+                let _ = std::io::stdout().flush();
+                loop {
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+            }
+        }
+
+        let my_pid = std::process::id();
+        let my_ct = win32::current_process_creation_time()
+            .expect("current_process_creation_time must succeed on Windows");
+        assert!(my_ct > 1, "Win32 FILETIME creation time must be > 1");
+
+        // 1. Direct `is_journal_owner_alive` checks on self PID.
+        assert!(
+            win32::is_journal_owner_alive(my_pid, Some(my_ct)),
+            "matching (pid, creation_time) must be treated as alive"
+        );
+        assert!(
+            !win32::is_journal_owner_alive(my_pid, Some(1)),
+            "mismatched creation_time on live PID MUST be treated as recycled/dead"
+        );
+        assert!(
+            !win32::is_journal_owner_alive(my_pid, Some(my_ct.saturating_sub(1))),
+            "off-by-one creation_time on live PID MUST be treated as recycled/dead"
+        );
+        assert!(
+            win32::is_journal_owner_alive(my_pid, None),
+            "legacy journal without pid_creation_time must conservatively treat live PID as alive"
+        );
+
+        let dir = make_test_dir("pid-creation-time-recycled");
+        let exe = env::current_exe().expect("current_exe");
+
+        // 2. Spawn a live peer child process to test cross-process OpenProcess + GetProcessTimes!
+        let mut peer = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::win32_pid_creation_time_distinguishes_recycled_pid_from_live_owner",
+                "--nocapture",
+            ])
+            .env("CODEX_TEST_PID_CT_MODE", "live_owner")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn live_owner peer");
+
+        let (peer_pid, peer_ct) = {
+            let mut reader = BufReader::new(peer.stdout.take().expect("peer stdout"));
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).expect("read peer ready");
+                assert!(n > 0, "live_owner exited before PID_CT_READY");
+                if let Some(rest) = line.trim().strip_prefix("PID_CT_READY:") {
+                    let mut parts = rest.split(':');
+                    let pid: u32 = parts.next().expect("pid").parse().expect("parse pid");
+                    let ct: u64 = parts.next().expect("ct").parse().expect("parse ct");
+                    break (pid, ct);
+                }
+            }
+        };
+
+        assert!(
+            win32::is_journal_owner_alive(peer_pid, Some(peer_ct)),
+            "cross-process matching (peer_pid, peer_ct) must be alive"
+        );
+        assert!(
+            !win32::is_journal_owner_alive(peer_pid, Some(1)),
+            "cross-process mismatched creation_time on live peer PID MUST be treated as recycled/dead"
+        );
+        assert!(
+            win32::is_journal_owner_alive(peer_pid, None),
+            "cross-process legacy journal (None) on live peer PID must be alive"
+        );
+
+        let run_recover_cli =
+            |jdir: &std::path::Path, phase: &str| -> (Option<i32>, mini_json::Value, String, String) {
+                let out = Command::new(&exe)
+                    .args([
+                        "--exact",
+                        "tests::win32_pid_creation_time_distinguishes_recycled_pid_from_live_owner",
+                        "--nocapture",
+                    ])
+                    .env("CODEX_TEST_PID_CT_MODE", "recover")
+                    .env("CODEX_WIN_SANDBOX_JOURNAL_DIR", jdir)
+                    .output()
+                    .expect("spawn recover CLI");
+                let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+                let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+                let json_line = stdout
+                    .lines()
+                    .find(|l| l.trim_start().starts_with('{'))
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{phase}: expected JSON recovery report, status={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                            out.status.code()
+                        )
+                    });
+                let parsed = mini_json::parse(json_line).unwrap_or_else(|e| {
+                    panic!("{phase}: parse JSON ({e})\nstdout:\n{stdout}\nstderr:\n{stderr}")
+                });
+                (out.status.code(), parsed, stdout, stderr)
+            };
+
+        // 3. Recovery with peer's LIVE PID + mismatched creation time -> MUST RECOVER (not skip)!
+        //    (Note: filename intentionally carries `run-{peer_pid}-...` to also prove no unsafe
+        //    pre-lock filename-PID skip fast path remains!)
+        let jdir_recycled = dir.join("j_recycled");
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&jdir_recycled).expect("create j_recycled");
+        std::fs::create_dir_all(&ws).expect("create ws");
+        let ph = ws.join(".codex_recycled_pid");
+        std::fs::create_dir(&ph).expect("create ph");
+        let ph_id = win32::query_dir_identity(&ph).expect("query ph_id");
+
+        let jf_recycled = jdir_recycled.join(format!("run-{peer_pid}-0.json"));
+        let entry_recycled = win32::AclJournalEntry {
+            pid: peer_pid,
+            pid_creation_time: Some(1),
+            sid: "S-1-15-2-1-2-3-4-5-6-201".to_string(),
+            profile_name: String::new(),
+            created_by_us: false,
+            granted_roots: vec![],
+            protected_paths: vec![],
+            created_placeholders: vec![win32::JournalPlaceholder {
+                path: ph.clone(),
+                staging_path: None,
+                identity: Some(ph_id),
+                pending_create: false,
+                unconfirmed_post_drop: false,
+            }],
+        };
+        std::fs::write(&jf_recycled, entry_recycled.to_json()).expect("write jf_recycled");
+
+        let (code_rec, json_rec, out_rec, err_rec) =
+            run_recover_cli(&jdir_recycled, "recycled PID CLI");
+        assert_eq!(
+            code_rec,
+            Some(0),
+            "recycled PID recovery must exit 0\nstdout:\n{out_rec}\nstderr:\n{err_rec}"
+        );
+        assert_eq!(
+            json_rec.get("recovered").and_then(mini_json::Value::as_u64),
+            Some(1),
+            "recycled PID must be recovered\nstdout:\n{out_rec}\nstderr:\n{err_rec}"
+        );
+        assert_eq!(
+            json_rec
+                .get("skipped_alive")
+                .and_then(mini_json::Value::as_u64),
+            Some(0),
+            "recycled PID must NOT be skipped as alive\nstdout:\n{out_rec}\nstderr:\n{err_rec}"
+        );
+        assert!(!jf_recycled.exists(), "recycled PID journal must be removed");
+        assert!(!ph.exists(), "placeholder owned by recycled PID must be deleted");
+
+        // 4. Recovery with peer's LIVE PID + MATCHING creation time -> MUST skip as alive!
+        let jdir_live = dir.join("j_live");
+        std::fs::create_dir_all(&jdir_live).expect("create j_live");
+        let jf_live = jdir_live.join(format!("run-{peer_pid}-1.json"));
+        let entry_live = win32::AclJournalEntry {
+            pid: peer_pid,
+            pid_creation_time: Some(peer_ct),
+            sid: "S-1-15-2-1-2-3-4-5-6-202".to_string(),
+            profile_name: String::new(),
+            created_by_us: false,
+            granted_roots: vec![],
+            protected_paths: vec![],
+            created_placeholders: vec![],
+        };
+        std::fs::write(&jf_live, entry_live.to_json()).expect("write jf_live");
+
+        let (code_live, json_live, out_live, err_live) =
+            run_recover_cli(&jdir_live, "live owner CLI");
+        assert_eq!(
+            code_live,
+            Some(0),
+            "stdout:\n{out_live}\nstderr:\n{err_live}"
+        );
+        assert_eq!(
+            json_live.get("recovered").and_then(mini_json::Value::as_u64),
+            Some(0),
+            "stdout:\n{out_live}\nstderr:\n{err_live}"
+        );
+        assert_eq!(
+            json_live
+                .get("skipped_alive")
+                .and_then(mini_json::Value::as_u64),
+            Some(1),
+            "live owner with matching creation_time MUST be skipped\nstdout:\n{out_live}\nstderr:\n{err_live}"
+        );
+        assert!(jf_live.exists(), "live owner journal must remain untouched");
+
+        // 5. Legacy journal with peer's LIVE PID + pid_creation_time: None -> skipped as alive.
+        let jdir_legacy = dir.join("j_legacy");
+        std::fs::create_dir_all(&jdir_legacy).expect("create j_legacy");
+        let jf_legacy = jdir_legacy.join(format!("run-{peer_pid}-2.json"));
+        let entry_legacy = win32::AclJournalEntry {
+            pid: peer_pid,
+            pid_creation_time: None,
+            sid: "S-1-15-2-1-2-3-4-5-6-203".to_string(),
+            profile_name: String::new(),
+            created_by_us: false,
+            granted_roots: vec![],
+            protected_paths: vec![],
+            created_placeholders: vec![],
+        };
+        std::fs::write(&jf_legacy, entry_legacy.to_json()).expect("write jf_legacy");
+        let rep_legacy = win32::recover_acl_journals_in_dir(&jdir_legacy);
+        assert_eq!(rep_legacy.recovered, 0);
+        assert_eq!(rep_legacy.skipped_alive, 1);
+        assert!(jf_legacy.exists());
+
+        // 6. Kill peer -> now matching (peer_pid, peer_ct) IS dead and recovers cleanly!
+        peer.kill().expect("kill live_owner peer");
+        let _ = peer.wait();
+        assert!(
+            !win32::is_journal_owner_alive(peer_pid, Some(peer_ct)),
+            "killed peer must report not alive"
+        );
+        let (code_after_kill, json_after_kill, out_ak, err_ak) =
+            run_recover_cli(&jdir_live, "after kill CLI");
+        assert_eq!(
+            code_after_kill,
+            Some(0),
+            "stdout:\n{out_ak}\nstderr:\n{err_ak}"
+        );
+        assert_eq!(
+            json_after_kill
+                .get("recovered")
+                .and_then(mini_json::Value::as_u64),
+            Some(1),
+            "stdout:\n{out_ak}\nstderr:\n{err_ak}"
+        );
+        assert_eq!(
+            json_after_kill
+                .get("skipped_alive")
+                .and_then(mini_json::Value::as_u64),
+            Some(0),
+            "stdout:\n{out_ak}\nstderr:\n{err_ak}"
+        );
+        assert!(!jf_live.exists(), "journal must finalize once peer exits");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

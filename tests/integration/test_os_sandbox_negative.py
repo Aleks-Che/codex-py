@@ -31,10 +31,12 @@ from codex_core.sandbox import (
     SandboxCommandSpec,
     SandboxUnavailableError,
     WindowsRustSandboxBackend,
+    _coordinated_read_only_placeholders,
     _read_windows_status_timed_out,
     _recover_windows_acl_journal,
     _resolve_system_python_posix,
     execute_sandboxed_command,
+    prune_quarantined_placeholders,
     select_sandbox_backend,
 )
 from codex_core.tools import RunCommandTool
@@ -2077,7 +2079,12 @@ async def test_os_sandbox_windows_u7_ntfs_junction_read_only_escape_fails_closed
         sandbox_mode=SandboxMode.WORKSPACE_WRITE,
     )
     try:
-        for ro_entry in ("escape/.codex", "escape/../.codex"):
+        for ro_entry in (
+            "escape/.codex",
+            "escape/../.codex",
+            str(workspace / "escape" / ".codex"),
+            str(workspace / "escape" / ".." / ".codex"),
+        ):
             profile = PermissionProfile(
                 name="u7-live-junction",
                 writable_roots=[str(workspace.resolve())],
@@ -2161,3 +2168,126 @@ async def test_os_sandbox_windows_u8_tiny_max_output_bytes_preserves_timeout_sta
     assert res.timed_out is True, (
         f"Expected timed_out=True even when stderr truncated at 32 bytes: {res}"
     )
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="Linux-only live two-mount EXDEV same-filesystem quarantine test",
+)
+async def test_os_sandbox_linux_n3_cross_mount_exdev_same_fs_quarantine(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify real kernel EXDEV triggers same-fs private quarantine & recovery registration (N3)."""
+    tmp_dev = os.stat(tmp_path).st_dev
+    alt_mount_parent: Path | None = None
+    for candidate in (Path("/dev/shm"), Path("/var/tmp"), Path("/tmp"), Path.home()):
+        try:
+            if (
+                candidate.is_dir()
+                and os.access(candidate, os.W_OK | os.X_OK)
+                and os.stat(candidate).st_dev != tmp_dev
+            ):
+                alt_mount_parent = candidate
+                break
+        except OSError:
+            continue
+
+    if alt_mount_parent is None:
+        pytest.skip("Single-mount Linux environment: no second writable mount available for EXDEV")
+
+    state_dir = tmp_path / "n3_linux_state"
+    state_dir.mkdir()
+    with tempfile.TemporaryDirectory(
+        dir=alt_mount_parent,
+        prefix="codex-n3-exdev-",
+    ) as raw_alt_root:
+        alt_root = Path(raw_alt_root)
+        workspace = alt_root / "workspace"
+        workspace.mkdir()
+        assert os.stat(workspace).st_dev != os.stat(state_dir).st_dev
+
+        codex_dir = workspace / ".codex"
+        nested_parent = workspace / "a" / "b"
+        nested_parent.mkdir(parents=True)
+        nested_codex = nested_parent / ".codex"
+        assert not codex_dir.exists()
+        assert not nested_codex.exists()
+
+        # 1. Direct coordinated placeholder lifecycle across distinct filesystems (real EXDEV),
+        #    including nested target `workspace/a/b/.codex` which MUST still quarantine strictly
+        #    outside `workspace` (P8-6).
+        with _coordinated_read_only_placeholders(
+            [workspace],
+            [".codex", "a/b/.codex"],
+            state_dir=state_dir,
+        ):
+            assert codex_dir.is_dir()
+            assert nested_codex.is_dir()
+
+        assert not codex_dir.exists(), (
+            "Cross-mount EXDEV placeholder must be removed from workspace via same-fs quarantine!"
+        )
+        assert not nested_codex.exists(), (
+            "Nested cross-mount EXDEV placeholder must also be removed from workspace!"
+        )
+        assert list((workspace / "a").iterdir()) == [nested_parent], (
+            "No quarantine directory may be created inside workspace/a (P8-6)!"
+        )
+        assert list(nested_parent.iterdir()) == []
+        assert list(workspace.iterdir()) == [workspace / "a"], (
+            "Workspace itself must remain free of quarantine directories (P8-6)!"
+        )
+        default_qdir = state_dir / "quarantine"
+        if default_qdir.is_dir():
+            assert list(default_qdir.glob("*.json")) == []
+
+        roots_file = state_dir / "quarantine_roots.json"
+        assert roots_file.is_file(), "Same-fs quarantine root must be registered after real EXDEV"
+        roots_payload = json.loads(roots_file.read_text(encoding="utf-8"))
+        registered_roots = [Path(p) for p in roots_payload.get("roots", [])]
+        assert registered_roots, f"Expected registered same-fs quarantine root, got {roots_payload}"
+        assert all(not _is_under_dir(qroot, workspace) for qroot in registered_roots), (
+            f"Quarantine root must NEVER lie inside writable workspace: {registered_roots}"
+        )
+        assert any(
+            os.stat(qroot).st_dev == os.stat(workspace).st_dev
+            for qroot in registered_roots
+            if qroot.is_dir()
+        )
+
+        # Safe default allow_posix_rmdir=False retains POSIX entries (P8-5); explicit offline
+        # allow_posix_rmdir=True prunes them.
+        default_prune = prune_quarantined_placeholders(state_dir, min_age_seconds=0.0)
+        assert default_prune["pruned"] == 0
+        assert default_prune["skipped_policy"] >= 2, (
+            f"Expected default allow_posix_rmdir=False to retain entries, got {default_prune}"
+        )
+        prune_report = prune_quarantined_placeholders(
+            state_dir,
+            min_age_seconds=0.0,
+            allow_posix_rmdir=True,
+        )
+        assert prune_report["pruned"] >= 2, f"Expected pruned >= 2, got {prune_report}"
+
+        # 2. End-to-end live bwrap execution when OS sandbox is available on this Linux host.
+        _require_live_os_sandbox()
+        monkeypatch.setenv("CODEX_SANDBOX_PLACEHOLDER_STATE_DIR", str(state_dir))
+        cfg = CodexConfig(
+            execution_trust_mode=ExecutionTrustMode.OS_SANDBOXED,
+            sandbox_mode=SandboxMode.WORKSPACE_WRITE,
+        )
+        res = await execute_sandboxed_command(
+            "mkdir -p .codex && printf injected > .codex/config.toml",
+            cwd=workspace,
+            config=cfg,
+            timeout_seconds=15.0,
+        )
+        assert res.exit_code != 0, f"Expected write to protected .codex to fail: {res}"
+        assert not codex_dir.exists(), "Cross-mount placeholder leaked after live bwrap run!"
+        prune_after_live = prune_quarantined_placeholders(
+            state_dir,
+            min_age_seconds=0.0,
+            allow_posix_rmdir=True,
+        )
+        assert prune_after_live["pruned"] >= 1
