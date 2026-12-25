@@ -791,6 +791,7 @@ class CodexEngine:
         self._thread_task_state_loaded: set[str] = set()
 
         self._thread_configs: dict[str, CodexConfig] = {}
+        self._thread_attachment_read_roots: dict[str, list[str]] = {}
         self._thread_instructions: dict[str, str] = {}
         self._thread_providers: dict[str, ModelProvider] = {}
         self._thread_approval_policies: dict[str, ApprovalPolicy] = {}
@@ -1090,6 +1091,54 @@ class CodexEngine:
             cfg = self._load_thread_config_for_cwd(thread.cwd)
             self._thread_configs[thread.id] = cfg
         return cfg
+
+    def _apply_attachment_read_grants(
+        self,
+        thread: Thread,
+        cfg: CodexConfig,
+        inputs: Sequence[InputItem],
+    ) -> CodexConfig:
+        """Grant read-only access to exact files explicitly attached by the user."""
+        granted = self._thread_attachment_read_roots.setdefault(thread.id, [])
+        for item in inputs:
+            if (
+                not isinstance(item, MentionInput)
+                or item.kind != "file"
+                or not item.target.strip()
+            ):
+                continue
+            candidate = Path(item.target).expanduser()
+            if not candidate.is_absolute():
+                candidate = Path(thread.cwd) / candidate
+            try:
+                resolved = Path(os.path.realpath(candidate))
+                if not resolved.is_file():
+                    continue
+            except OSError:
+                continue
+            resolved_str = str(resolved)
+            if all(
+                os.path.normcase(existing) != os.path.normcase(resolved_str)
+                for existing in granted
+            ):
+                granted.append(resolved_str)
+
+        if not granted:
+            return cfg
+        readable = list(cfg.sandbox_extra_readable_roots)
+        for root in granted:
+            if all(
+                os.path.normcase(existing) != os.path.normcase(root) for existing in readable
+            ):
+                readable.append(root)
+        if readable == cfg.sandbox_extra_readable_roots:
+            return cfg
+        updated = cfg.model_copy(
+            update={"sandbox_extra_readable_roots": readable},
+            deep=True,
+        )
+        self._thread_configs[thread.id] = updated
+        return updated
 
     def _resolve_thread_instructions(self, thread: Thread, cfg: CodexConfig) -> str:
         instructions = self._thread_instructions.get(thread.id)
@@ -1835,6 +1884,7 @@ class CodexEngine:
         self._thread_task_state_loaded.discard(thread_id)
         self._thread_body_parts.pop(thread_id, None)
         self._thread_configs.pop(thread_id, None)
+        self._thread_attachment_read_roots.pop(thread_id, None)
         self._thread_instructions.pop(thread_id, None)
         self._thread_providers.pop(thread_id, None)
         self._thread_approval_policies.pop(thread_id, None)
@@ -3066,6 +3116,7 @@ class CodexEngine:
 
         try:
             messages, cfg, thread_approval_policy = await self._ensure_thread_state(thread)
+            cfg = self._apply_attachment_read_grants(thread, cfg, inputs)
             if approval_policy is not None:
                 thread_approval_policy = approval_policy
                 self._thread_approval_policies[thread.id] = approval_policy

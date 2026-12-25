@@ -1134,6 +1134,10 @@ class DesktopBackendController:
         self._notify_state_changed(thread_id)
         return model
 
+    async def compact_thread(self, thread_id: str) -> ContextCompactionItem:
+        """Compact the active conversation through the app-server."""
+        return await self._require_client().thread_compact(thread_id)
+
     async def send_prompt(
         self,
         thread_id: str,

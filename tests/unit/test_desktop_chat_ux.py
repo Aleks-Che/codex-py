@@ -10,8 +10,8 @@ from typing import Any
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import QEvent, QPointF, Qt
-from PySide6.QtGui import QEnterEvent, QKeyEvent
+from PySide6.QtCore import QEvent, QMimeData, QPointF, Qt, QUrl
+from PySide6.QtGui import QDragEnterEvent, QDropEvent, QEnterEvent, QKeyEvent
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from codex_core import CodexEngine, FakeModelProvider, JsonlRolloutStore, ModelChunk
@@ -74,6 +74,35 @@ def test_enter_submits_and_shift_enter_inserts_newline() -> None:
     assert len(submitted) == 1
     assert submitted[0][0] == "Line 1\nLine 2"
     assert panel.prompt_edit.toPlainText() == ""
+
+
+def test_file_drag_and_drop_adds_attachment_without_inserting_path(tmp_path: Path) -> None:
+    _ensure_qapp()
+    panel = ChatPanelWidget()
+    attached_file = tmp_path / "research notes.md"
+    attached_file.write_text("attachment contents", encoding="utf-8")
+    submitted: list[tuple[str, list[object]]] = []
+    panel.prompt_submitted.connect(lambda text, att: submitted.append((text, att)))
+
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(attached_file))])
+    pos = QPointF(4, 4)
+    buttons = Qt.MouseButton.LeftButton
+    modifiers = Qt.KeyboardModifier.NoModifier
+    drag_event = QDragEnterEvent(pos, Qt.DropAction.CopyAction, mime, buttons, modifiers)
+    panel.prompt_edit.dragEnterEvent(drag_event)
+    assert drag_event.isAccepted()
+
+    drop_event = QDropEvent(pos, Qt.DropAction.CopyAction, mime, buttons, modifiers)
+    panel.prompt_edit.dropEvent(drop_event)
+    assert drop_event.isAccepted()
+    assert panel.prompt_edit.toPlainText() == ""
+    assert attached_file.name in panel._attachments_bar.text()
+
+    panel.prompt_edit.setPlainText("Review the attachment")
+    panel.send_button.click()
+    assert submitted == [("Review the attachment", [str(attached_file)])]
+    panel.close()
 
 
 def test_icon_buttons_and_running_mutual_exclusivity() -> None:

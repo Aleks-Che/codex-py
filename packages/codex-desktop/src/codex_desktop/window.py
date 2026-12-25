@@ -238,6 +238,7 @@ class CodexMainWindow(QMainWindow):
         self._shutdown_completed: bool = False
         self._shutdown_waiters: set[asyncio.Task[Any]] = set()
         self._available_models: list[str] = []
+        self._available_models_by_provider: dict[str, list[str]] = {}
         self._last_workflow_phase_by_thread: dict[str, WorkflowPhase | None] = {}
 
         if controller is None:
@@ -535,10 +536,11 @@ class CodexMainWindow(QMainWindow):
         self._right_tabs.addTab(self._subagents_panel, tr("window.tab.subagents"))
         self._right_tabs.setTabEnabled(2, False)
 
-        # Chat-scoped Provider + Cascading Model/Reasoning selector inside the chat composer
+        # Hidden provider state backing the combined Model/Reasoning selector.
         self._provider_combo = QComboBox(self._chat_panel)
         self._provider_combo.setObjectName("providerCombo")
         self._provider_combo.setToolTip(tr("window.provider_tooltip"))
+        self._provider_combo.setVisible(False)
         self._populate_provider_combo(select_provider=provider)
 
         self._model_picker_button = QToolButton(self._chat_panel)
@@ -566,10 +568,7 @@ class CodexMainWindow(QMainWindow):
         self._refresh_model_picker_label()
         self._rebuild_model_picker_menu()
 
-        self._chat_panel.attach_model_controls(
-            self._provider_combo,
-            self._model_picker_button,
-        )
+        self._chat_panel.attach_model_controls(self._model_picker_button)
 
         self._splitter.addWidget(self._sidebar)
         self._splitter.addWidget(self._chat_panel)
@@ -641,6 +640,7 @@ class CodexMainWindow(QMainWindow):
         self._sidebar.search_changed.connect(self._on_search_changed)
 
         self._chat_panel.prompt_submitted.connect(self._on_prompt_submitted)
+        self._chat_panel.command_requested.connect(self._on_command_requested)
         self._chat_panel.steer_requested.connect(self._on_steer_requested)
         self._chat_panel.workflow_plan_approved.connect(self._on_workflow_plan_approved)
         self._chat_panel.workflow_plan_revise_requested.connect(
@@ -842,10 +842,9 @@ class CodexMainWindow(QMainWindow):
         extra_models: list[str] = []
         if cur_model and cur_model not in listed_ids:
             extra_models.append(cur_model)
-        if not listed_ids:
-            for discovered in self._available_models:
-                if discovered and discovered not in listed_ids and discovered not in extra_models:
-                    extra_models.append(discovered)
+        for discovered in self._available_models:
+            if discovered and discovered not in listed_ids and discovered not in extra_models:
+                extra_models.append(discovered)
         for extra_id in extra_models:
             listed_ids.add(extra_id)
             self._add_model_menu_entry(
@@ -990,6 +989,10 @@ class CodexMainWindow(QMainWindow):
                 tr("window.status.tokens_count", used=0, window=eff_window)
             )
 
+        available = list(self._available_models_by_provider.get(cleaned_provider, []))
+        if cleaned_model and cleaned_model not in available:
+            available.insert(0, cleaned_model)
+        self.set_available_models(available, provider_id=cleaned_provider)
         self._refresh_model_picker_label()
         self._rebuild_model_picker_menu()
         effort_tag = (
@@ -1400,15 +1403,18 @@ class CodexMainWindow(QMainWindow):
         self._mission_inspector.retranslate_ui()
         self._subagents_panel.retranslate_ui()
 
-    def set_available_models(self, models: list[str]) -> None:
-        """Update autocomplete suggestions for ``model_input`` from discovered models."""
+    def set_available_models(self, models: list[str], *, provider_id: str | None = None) -> None:
+        """Update model suggestions for one provider without leaking them into other providers."""
         cleaned: list[str] = []
         for entry in models:
             name = entry.strip()
             if name and name not in cleaned:
                 cleaned.append(name)
-        self._available_models = cleaned
-        self._model_completer_model.setStringList(cleaned)
+        target_provider = (provider_id or self.selected_provider()).strip()
+        self._available_models_by_provider[target_provider] = cleaned
+        if target_provider == self.selected_provider():
+            self._available_models = cleaned
+            self._model_completer_model.setStringList(cleaned)
 
     def _populate_provider_combo(self, *, select_provider: str | None = None) -> None:
         current = (
@@ -1469,13 +1475,22 @@ class CodexMainWindow(QMainWindow):
         config: CodexConfig,
         *,
         discovered_models: list[str] | None = None,
+        discovered_models_by_provider: dict[str, list[str]] | None = None,
     ) -> None:
         if config.ui_language != get_language() or config.ui_language != self._current_language:
             self.set_language(config.ui_language)
 
-        preferred_provider = config.model_provider
+        active_model = (
+            self._controller.get_thread_model(self._active_thread_id)
+            if self._active_thread_id is not None
+            else None
+        )
+        preferred_provider = (
+            active_model.thread.provider if active_model is not None else config.model_provider
+        )
+        preferred_model = active_model.thread.model if active_model is not None else config.model
         pref_cfg = config.model_providers.get(preferred_provider)
-        if pref_cfg is not None and not pref_cfg.show_in_chat:
+        if active_model is None and pref_cfg is not None and not pref_cfg.show_in_chat:
             visible_providers = [
                 pid for pid, pcfg in config.model_providers.items() if pcfg.show_in_chat
             ]
@@ -1483,48 +1498,48 @@ class CodexMainWindow(QMainWindow):
                 preferred_provider = visible_providers[0]
 
         self._populate_provider_combo(select_provider=preferred_provider)
-        if config.model:
-            self._model_input.setText(config.model)
+        if preferred_model:
+            self._model_input.setText(preferred_model)
 
-        saved_model = config.get_provider_model(config.model_provider, config.model)
-        if saved_model is not None:
+        saved_model = config.get_provider_model(preferred_provider, preferred_model)
+        if active_model is not None:
+            self._selected_reasoning_effort = active_model.thread.reasoning_effort
+        elif saved_model is not None:
             self._selected_reasoning_effort = (
                 saved_model.default_reasoning_effort
                 if saved_model.reasoning_supported
                 else None
             )
         else:
-            prov_cfg = config.model_providers.get(config.model_provider)
+            prov_cfg = config.model_providers.get(preferred_provider)
             if prov_cfg is not None and not prov_cfg.capabilities.reasoning:
                 self._selected_reasoning_effort = None
             else:
                 self._selected_reasoning_effort = config.model_reasoning_effort
 
-        configured_models = [
-            m.id.strip()
-            for pcfg in config.model_providers.values()
-            for m in pcfg.models
-            if m.id.strip()
-        ]
-        merged_models: list[str] = []
-        for candidate in [
-            config.model,
-            *configured_models,
-            *(discovered_models or []),
-            *self._available_models,
-        ]:
-            if candidate and candidate not in merged_models:
-                merged_models.append(candidate)
-        self.set_available_models(merged_models)
+        models_by_provider = {
+            pid: list(models) for pid, models in (discovered_models_by_provider or {}).items()
+        }
+        if discovered_models is not None and discovered_models_by_provider is None:
+            models_by_provider[preferred_provider] = [
+                *models_by_provider.get(preferred_provider, []),
+                *discovered_models,
+            ]
+        for pid, provider_cfg in config.model_providers.items():
+            candidates = [
+                *([preferred_model] if pid == preferred_provider else []),
+                *(model.id.strip() for model in provider_cfg.models if model.id.strip()),
+                *models_by_provider.get(pid, []),
+                *self._available_models_by_provider.get(pid, []),
+            ]
+            self.set_available_models(candidates, provider_id=pid)
 
-        if self._active_thread_id is not None:
-            active_model = self._controller.get_thread_model(self._active_thread_id)
-            if active_model is not None:
-                active_model.context_window = config.effective_context_window(
-                    active_model.thread.provider,
-                    active_model.thread.model,
-                )
-                self._update_context_status(active_model)
+        if active_model is not None:
+            active_model.context_window = config.effective_context_window(
+                active_model.thread.provider,
+                active_model.thread.model,
+            )
+            self._update_context_status(active_model)
         else:
             eff_window = config.effective_context_window(
                 self.selected_provider(),
@@ -1579,6 +1594,7 @@ class CodexMainWindow(QMainWindow):
         pending_api_keys: dict[str, str] | None = None,
         cleared_api_keys: set[str] | None = None,
         discovered_models: list[str] | None = None,
+        discovered_models_by_provider: dict[str, list[str]] | None = None,
         persist: bool = True,
     ) -> CodexConfig:
         """Persist keyring changes + config, live-reload controller, and refresh window UI."""
@@ -1589,7 +1605,11 @@ class CodexMainWindow(QMainWindow):
             cleared_api_keys=cleared_api_keys,
         )
         updated = await self._controller.update_config(new_config, persist=persist)
-        self._apply_config_to_ui(updated, discovered_models=discovered_models)
+        self._apply_config_to_ui(
+            updated,
+            discovered_models=discovered_models,
+            discovered_models_by_provider=discovered_models_by_provider,
+        )
         if resolve_chat_storage_root(updated) != prev_storage_root:
             await self._sync_threads_after_storage_change()
         return updated
@@ -1617,6 +1637,7 @@ class CodexMainWindow(QMainWindow):
         pending_keys = dialog.pending_api_keys()
         cleared_keys = dialog.cleared_api_keys()
         discovered = dialog.discovered_models()
+        discovered_by_provider = dialog.discovered_models_by_provider()
 
         self._apply_keyring_changes(
             new_cfg,
@@ -1628,21 +1649,40 @@ class CodexMainWindow(QMainWindow):
             asyncio.get_running_loop()
         except RuntimeError:
             updated = asyncio.run(self._controller.update_config(new_cfg, persist=True))
-            self._apply_config_to_ui(updated, discovered_models=discovered)
+            self._apply_config_to_ui(
+                updated,
+                discovered_models=discovered,
+                discovered_models_by_provider=discovered_by_provider,
+            )
             return
 
-        self._apply_config_to_ui(new_cfg, discovered_models=discovered)
-        self._schedule_task(self._apply_config_async(new_cfg, discovered_models=discovered))
+        self._apply_config_to_ui(
+            new_cfg,
+            discovered_models=discovered,
+            discovered_models_by_provider=discovered_by_provider,
+        )
+        self._schedule_task(
+            self._apply_config_async(
+                new_cfg,
+                discovered_models=discovered,
+                discovered_models_by_provider=discovered_by_provider,
+            )
+        )
 
     async def _apply_config_async(
         self,
         new_config: CodexConfig,
         *,
         discovered_models: list[str] | None = None,
+        discovered_models_by_provider: dict[str, list[str]] | None = None,
     ) -> None:
         prev_storage_root = resolve_chat_storage_root(self._controller.config)
         updated = await self._controller.update_config(new_config, persist=True)
-        self._apply_config_to_ui(updated, discovered_models=discovered_models)
+        self._apply_config_to_ui(
+            updated,
+            discovered_models=discovered_models,
+            discovered_models_by_provider=discovered_models_by_provider,
+        )
         if resolve_chat_storage_root(updated) != prev_storage_root:
             await self._sync_threads_after_storage_change()
 
@@ -2197,14 +2237,23 @@ class CodexMainWindow(QMainWindow):
     def _on_new_thread_requested(self, cwd: str) -> None:
         self._schedule_task(self._create_and_select_thread(cwd))
 
-    async def _create_and_select_thread(self, cwd: str) -> ThreadUiModel:
+    async def _create_and_select_thread(
+        self,
+        cwd: str,
+        *,
+        provider: str | None = None,
+        model_id: str | None = None,
+        reasoning_effort: ReasoningEffort | None = None,
+    ) -> ThreadUiModel:
         if not self._controller.is_started:
             await self._controller.start()
         model = await self._controller.create_thread(
             cwd=cwd,
-            provider=self.selected_provider(),
-            model=self.selected_model(),
-            reasoning_effort=self.selected_reasoning_effort(),
+            provider=provider or self.selected_provider(),
+            model=model_id or self.selected_model(),
+            reasoning_effort=(
+                reasoning_effort if provider is not None else self.selected_reasoning_effort()
+            ),
             approval_policy=self._controller.config.approval_policy,
         )
         if model.thread.id not in self._thread_order:
@@ -2227,11 +2276,46 @@ class CodexMainWindow(QMainWindow):
         self._thread_order = [t.id for t in threads]
         self._refresh_sidebar_threads()
 
+    def _on_command_requested(self, command: str) -> None:
+        if command != "/compaction":
+            return
+        thread_id = self._active_thread_id
+        if thread_id is None:
+            self._status_message.setText(tr("window.status.compact_no_thread"))
+            return
+        model = self._controller.get_thread_model(thread_id)
+        if model is not None and model.run_state in {"running", "needs_approval"}:
+            self._status_message.setText(tr("window.status.compact_running"))
+            return
+        self._chat_panel.set_activity("running", tr("window.status.compacting"))
+        self._status_message.setText(tr("window.status.compacting"))
+        self._schedule_task(self._compact_thread_async(thread_id))
+
+    async def _compact_thread_async(self, thread_id: str) -> None:
+        try:
+            if not self._controller.is_started:
+                await self._controller.start()
+            item = await self._controller.compact_thread(thread_id)
+            message = tr(
+                "window.status.compacted",
+                before=item.tokens_before,
+                after=item.tokens_after,
+            )
+            self._chat_panel.set_activity("idle", message)
+            self._status_message.setText(message)
+        except Exception as exc:
+            err_msg = tr("common.error_detail", error=exc)
+            self._chat_panel.set_activity("error", err_msg)
+            self._status_message.setText(err_msg)
+
     def _on_prompt_submitted(self, text: str, raw_attachments: list[object]) -> None:
         attachments = _convert_attachments(raw_attachments)
         is_resume = not text.strip() and not attachments
         if is_resume and self._active_thread_id is None:
             return
+        provider = self.selected_provider()
+        model_id = self.selected_model()
+        reasoning_effort = self.selected_reasoning_effort()
         self._chat_panel.set_running(True)
         activity_key = (
             "window.status.resuming_session" if is_resume else "window.status.sending_prompt"
@@ -2241,20 +2325,36 @@ class CodexMainWindow(QMainWindow):
             "running",
             tr(
                 activity_key,
-                provider=self.selected_provider(),
-                model=self.selected_model(),
+                provider=provider,
+                model=model_id,
             ),
         )
         self._status_message.setText(
             tr(
                 status_key,
-                provider=self.selected_provider(),
-                model=self.selected_model(),
+                provider=provider,
+                model=model_id,
             )
         )
-        self._schedule_task(self._send_prompt_async(text, attachments))
+        self._schedule_task(
+            self._send_prompt_async(
+                text,
+                attachments,
+                provider=provider,
+                model_id=model_id,
+                reasoning_effort=reasoning_effort,
+            )
+        )
 
-    async def _send_prompt_async(self, text: str, attachments: list[InputItem]) -> None:
+    async def _send_prompt_async(
+        self,
+        text: str,
+        attachments: list[InputItem],
+        *,
+        provider: str,
+        model_id: str,
+        reasoning_effort: ReasoningEffort | None,
+    ) -> None:
         try:
             if not self._controller.is_started:
                 await self._controller.start()
@@ -2262,7 +2362,12 @@ class CodexMainWindow(QMainWindow):
             thread_id = self._active_thread_id
             if thread_id is None:
                 cwd = self._sidebar.selected_project_cwd() or self._default_cwd
-                created = await self._create_and_select_thread(cwd)
+                created = await self._create_and_select_thread(
+                    cwd,
+                    provider=provider,
+                    model_id=model_id,
+                    reasoning_effort=reasoning_effort,
+                )
                 thread_id = created.thread.id
 
             mode = self.selected_mode()
@@ -2279,9 +2384,9 @@ class CodexMainWindow(QMainWindow):
                 thread_id,
                 text,
                 mode=mode,
-                provider=self.selected_provider(),
-                model=self.selected_model(),
-                reasoning_effort=self.selected_reasoning_effort(),
+                provider=provider,
+                model=model_id,
+                reasoning_effort=reasoning_effort,
                 attachments=attachments or None,
                 goal_verify_command=goal_verify_command,
                 max_goal_rounds=max_goal_rounds,

@@ -15,7 +15,7 @@ from PySide6.QtWidgets import QApplication
 from codex_core import CodexEngine, JsonlRolloutStore, ModelChunk, ToolRegistry
 from codex_desktop.controller import DesktopBackendController
 from codex_desktop.window import CodexMainWindow
-from codex_protocol import ProtocolEvent, TextInput, TurnCompletedEvent, TurnStatus
+from codex_protocol import CodexConfig, ProtocolEvent, TextInput, TurnCompletedEvent, TurnStatus
 
 
 def _ensure_qapp() -> QApplication:
@@ -126,6 +126,68 @@ async def test_desktop_controller_interrupt_without_local_handle_and_restart(
                 break
             await asyncio.sleep(0.02)
         assert model.run_state == "idle"
+    finally:
+        await controller.close()
+
+
+async def test_interrupt_and_resend_keeps_selected_provider_and_model(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    calls: list[tuple[str, str]] = []
+    second_started = asyncio.Event()
+
+    class _TrackingProvider:
+        def __init__(self, name: str, *, blocks_first_call: bool = False) -> None:
+            self.name = name
+            self._blocks_first_call = blocks_first_call
+            self._call_count = 0
+
+        async def stream(
+            self,
+            *,
+            model: str,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]] | None = None,
+            reasoning_effort: str | None = None,
+        ) -> AsyncIterator[ModelChunk]:
+            del messages, tools, reasoning_effort
+            self._call_count += 1
+            calls.append((self.name, model))
+            if self._blocks_first_call and self._call_count == 1:
+                yield ModelChunk(text_delta="working")
+                second_started.set()
+                await asyncio.sleep(3600)
+            yield ModelChunk(text_delta="done", finish_reason="stop")
+
+    providers = {
+        "first": _TrackingProvider("first"),
+        "second": _TrackingProvider("second", blocks_first_call=True),
+    }
+    cfg = CodexConfig(model_provider="first", model="first-model")
+    engine = CodexEngine(
+        store=JsonlRolloutStore(sessions_dir=tmp_path / "sessions"),
+        tools=ToolRegistry.default(),
+        config=cfg,
+        provider_factory=lambda name, _cfg: providers[name],
+    )
+    controller = DesktopBackendController(engine=engine, config=cfg, persist_state=False)
+    await controller.start()
+    try:
+        model = await controller.create_thread(
+            cwd=str(workspace), provider="second", model="second-model"
+        )
+        await controller.send_prompt(
+            model.thread.id, "Start", provider="second", model="second-model"
+        )
+        await asyncio.wait_for(second_started.wait(), timeout=5.0)
+        assert await controller.interrupt_thread(model.thread.id) is True
+
+        handle = await controller.send_prompt(
+            model.thread.id, "Continue", provider="second", model="second-model"
+        )
+        completed = await asyncio.wait_for(handle.wait(), timeout=5.0)
+        assert completed.status == TurnStatus.COMPLETED
+        assert calls == [("second", "second-model"), ("second", "second-model")]
     finally:
         await controller.close()
 

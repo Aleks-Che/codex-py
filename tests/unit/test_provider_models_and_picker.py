@@ -331,6 +331,36 @@ def test_main_window_cascading_provider_model_reasoning_menu(tmp_path: Path) -> 
     window.close()
 
 
+def test_model_picker_never_lists_another_providers_models_at_top_level(
+    tmp_path: Path,
+) -> None:
+    _ensure_qapp()
+    cfg = CodexConfig(model_provider="ollama", model="local-model")
+    cfg.model_providers["ollama"].models = []
+    cfg.model_providers["openai"].models = [
+        ProviderModelConfig(id="gpt-from-second-provider", reasoning_supported=False)
+    ]
+    controller = DesktopBackendController(config=cfg, persist_state=False)
+    window = CodexMainWindow(controller=controller, cwd=str(tmp_path))
+    try:
+        window._apply_config_to_ui(cfg)
+        top_level_labels = [action.text() for action in window.model_picker_menu.actions()]
+        assert not any("gpt-from-second-provider" in label for label in top_level_labels)
+
+        openai_action = next(
+            action
+            for action in window.model_picker_menu.actions()
+            if "OpenAI (openai)" in action.text()
+        )
+        openai_menu = openai_action.menu()
+        assert openai_menu is not None
+        assert any(
+            "gpt-from-second-provider" in action.text() for action in openai_menu.actions()
+        )
+    finally:
+        window.close()
+
+
 @pytest.mark.asyncio
 async def test_chat_composer_mounts_provider_model_and_pins_per_chat_across_restart(
     tmp_path: Path,
@@ -378,9 +408,13 @@ async def test_chat_composer_mounts_provider_model_and_pins_per_chat_across_rest
     await controller1.start()
     window = CodexMainWindow(controller=controller1, cwd=str(tmp_path))
     try:
-        # Both Provider combo and Model/Reasoning button live inside ChatPanelWidget!
-        assert window.chat_panel.isAncestorOf(window.provider_combo) is True
+        # Only the combined Model/Reasoning button is visible; provider selection lives in its menu.
+        assert window.provider_combo.isHidden() is True
         assert window.chat_panel.isAncestorOf(window.model_picker_button) is True
+        assert window.chat_panel._model_controls_layout.count() == 1
+        assert window.chat_panel._model_controls_layout.itemAt(0).widget() is (
+            window.model_picker_button
+        )
 
         chat_a = await controller1.create_thread(
             cwd=str(tmp_path),
@@ -412,6 +446,12 @@ async def test_chat_composer_mounts_provider_model_and_pins_per_chat_across_rest
             "gpt-5.3-codex",
             reasoning_effort=ReasoningEffort.EXTRA_HIGH,
         )
+
+        # Re-applying global config must not reset the active chat's explicit pin.
+        window._apply_config_to_ui(cfg)
+        assert window.selected_provider() == "openai"
+        assert window.selected_model() == "gpt-5.3-codex"
+        assert window.selected_reasoning_effort() == ReasoningEffort.EXTRA_HIGH
 
         # Switching back to Chat A restores Chat A's pinned provider/model/reasoning & context
         window.select_thread(chat_a.thread.id)

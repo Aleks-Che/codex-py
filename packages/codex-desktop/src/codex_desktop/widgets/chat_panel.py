@@ -9,9 +9,11 @@ from dataclasses import field as dc_field
 from functools import partial
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, QStringListModel, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
+    QDragEnterEvent,
+    QDropEvent,
     QEnterEvent,
     QFontDatabase,
     QIcon,
@@ -23,6 +25,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QCompleter,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -288,11 +291,37 @@ def _make_check_icon(color_hex: str) -> QIcon:
     return QIcon(pixmap)
 
 
+_SLASH_COMMANDS: tuple[str, ...] = ("/compaction",)
+
+
 class _PromptTextEdit(QPlainTextEdit):
     """Multi-line prompt input: Enter sends, Shift+Enter inserts a newline, Esc cancels."""
 
     submit_requested = Signal()
     cancel_requested = Signal()
+    files_dropped = Signal(list)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls() and any(
+            url.isLocalFile() and bool(url.toLocalFile()) for url in event.mimeData().urls()
+        ):
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        paths = [
+            path
+            for url in event.mimeData().urls()
+            if url.isLocalFile()
+            for path in [url.toLocalFile()]
+            if path and Path(path).is_file()
+        ]
+        if paths:
+            self.files_dropped.emit(paths)
+            event.acceptProposedAction()
+            return
+        super().dropEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() == Qt.Key.Key_Escape:
@@ -2103,6 +2132,7 @@ class ChatPanelWidget(QWidget):
     """Center panel: flat Codex-style chat, grouped step dropdowns, YOLO toggle, and composer."""
 
     prompt_submitted = Signal(str, list)
+    command_requested = Signal(str)
     steer_requested = Signal(str)
     workflow_plan_approved = Signal(str)
     workflow_plan_revise_requested = Signal(str)
@@ -2235,6 +2265,15 @@ class ChatPanelWidget(QWidget):
         self._prompt_edit.setObjectName("promptInput")
         self._prompt_edit.setPlaceholderText(tr("chat.composer.placeholder"))
         self._prompt_edit.setFixedHeight(88)
+        self._slash_command_model = QStringListModel(list(_SLASH_COMMANDS), self)
+        self._slash_completer = QCompleter(self._slash_command_model, self)
+        self._slash_completer.setWidget(self._prompt_edit)
+        self._slash_completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+        self._slash_completer.setFilterMode(Qt.MatchFlag.MatchStartsWith)
+        self._slash_completer.setCaseSensitivity(Qt.CaseSensitivity.CaseSensitive)
+        self._slash_completer.activated.connect(self._execute_slash_command)
+        self._prompt_edit.textChanged.connect(self._update_slash_completion)
+        self._prompt_edit.files_dropped.connect(self._add_attachments)
         self._prompt_edit.submit_requested.connect(self._on_send_clicked)
         composer_layout.addWidget(self._prompt_edit)
 
@@ -3061,8 +3100,14 @@ class ChatPanelWidget(QWidget):
             tr("chat.composer.attach_dialog_filter"),
         )
         if file_path:
-            self._attachments.append(file_path)
-            self._refresh_attachments_bar()
+            self._add_attachments([file_path])
+
+    def _add_attachments(self, paths: list[str]) -> None:
+        for raw_path in paths:
+            path = str(Path(raw_path))
+            if path and path not in self._attachments and Path(path).is_file():
+                self._attachments.append(path)
+        self._refresh_attachments_bar()
 
     def _clear_attachments(self) -> None:
         self._attachments.clear()
@@ -3090,10 +3135,54 @@ class ChatPanelWidget(QWidget):
         self._prompt_edit.clear()
         self.steer_requested.emit(text)
 
+    @staticmethod
+    def _matching_slash_commands(text: str) -> list[str]:
+        prefix = text.strip()
+        if not prefix.startswith("/") or any(char.isspace() for char in prefix):
+            return []
+        return [command for command in _SLASH_COMMANDS if command.startswith(prefix)]
+
+    def _update_slash_completion(self) -> None:
+        prefix = self._prompt_edit.toPlainText().strip()
+        if not self._matching_slash_commands(prefix):
+            popup = self._slash_completer.popup()
+            if popup is not None:
+                popup.hide()
+            return
+        self._slash_completer.setCompletionPrefix(prefix)
+        self._slash_completer.setCurrentRow(0)
+        popup_rect = self._prompt_edit.cursorRect()
+        popup_rect.setWidth(max(240, popup_rect.width()))
+        self._slash_completer.complete(popup_rect)
+
+    def _execute_slash_command(self, command: str) -> None:
+        if self._is_running:
+            return
+        matches = self._matching_slash_commands(command)
+        canonical = (
+            command
+            if command in _SLASH_COMMANDS
+            else (matches[0] if len(matches) == 1 else "")
+        )
+        if not canonical:
+            return
+        popup = self._slash_completer.popup()
+        if popup is not None:
+            popup.hide()
+        self._prompt_edit.clear()
+        self.command_requested.emit(canonical)
+
     def _on_send_clicked(self) -> None:
         if self._is_running:
             return
         text = self._prompt_edit.toPlainText().strip()
+        matches = self._matching_slash_commands(text)
+        if len(matches) == 1:
+            self._execute_slash_command(matches[0])
+            return
+        if matches:
+            self._update_slash_completion()
+            return
         attachments = list(self._attachments)
         if not text and not attachments and not self._has_history:
             return

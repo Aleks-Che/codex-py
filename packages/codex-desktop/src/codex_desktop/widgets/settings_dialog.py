@@ -2184,6 +2184,13 @@ class SettingsDialog(QDialog):
         """Return all models discovered across connection tests during this dialog session."""
         return list(self._all_discovered_models)
 
+    def discovered_models_by_provider(self) -> dict[str, list[str]]:
+        """Return discovered models grouped by the provider that returned them."""
+        return {
+            provider_id: list(models)
+            for provider_id, models in self._discovered_models_by_provider.items()
+        }
+
     async def run_connection_test(self) -> ProviderProbeResult:
         """Run the configured async probe against the currently selected provider."""
         self._commit_current_provider()
