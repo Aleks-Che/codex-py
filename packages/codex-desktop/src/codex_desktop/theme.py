@@ -760,6 +760,34 @@ QPushButton#stepItemToggle:disabled {{
     color: {p.fg_muted};
 }}
 
+QPushButton#stepItemToggle[status="error"],
+QPushButton#stepItemToggle[status="error"]:hover,
+QPushButton#stepItemToggle[status="error"]:checked,
+QPushButton#stepItemToggle[status="error"]:disabled {{
+    color: {p.status_error_fg};
+}}
+
+QLabel#stepItemDiffStats {{
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 1px;
+}}
+
+QPushButton#fileLinkButton {{
+    background-color: transparent;
+    color: {p.accent_primary};
+    border: none;
+    border-radius: 4px;
+    padding: 3px 2px;
+    text-align: left;
+    font-size: 12px;
+}}
+
+QPushButton#fileLinkButton:hover {{
+    background-color: {p.bg_hover};
+    color: {p.accent_primary_hover};
+}}
+
 QPlainTextEdit#stepItemDetail {{
     background-color: transparent;
     color: {p.fg_muted};

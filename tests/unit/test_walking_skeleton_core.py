@@ -292,6 +292,9 @@ async def test_engine_tool_prompt_executes_read_file_and_persists_jsonl(tmp_path
     ]
     assert len(fn_outputs) == 1
     assert fn_outputs[0].tool_name == "read_file"
+    assert fn_outputs[0].file_path == "sample.txt"
+    assert fn_outputs[0].start_line is None
+    assert fn_outputs[0].end_line is None
     assert sample_text in fn_outputs[0].output
 
     completed_events = [ev for ev in events if isinstance(ev, TurnCompletedEvent)]

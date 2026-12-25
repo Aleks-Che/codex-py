@@ -7,10 +7,11 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QUrl
 from PySide6.QtWidgets import QApplication
 
 from codex_desktop.theme import DARK_PALETTE, LIGHT_PALETTE
+from codex_desktop.widgets.file_preview import FilePreviewRequest
 from codex_desktop.widgets.mission_panel import MissionInspectorWidget
 from codex_protocol import (
     EvaluationVerdict,
@@ -264,8 +265,25 @@ def test_populated_workflow_state_renders_all_sections() -> None:
 
     # References & Artifacts basenames and counts
     refs_text = widget.refs_artifacts_label.text()
-    assert "References (2): mission_spec.md, wireframe.png" in refs_text
-    assert "Artifacts (2): PLAN.json, REVIEW.json" in refs_text
+    assert "References (2): " in refs_text
+    assert "Artifacts (2): " in refs_text
+    assert "mission_spec.md" in refs_text
+    assert "wireframe.png" in refs_text
+    assert "PLAN.json" in refs_text
+    assert "REVIEW.json" in refs_text
+    assert "<a href=" in refs_text
+
+    previews: list[FilePreviewRequest] = []
+    widget.file_preview_requested.connect(
+        lambda request: previews.append(request)
+        if isinstance(request, FilePreviewRequest)
+        else None
+    )
+    widget.refs_artifacts_label.linkActivated.emit(
+        QUrl.fromLocalFile("/repo/docs/mission_spec.md").toString()
+    )
+    assert len(previews) == 1
+    assert previews[0].path == "/repo/docs/mission_spec.md"
 
     # Clearing failover notices hides the banner
     no_failover = _build_sample_state(failover_notices=[])

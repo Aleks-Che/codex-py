@@ -307,6 +307,108 @@ def test_grouped_work_steps_dropdown_and_flat_messages() -> None:
     assert re_group.detail_widgets[c_item.id].isHidden() is True
 
 
+def test_failed_work_steps_show_error_markers_tooltips_and_details() -> None:
+    _ensure_qapp()
+    ok_item = FunctionCallOutputItem(
+        tool_name="read_file",
+        output="ok",
+        status=ItemStatus.COMPLETED,
+    )
+    failed_tool = FunctionCallOutputItem(
+        tool_name="search_files",
+        output="Access denied: path is outside the workspace",
+        error="Access denied: path is outside the workspace",
+        status=ItemStatus.FAILED,
+    )
+    failed_command = CommandExecutionItem(
+        command="pytest -q",
+        cwd="/repo",
+        exit_code=2,
+        stdout="FAILED tests/test_demo.py",
+        stderr="AssertionError: expected 42\nFull traceback details",
+        error="Command exited with code 2",
+        status=ItemStatus.FAILED,
+    )
+    failed_edit = FileChangeItem(
+        changes=[FileChangeEntry(path="kh_lib.py", kind="modify")],
+        error="Patch failed: 'old_text' not found in 'kh_lib.py'.",
+        status=ItemStatus.FAILED,
+    )
+    group = WorkStepGroupWidget(
+        "errors",
+        [ok_item, failed_tool, failed_command, failed_edit],
+        expanded=True,
+    )
+    try:
+        assert group.header_text.startswith("✖")
+        ok_button = group.step_buttons[ok_item.id]
+        assert "✖" not in ok_button.text()
+        assert ok_button.property("status") == "normal"
+        assert ok_button.toolTip() == ""
+
+        for item, error in (
+            (failed_tool, "outside the workspace"),
+            (failed_command, "Command exited with code 2"),
+            (failed_edit, "old_text"),
+        ):
+            button = group.step_buttons[item.id]
+            assert button.text().endswith("✖")
+            assert button.property("status") == "error"
+            assert "Error details:" in button.toolTip()
+            assert error in button.toolTip()
+            assert error in group.detail_widgets[item.id].toPlainText()
+            assert group.detail_widgets[item.id].toolTip() == button.toolTip()
+
+        command_tooltip = group.step_buttons[failed_command.id].toolTip()
+        assert "AssertionError: expected 42" in command_tooltip
+        assert "FAILED tests/test_demo.py" in command_tooltip
+        assert failed_edit.id not in group.step_diff_labels
+    finally:
+        group.close()
+
+
+def test_file_edit_work_step_shows_colored_added_and_removed_line_counts() -> None:
+    _ensure_qapp()
+    first_diff = "\n".join(
+        [
+            "--- a/kh_lib.py",
+            "+++ b/kh_lib.py",
+            "@@ -1,2 +1,2 @@",
+            " keep = 1",
+            "-old_value = 2",
+            "+new_value = 20",
+            "+extra_value = 30",
+        ]
+    )
+    second_diff = "\n".join(
+        [
+            "--- a/helper.py",
+            "+++ b/helper.py",
+            "@@ -3 +3 @@",
+            "-before",
+            "+after",
+        ]
+    )
+    edit = FileChangeItem(
+        changes=[
+            FileChangeEntry(path="kh_lib.py", kind="modify", diff=first_diff),
+            FileChangeEntry(path="helper.py", kind="modify", diff=second_diff),
+        ],
+        status=ItemStatus.COMPLETED,
+    )
+    group = WorkStepGroupWidget("diff-stats", [edit], expanded=True)
+    try:
+        added_label, removed_label = group.step_diff_labels[edit.id]
+        assert added_label.text() == "+3"
+        assert removed_label.text() == "-2"
+        assert added_label.property("diff") == "add"
+        assert removed_label.property("diff") == "del"
+        assert added_label.objectName() == "stepItemDiffStats"
+        assert removed_label.objectName() == "stepItemDiffStats"
+    finally:
+        group.close()
+
+
 def test_commentary_messages_render_inline_and_split_work_groups() -> None:
     _ensure_qapp()
     panel = ChatPanelWidget()

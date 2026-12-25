@@ -290,6 +290,7 @@ InputItem = Annotated[
 class BaseThreadItem(BaseModel):
     id: str = Field(default_factory=lambda: _new_id("item"))
     status: ItemStatus = ItemStatus.IN_PROGRESS
+    error: str | None = None
     created_at: datetime = Field(default_factory=_utcnow)
 
 
@@ -397,6 +398,9 @@ class FunctionCallOutputItem(BaseThreadItem):
     tool_call_id: str = Field(default_factory=lambda: _new_id("call"))
     tool_name: str
     output: str = ""
+    file_path: str | None = None
+    start_line: int | None = None
+    end_line: int | None = None
 
 
 class WorkflowUpdateItem(BaseThreadItem):

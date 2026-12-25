@@ -41,6 +41,8 @@ from codex_protocol import (
     CommandExecutionItem,
     ExecDecision,
     ExecutionTrustMode,
+    FileChangeItem,
+    FunctionCallOutputItem,
     ItemStartedEvent,
     ItemStatus,
     ItemStatusChangedEvent,
@@ -212,6 +214,95 @@ async def test_c1_goal_verification_fails_closed_when_sandbox_unavailable(
     assert len(cmd_items) == 1
     assert cmd_items[0].status == ItemStatus.FAILED
     assert "Sandbox unavailable" in cmd_items[0].stderr
+
+
+async def test_failed_file_change_preserves_error_details_for_desktop(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    provider = _ScriptedProvider(
+        responses=[
+            [
+                ModelChunk(
+                    tool_calls=[
+                        {
+                            "id": "call_missing_patch",
+                            "name": "apply_patch",
+                            "arguments": {
+                                "path": "missing.py",
+                                "old_text": "before",
+                                "new_text": "after",
+                            },
+                        }
+                    ],
+                    finish_reason="tool_calls",
+                )
+            ],
+            [ModelChunk(text_delta="done", finish_reason="stop")],
+        ]
+    )
+    engine = CodexEngine(
+        provider=provider,
+        store=JsonlRolloutStore(sessions_dir=tmp_path / "sessions"),
+        config=CodexConfig(approval_policy=ApprovalPolicy.NEVER),
+    )
+    thread = await engine.start_thread(cwd=str(workspace), provider="scripted")
+    turn = await engine.run_turn(
+        thread_id=thread.id,
+        inputs=[TextInput(text="Patch a missing file")],
+    )
+
+    file_items = [item for item in turn.items if isinstance(item, FileChangeItem)]
+    assert len(file_items) == 1
+    assert file_items[0].status == ItemStatus.FAILED
+    assert file_items[0].error == "File not found: missing.py"
+
+
+async def test_read_file_preserves_path_and_requested_line_range_for_desktop(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "sample.py").write_text("one\ntwo\nthree\n", encoding="utf-8")
+    provider = _ScriptedProvider(
+        responses=[
+            [
+                ModelChunk(
+                    tool_calls=[
+                        {
+                            "id": "call_read_fragment",
+                            "name": "read_file",
+                            "arguments": {
+                                "path": "sample.py",
+                                "start_line": 2,
+                                "end_line": 3,
+                            },
+                        }
+                    ],
+                    finish_reason="tool_calls",
+                )
+            ],
+            [ModelChunk(text_delta="done", finish_reason="stop")],
+        ]
+    )
+    engine = CodexEngine(
+        provider=provider,
+        store=JsonlRolloutStore(sessions_dir=tmp_path / "sessions"),
+    )
+    thread = await engine.start_thread(cwd=str(workspace), provider="scripted")
+    turn = await engine.run_turn(
+        thread_id=thread.id,
+        inputs=[TextInput(text="Read a fragment")],
+    )
+
+    read_items = [
+        item
+        for item in turn.items
+        if isinstance(item, FunctionCallOutputItem) and item.tool_name == "read_file"
+    ]
+    assert len(read_items) == 1
+    assert read_items[0].file_path == "sample.py"
+    assert read_items[0].start_line == 2
+    assert read_items[0].end_line == 3
 
 
 # ---------------------------------------------------------------------------

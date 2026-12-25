@@ -366,6 +366,9 @@ _EN: dict[str, str] = {
     "chat.step.command_output": "Command Output",
     "chat.step.exit_code": " (exit {code})",
     "chat.step.edited": "Edited {paths}",
+    "chat.step.edited_plain": "Edited",
+    "chat.step.read_plain": "Read",
+    "chat.step.read_output": "Saved read_file output",
     "chat.step.files_fallback": "files",
     "chat.step.tool": "Tool: {name}",
     "chat.step.mcp": "MCP: {server}.{tool}",
@@ -381,6 +384,8 @@ _EN: dict[str, str] = {
     "chat.step.continue": "Continue",
     "chat.step.steer": "Steer",
     "chat.step.generic": "Step",
+    "chat.step.error_tooltip": "Error details:\n{error}",
+    "chat.step.error_generic": "Step failed or was declined.",
     "chat.role.you": "You",
     "chat.role.codex": "Codex",
     "chat.role.plan": "Plan",
@@ -450,6 +455,9 @@ _EN: dict[str, str] = {
     # ------------------------------------------------------------------
     # Diff Viewer (widgets/diff_viewer.py)
     # ------------------------------------------------------------------
+    "preview.lines_range": " · lines {start}-{end}",
+    "preview.no_diff": "(no textual diff available)",
+    "preview.read_error": "Unable to open '{path}': {error}",
     "diff.header": "Changed Files ({count})",
     "diff.header_plain": "Changed Files",
     "diff.total_stats_tooltip": "Total lines added and removed across all changed files",
@@ -1197,6 +1205,9 @@ _RU: dict[str, str] = {
     "chat.step.command_output": "Вывод команды",
     "chat.step.exit_code": " (код {code})",
     "chat.step.edited": "Изменено: {paths}",
+    "chat.step.edited_plain": "Изменено",
+    "chat.step.read_plain": "Прочитано",
+    "chat.step.read_output": "Сохранённый вывод read_file",
     "chat.step.files_fallback": "файлы",
     "chat.step.tool": "Инструмент: {name}",
     "chat.step.mcp": "MCP: {server}.{tool}",
@@ -1212,6 +1223,8 @@ _RU: dict[str, str] = {
     "chat.step.continue": "Продолжить",
     "chat.step.steer": "Скорректировать",
     "chat.step.generic": "Шаг",
+    "chat.step.error_tooltip": "Подробности ошибки:\n{error}",
+    "chat.step.error_generic": "Шаг завершился ошибкой или был отклонён.",
     "chat.role.you": "Вы",
     "chat.role.codex": "Codex",
     "chat.role.plan": "План",
@@ -1285,6 +1298,9 @@ _RU: dict[str, str] = {
     # ------------------------------------------------------------------
     # Diff Viewer (widgets/diff_viewer.py)
     # ------------------------------------------------------------------
+    "preview.lines_range": " · строки {start}-{end}",
+    "preview.no_diff": "(текстовый diff недоступен)",
+    "preview.read_error": "Не удалось открыть «{path}»: {error}",
     "diff.header": "Изменённые файлы ({count})",
     "diff.header_plain": "Изменённые файлы",
     "diff.total_stats_tooltip": "Всего добавлено и удалено строк по всем изменённым файлам",

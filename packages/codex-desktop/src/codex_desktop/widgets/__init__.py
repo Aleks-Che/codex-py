@@ -11,6 +11,12 @@ from codex_desktop.widgets.chat_panel import (
     WorkStepGroupWidget,
 )
 from codex_desktop.widgets.diff_viewer import DiffSyntaxHighlighter, NativeDiffPanelWidget
+from codex_desktop.widgets.file_preview import (
+    FilePreviewRequest,
+    FilePreviewWidget,
+    MiddleClickClosingTabBar,
+    file_display_name,
+)
 from codex_desktop.widgets.mission_panel import MissionInspectorWidget
 from codex_desktop.widgets.settings_dialog import (
     BUILTIN_PROVIDER_IDS,
@@ -29,8 +35,11 @@ __all__ = [
     "ChatPanelWidget",
     "CollapsibleItemWidget",
     "DiffSyntaxHighlighter",
+    "FilePreviewRequest",
+    "FilePreviewWidget",
     "ForkSessionDialog",
     "MessageCardWidget",
+    "MiddleClickClosingTabBar",
     "MissionInspectorWidget",
     "NativeDiffPanelWidget",
     "ProjectDialog",
@@ -40,4 +49,5 @@ __all__ = [
     "SubagentsPanelWidget",
     "WorkStepGroupWidget",
     "WorktreesDialog",
+    "file_display_name",
 ]

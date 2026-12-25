@@ -3,13 +3,25 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from dataclasses import dataclass
 from dataclasses import field as dc_field
 from functools import partial
+from html import escape as html_escape
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, QStringListModel, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QEvent,
+    QPointF,
+    QRectF,
+    QSize,
+    QStringListModel,
+    Qt,
+    QTimer,
+    QUrl,
+    Signal,
+)
 from PySide6.QtGui import (
     QColor,
     QDragEnterEvent,
@@ -40,9 +52,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from codex_core import count_diff_line_stats
 from codex_desktop.i18n import get_language, tr
 from codex_desktop.state import ThreadRunState, ThreadUiModel, TurnCompletionStats
 from codex_desktop.theme import ThemeName
+from codex_desktop.widgets.file_preview import (
+    FilePreviewRequest,
+    file_display_name,
+    file_link_html,
+    local_path_from_link,
+)
 from codex_protocol import (
     AgentMessageItem,
     ApprovalDecision,
@@ -930,6 +949,32 @@ def _format_turn_metrics_footer(stats: TurnCompletionStats) -> str:
     return "  ·  ".join(parts)
 
 
+_READ_OUTPUT_LINES_RE = re.compile(r"^\[Lines (\d+)-(\d+)(?: of \d+)?(?: \(truncated\))?\]")
+
+
+def _legacy_read_preview_request(item: FunctionCallOutputItem) -> FilePreviewRequest:
+    """Open pre-metadata read output without inventing a filename absent from old rollouts."""
+    display_name = tr("chat.step.read_output")
+    start_line: int | None = None
+    end_line: int | None = None
+    match = _READ_OUTPUT_LINES_RE.match(item.output)
+    if match is not None:
+        display_name += tr(
+            "preview.lines_range",
+            start=int(match.group(1)),
+            end=int(match.group(2)),
+        )
+        start_line = 2  # Skip the synthetic [Lines ...] header; highlight captured code only.
+        end_line = max(2, len(item.output.splitlines()))
+    return FilePreviewRequest(
+        path=item.id,
+        start_line=start_line,
+        end_line=end_line,
+        display_name=display_name,
+        content=item.output,
+    )
+
+
 def _summarize_step(item: ThreadItem) -> tuple[str, str, bool]:
     """Return ``(short_title, detail_body, is_monospace)`` for a single work step."""
     if isinstance(item, ReasoningItem):
@@ -946,11 +991,15 @@ def _summarize_step(item: ThreadItem) -> tuple[str, str, bool]:
         )
         return (f"$ {preview}{exit_part}", _format_command_body(item), True)
     if isinstance(item, FileChangeItem):
-        paths = ", ".join(c.path for c in item.changes) or tr("chat.step.files_fallback")
         body = "\n\n".join(c.diff or f"[{c.kind}] {c.path}" for c in item.changes)
-        return (tr("chat.step.edited", paths=paths), body, True)
+        return (tr("chat.step.edited_plain"), body, True)
     if isinstance(item, FunctionCallOutputItem):
-        return (tr("chat.step.tool", name=item.tool_name), item.output.strip(), True)
+        title = (
+            tr("chat.step.read_plain")
+            if item.tool_name == "read_file"
+            else tr("chat.step.tool", name=item.tool_name)
+        )
+        return (title, item.output.strip(), True)
     if isinstance(item, McpToolCallItem):
         body = f"args: {json.dumps(item.arguments, indent=2)}\n\n{item.result}".strip()
         return (tr("chat.step.mcp", server=item.server, tool=item.tool), body, True)
@@ -1017,11 +1066,21 @@ def _summarize_step(item: ThreadItem) -> tuple[str, str, bool]:
     return (tr("chat.step.generic"), str(item), False)
 
 
+def _step_error_detail(item: ThreadItem, body: str) -> str:
+    """Combine a persisted tool error with any captured output for the hover/detail view."""
+    error = (item.error or "").strip()
+    detail = body.strip()
+    if error and error not in detail:
+        return f"{error}\n\n{detail}" if detail else error
+    return detail or error
+
+
 class WorkStepGroupWidget(QWidget):
     """Codex-style collapsible phase dropdown with nested per-step dropdowns."""
 
     expanded_changed = Signal(str, bool)
     step_expanded_changed = Signal(str, bool)
+    file_preview_requested = Signal(object)
 
     def __init__(
         self,
@@ -1055,6 +1114,9 @@ class WorkStepGroupWidget(QWidget):
         self._step_buttons: dict[str, QPushButton] = {}
         self._step_titles: dict[str, str] = {}
         self._step_has_detail: dict[str, bool] = {}
+        self._step_errors: dict[str, str] = {}
+        self._step_diff_labels: dict[str, tuple[QLabel, QLabel]] = {}
+        self._step_file_links: dict[str, list[QPushButton]] = {}
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 2, 0, 2)
@@ -1116,6 +1178,15 @@ class WorkStepGroupWidget(QWidget):
     def detail_widgets(self) -> dict[str, QPlainTextEdit]:
         return self._detail_widgets
 
+    @property
+    def step_diff_labels(self) -> dict[str, tuple[QLabel, QLabel]]:
+        """Return ``(added, removed)`` labels for file-edit steps."""
+        return self._step_diff_labels
+
+    @property
+    def step_file_links(self) -> dict[str, list[QPushButton]]:
+        return self._step_file_links
+
     def is_step_expanded(self, item_id: str) -> bool:
         btn = self._step_buttons.get(item_id)
         return bool(
@@ -1132,9 +1203,34 @@ class WorkStepGroupWidget(QWidget):
     def set_expanded(self, expanded: bool) -> None:
         self._header_btn.setChecked(expanded)
 
+    def _add_file_link(
+        self,
+        row: QHBoxLayout,
+        item_id: str,
+        request: FilePreviewRequest,
+    ) -> None:
+        link = QPushButton(self._body_frame)
+        link.setObjectName("fileLinkButton")
+        display_name = request.display_name or file_display_name(request.path)
+        link.setText(f"📄 {display_name}")
+        font = link.font()
+        font.setUnderline(True)
+        link.setFont(font)
+        link.setToolTip(display_name)
+        link.setCursor(Qt.CursorShape.PointingHandCursor)
+        link.clicked.connect(
+            lambda _checked=False, preview=request: self.file_preview_requested.emit(preview)
+        )
+        row.addWidget(link)
+        self._step_file_links.setdefault(item_id, []).append(link)
+
     def _add_step_entry(self, item: ThreadItem) -> None:
         title, body, monospace = _summarize_step(item)
         self._latest_summary = title
+        is_failed = item.status in {ItemStatus.FAILED, ItemStatus.DECLINED}
+        if is_failed:
+            body = _step_error_detail(item, body) or tr("chat.step.error_generic")
+            self._step_errors[item.id] = body
         has_detail = bool(body)
         step_expanded = has_detail and (item.id in self._expanded_steps)
 
@@ -1143,15 +1239,65 @@ class WorkStepGroupWidget(QWidget):
 
         toggle_btn = QPushButton(self._body_frame)
         toggle_btn.setObjectName("stepItemToggle")
+        toggle_btn.setProperty("status", "error" if is_failed else "normal")
         toggle_btn.setCheckable(has_detail)
         toggle_btn.setChecked(step_expanded)
         toggle_btn.setEnabled(has_detail)
         toggle_btn.setCursor(
             Qt.CursorShape.PointingHandCursor if has_detail else Qt.CursorShape.ArrowCursor
         )
+        if is_failed:
+            toggle_btn.setToolTip(tr("chat.step.error_tooltip", error=body))
         toggle_btn.toggled.connect(partial(self._on_step_toggled, item.id))
-        self._body_layout.addWidget(toggle_btn)
         self._step_buttons[item.id] = toggle_btn
+
+        step_row = QHBoxLayout()
+        step_row.setContentsMargins(0, 0, 0, 0)
+        step_row.setSpacing(6)
+        step_row.addWidget(toggle_btn)
+        if isinstance(item, FunctionCallOutputItem) and item.tool_name == "read_file":
+            if item.file_path:
+                self._add_file_link(
+                    step_row,
+                    item.id,
+                    FilePreviewRequest(
+                        path=item.file_path,
+                        start_line=item.start_line,
+                        end_line=item.end_line,
+                    ),
+                )
+            elif item.output.strip():
+                self._add_file_link(
+                    step_row,
+                    item.id,
+                    _legacy_read_preview_request(item),
+                )
+        elif isinstance(item, FileChangeItem):
+            for change in item.changes:
+                if change.path:
+                    self._add_file_link(
+                        step_row,
+                        item.id,
+                        FilePreviewRequest(path=change.path, diff=change.diff),
+                    )
+        if isinstance(item, FileChangeItem) and not is_failed:
+            added = 0
+            removed = 0
+            for change in item.changes:
+                change_added, change_removed = count_diff_line_stats(change.diff)
+                added += change_added
+                removed += change_removed
+            added_label = QLabel(f"+{added}", self._body_frame)
+            added_label.setObjectName("stepItemDiffStats")
+            added_label.setProperty("diff", "add")
+            removed_label = QLabel(f"-{removed}", self._body_frame)
+            removed_label.setObjectName("stepItemDiffStats")
+            removed_label.setProperty("diff", "del")
+            step_row.addWidget(added_label)
+            step_row.addWidget(removed_label)
+            self._step_diff_labels[item.id] = (added_label, removed_label)
+        step_row.addStretch(1)
+        self._body_layout.addLayout(step_row)
 
         detail_edit = QPlainTextEdit(self._body_frame)
         detail_edit.setObjectName("stepItemDetail")
@@ -1163,6 +1309,8 @@ class WorkStepGroupWidget(QWidget):
             detail_edit.setFont(mono)
         detail_edit.setPlainText(body)
         detail_edit.setVisible(step_expanded)
+        if is_failed:
+            detail_edit.setToolTip(toggle_btn.toolTip())
         self._body_layout.addWidget(detail_edit)
         self._detail_widgets[item.id] = detail_edit
 
@@ -1173,12 +1321,13 @@ class WorkStepGroupWidget(QWidget):
         if btn is None:
             return
         title = self._step_titles.get(item_id, tr("chat.step.generic"))
+        error_suffix = "  ✖" if item_id in self._step_errors else ""
         has_detail = self._step_has_detail.get(item_id, False)
         if not has_detail:
-            btn.setText(f"• {title}")
+            btn.setText(f"• {title}{error_suffix}")
             return
         chevron = "▾" if btn.isChecked() else "▸"
-        btn.setText(f"{chevron} {title}")
+        btn.setText(f"{chevron} {title}{error_suffix}")
 
     def _on_step_toggled(self, item_id: str, checked: bool) -> None:
         if checked:
@@ -1272,6 +1421,7 @@ class MessageCardWidget(QFrame):
     fork_requested = Signal(str)  # (item_id)
     copy_requested = Signal(str, str)  # (item_id, raw_text)
     copy_session_requested = Signal(str)  # (item_id)
+    file_preview_requested = Signal(str)  # local file path
 
     def __init__(
         self,
@@ -1692,6 +1842,21 @@ class MessageCardWidget(QFrame):
             btn.setVisible(False)
         super().leaveEvent(event)
 
+    @property
+    def browser(self) -> QTextBrowser:
+        return self._browser
+
+    def set_html_with_file_links(self, html_text: str) -> None:
+        """Render trusted escaped message HTML and route local file anchors to the preview."""
+        self._browser.setOpenExternalLinks(False)
+        self._browser.anchorClicked.connect(self._on_file_anchor_clicked)
+        self._browser.setHtml(html_text)
+        self._sync_height()
+
+    def _on_file_anchor_clicked(self, url: QUrl) -> None:
+        if url.isLocalFile():
+            self.file_preview_requested.emit(url.toLocalFile())
+
     def set_text(self, text: str) -> None:
         self._raw_text = text
         if self._use_markdown:
@@ -2051,6 +2216,28 @@ def _format_user_item_text(item: UserMessageItem) -> str:
     return "\n".join(p for p in parts if p)
 
 
+def _format_user_item_html(item: UserMessageItem) -> str:
+    """Render user content safely, turning local attachments into recognizable file links."""
+    parts: list[str] = []
+    for entry in item.content:
+        if entry.type == "text":
+            parts.append(html_escape(entry.text).replace("\n", "<br>"))
+        elif entry.type == "localImage":
+            parts.append(file_link_html(entry.path))
+        elif entry.type == "image":
+            parts.append(html_escape(tr("chat.item.image_url", url=entry.url)))
+        elif entry.type == "mention":
+            if entry.kind == "file":
+                parts.append(file_link_html(entry.target))
+            else:
+                parts.append(html_escape(f"@{entry.target}"))
+        elif entry.type == "skill":
+            parts.append(html_escape(f"/{entry.name} {entry.arguments}".strip()))
+        elif entry.type == "externalMessage":
+            parts.append(html_escape(f"[{entry.tool_name}] {entry.content}"))
+    return "<br>".join(part for part in parts if part)
+
+
 def _format_command_body(item: CommandExecutionItem) -> str:
     chunks: list[str] = [f"$ {item.command}", f"cwd: {item.cwd}"]
     if item.stdout:
@@ -2101,6 +2288,7 @@ def _item_render_signature(item: ThreadItem) -> tuple[object, ...]:
             "cmd",
             item.id,
             item.status.value,
+            item.error,
             item.exit_code,
             len(item.stdout),
             len(item.stderr),
@@ -2110,10 +2298,24 @@ def _item_render_signature(item: ThreadItem) -> tuple[object, ...]:
             "file",
             item.id,
             item.status.value,
-            tuple((c.path, c.kind, len(c.diff)) for c in item.changes),
+            item.error,
+            tuple(
+                (c.path, c.kind, len(c.diff), count_diff_line_stats(c.diff))
+                for c in item.changes
+            ),
         )
     if isinstance(item, FunctionCallOutputItem):
-        return ("tool", item.id, item.status.value, item.tool_name, len(item.output))
+        return (
+            "tool",
+            item.id,
+            item.status.value,
+            item.error,
+            item.tool_name,
+            len(item.output),
+            item.file_path,
+            item.start_line,
+            item.end_line,
+        )
     if isinstance(item, PlanItem):
         return ("plan", item.id, item.status.value, len(item.markdown))
     if isinstance(item, WorkflowUpdateItem):
@@ -2125,7 +2327,7 @@ def _item_render_signature(item: ThreadItem) -> tuple[object, ...]:
             item.iteration,
             item.summary,
         )
-    return (type(item).__name__, item.id, item.status.value)
+    return (type(item).__name__, item.id, item.status.value, item.error)
 
 
 class ChatPanelWidget(QWidget):
@@ -2146,6 +2348,7 @@ class ChatPanelWidget(QWidget):
     interrupt_requested = Signal()
     approval_decided = Signal(str, str)
     auto_approve_toggled = Signal(bool)
+    file_preview_requested = Signal(object)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -2258,6 +2461,10 @@ class ChatPanelWidget(QWidget):
         self._attachments_bar = QLabel("", composer_frame)
         self._attachments_bar.setObjectName("attachmentsBar")
         self._attachments_bar.setWordWrap(True)
+        self._attachments_bar.setTextFormat(Qt.TextFormat.RichText)
+        self._attachments_bar.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        self._attachments_bar.setOpenExternalLinks(False)
+        self._attachments_bar.linkActivated.connect(self._on_attachment_link_activated)
         self._attachments_bar.setVisible(False)
         composer_layout.addWidget(self._attachments_bar)
 
@@ -2757,6 +2964,7 @@ class ChatPanelWidget(QWidget):
                 )
                 group_widget.expanded_changed.connect(self._on_group_expanded_changed)
                 group_widget.step_expanded_changed.connect(self._on_step_expanded_changed)
+                group_widget.file_preview_requested.connect(self.file_preview_requested.emit)
                 insert_index = max(0, self._messages_layout.count() - 1)
                 self._messages_layout.insertWidget(insert_index, group_widget)
                 self._step_groups.append(group_widget)
@@ -2984,6 +3192,8 @@ class ChatPanelWidget(QWidget):
             card.copy_requested.connect(self._on_message_copied)
             card.edit_submitted.connect(self._on_edit_message_submitted)
             card.regenerate_requested.connect(self._on_regenerate_requested)
+            card.set_html_with_file_links(_format_user_item_html(item))
+            card.file_preview_requested.connect(self._on_attachment_preview_requested)
             return card
         if isinstance(item, AgentMessageItem):
             is_commentary = item.phase == "commentary"
@@ -3113,15 +3323,22 @@ class ChatPanelWidget(QWidget):
         self._attachments.clear()
         self._refresh_attachments_bar()
 
+    def _on_attachment_link_activated(self, link: str) -> None:
+        self._on_attachment_preview_requested(local_path_from_link(link))
+
+    def _on_attachment_preview_requested(self, path: str) -> None:
+        if path:
+            self.file_preview_requested.emit(FilePreviewRequest(path=path))
+
     def _refresh_attachments_bar(self) -> None:
         if not self._attachments:
             self._attachments_bar.clear()
             self._attachments_bar.setVisible(False)
             self._clear_attachments_btn.setVisible(False)
             return
-        names = ", ".join(Path(p).name for p in self._attachments)
+        links = ", ".join(file_link_html(path) for path in self._attachments)
         self._attachments_bar.setText(
-            tr("chat.composer.attachments_label", count=len(self._attachments), names=names)
+            tr("chat.composer.attachments_label", count=len(self._attachments), names=links)
         )
         self._attachments_bar.setVisible(True)
         self._clear_attachments_btn.setVisible(True)

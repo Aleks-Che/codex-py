@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QSplitter,
     QStatusBar,
+    QTabBar,
     QTabWidget,
     QToolButton,
     QVBoxLayout,
@@ -67,7 +68,10 @@ from codex_desktop.theme import (
 )
 from codex_desktop.widgets import (
     ChatPanelWidget,
+    FilePreviewRequest,
+    FilePreviewWidget,
     ForkSessionDialog,
+    MiddleClickClosingTabBar,
     MissionInspectorWidget,
     NativeDiffPanelWidget,
     ProjectSidebarWidget,
@@ -75,6 +79,7 @@ from codex_desktop.widgets import (
     SubagentsPanelWidget,
     SubagentSummary,
     WorktreesDialog,
+    file_display_name,
 )
 from codex_protocol import (
     ApprovalDecision,
@@ -239,6 +244,7 @@ class CodexMainWindow(QMainWindow):
         self._available_models: list[str] = []
         self._available_models_by_provider: dict[str, list[str]] = {}
         self._last_workflow_phase_by_thread: dict[str, WorkflowPhase | None] = {}
+        self._file_preview_tabs: dict[str, FilePreviewWidget] = {}
 
         if controller is None:
             self._controller = DesktopBackendController(
@@ -335,6 +341,10 @@ class CodexMainWindow(QMainWindow):
     @property
     def right_tabs(self) -> QTabWidget:
         return self._right_tabs
+
+    @property
+    def file_preview_tabs(self) -> dict[str, FilePreviewWidget]:
+        return self._file_preview_tabs
 
     @property
     def workflow_bar(self) -> QFrame:
@@ -521,6 +531,8 @@ class CodexMainWindow(QMainWindow):
 
         self._right_tabs = QTabWidget(self._splitter)
         self._right_tabs.setObjectName("rightPaneTabs")
+        self._right_tabs.setTabBar(MiddleClickClosingTabBar(self._right_tabs))
+        self._right_tabs.setTabsClosable(True)
         self._diff_viewer = NativeDiffPanelWidget(self._right_tabs)
         self._mission_inspector = MissionInspectorWidget(
             self._right_tabs,
@@ -533,6 +545,12 @@ class CodexMainWindow(QMainWindow):
         self._right_tabs.addTab(self._diff_viewer, tr("window.tab.diff"))
         self._right_tabs.addTab(self._mission_inspector, tr("window.tab.mission"))
         self._right_tabs.addTab(self._subagents_panel, tr("window.tab.subagents"))
+        for permanent_index in range(3):
+            self._right_tabs.tabBar().setTabButton(
+                permanent_index,
+                QTabBar.ButtonPosition.RightSide,
+                None,
+            )
         self._right_tabs.setTabEnabled(2, False)
 
         # Hidden provider state backing the combined Model/Reasoning selector.
@@ -615,6 +633,10 @@ class CodexMainWindow(QMainWindow):
         status_bar.addPermanentWidget(self._token_label)
 
     def _wire_signals(self) -> None:
+        self._right_tabs.tabCloseRequested.connect(self._close_file_preview_tab)
+        tab_bar = self._right_tabs.tabBar()
+        if isinstance(tab_bar, MiddleClickClosingTabBar):
+            tab_bar.middle_click_requested.connect(self._close_file_preview_tab)
         self._mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         self._workflow_strategy_combo.currentIndexChanged.connect(
             self._on_workflow_strategy_changed
@@ -661,6 +683,7 @@ class CodexMainWindow(QMainWindow):
         self._chat_panel.auto_approve_toggled.connect(self._on_auto_approve_toggled)
         self._chat_panel.interrupt_requested.connect(self._on_interrupt_requested)
         self._chat_panel.approval_decided.connect(self._on_approval_decided)
+        self._chat_panel.file_preview_requested.connect(self._on_file_preview_requested)
 
         # Mission Inspector signals -> workflow controller actions
         self._mission_inspector.pause_requested.connect(self._on_workflow_pause_requested)
@@ -670,6 +693,7 @@ class CodexMainWindow(QMainWindow):
         self._mission_inspector.attach_reference_requested.connect(
             self._on_attach_workflow_reference
         )
+        self._mission_inspector.file_preview_requested.connect(self._on_file_preview_requested)
 
         # Inline diff comments -> chat prompt composer
         self._diff_viewer.inline_comment_requested.connect(
@@ -1202,6 +1226,8 @@ class CodexMainWindow(QMainWindow):
         self._diff_viewer.set_theme_mode(theme)
         self._mission_inspector.set_theme_mode(theme)
         self._subagents_panel.set_theme_mode(theme)
+        for preview in self._file_preview_tabs.values():
+            preview.set_theme_mode(theme)
         style = self.style()
         if style is not None:
             style.unpolish(self)
@@ -1317,6 +1343,8 @@ class CodexMainWindow(QMainWindow):
         self._diff_viewer.retranslate_ui()
         self._mission_inspector.retranslate_ui()
         self._subagents_panel.retranslate_ui()
+        for preview in self._file_preview_tabs.values():
+            preview.retranslate_ui()
 
     def set_available_models(self, models: list[str], *, provider_id: str | None = None) -> None:
         """Update model suggestions for one provider without leaking them into other providers."""
@@ -2755,6 +2783,63 @@ class CodexMainWindow(QMainWindow):
 
     def _on_refresh_git_changes(self) -> None:
         self._schedule_git_diff_refresh()
+
+    def _on_file_preview_requested(self, request: object) -> None:
+        if not isinstance(request, FilePreviewRequest) or not request.path.strip():
+            return
+        path = Path(request.path).expanduser()
+        if request.content is None:
+            if not path.is_absolute():
+                path = Path(self._active_workspace_cwd()) / path
+            resolved_path = str(path.resolve())
+        else:
+            resolved_path = request.path
+        resolved_request = FilePreviewRequest(
+            path=resolved_path,
+            start_line=request.start_line,
+            end_line=request.end_line,
+            diff=request.diff,
+            display_name=request.display_name,
+            content=request.content,
+        )
+        normalized_path = os.path.normcase(resolved_request.path)
+        preview_kind = (
+            "captured"
+            if resolved_request.content is not None
+            else ("diff" if resolved_request.diff is not None else "file")
+        )
+        key = (
+            f"{normalized_path}|{preview_kind}|"
+            f"{resolved_request.start_line}|{resolved_request.end_line}"
+        )
+        preview = self._file_preview_tabs.get(key)
+        if preview is None or self._right_tabs.indexOf(preview) < 0:
+            preview = FilePreviewWidget(self._right_tabs, theme=self._current_theme)
+            self._file_preview_tabs[key] = preview
+            index = self._right_tabs.addTab(
+                preview,
+                resolved_request.display_name or file_display_name(resolved_request.path),
+            )
+            self._right_tabs.setTabToolTip(index, resolved_request.path)
+        preview.set_request(resolved_request)
+        self._right_tabs.setCurrentWidget(preview)
+
+    def _close_file_preview_tab(self, index: int) -> None:
+        widget = self._right_tabs.widget(index)
+        if not isinstance(widget, FilePreviewWidget):
+            return
+        key = next(
+            (
+                candidate
+                for candidate, preview in self._file_preview_tabs.items()
+                if preview is widget
+            ),
+            None,
+        )
+        if key is not None:
+            self._file_preview_tabs.pop(key, None)
+        self._right_tabs.removeTab(index)
+        widget.deleteLater()
 
     def _on_diff_file_selected(self, rel_path: str) -> None:
         cwd = self._active_workspace_cwd()

@@ -991,6 +991,7 @@ class LongHorizonRunner:
         async def _decline(message: str) -> dict[str, Any]:
             _set_execution_status(item, ToolExecutionStatus.DECLINED)
             item.status = ItemStatus.DECLINED
+            item.error = message
             if isinstance(item, CommandExecutionItem):
                 item.stderr = message
             elif hasattr(item, "output"):

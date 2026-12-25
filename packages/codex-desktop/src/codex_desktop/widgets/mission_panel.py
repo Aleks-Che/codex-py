@@ -18,6 +18,11 @@ from PySide6.QtWidgets import (
 
 from codex_desktop.i18n import tr
 from codex_desktop.theme import THEME_PALETTES, ThemeName, ThemePalette
+from codex_desktop.widgets.file_preview import (
+    FilePreviewRequest,
+    file_link_html,
+    local_path_from_link,
+)
 from codex_protocol import (
     EvaluationVerdict,
     MilestoneStatus,
@@ -61,14 +66,6 @@ def _repolish(widget: QWidget) -> None:
         style.unpolish(widget)
         style.polish(widget)
     widget.update()
-
-
-def _basename(path_str: str) -> str:
-    """Extract the final path component across both POSIX and Windows separators."""
-    cleaned = path_str.rstrip("/\\")
-    if not cleaned:
-        return path_str
-    return cleaned.replace("\\", "/").rsplit("/", 1)[-1]
 
 
 def _format_score(score: float) -> str:
@@ -220,8 +217,12 @@ def _format_checkpoint_tooltip(cp: WorkflowCheckpointRecord, best_checkpoint_id:
 
 def _format_refs_artifacts(references: list[str], artifacts: list[str]) -> str:
     none_text = tr("common.none")
-    ref_summary = ", ".join(_basename(path) for path in references) if references else none_text
-    art_summary = ", ".join(_basename(path) for path in artifacts) if artifacts else none_text
+    ref_summary = (
+        ", ".join(file_link_html(path) for path in references) if references else none_text
+    )
+    art_summary = (
+        ", ".join(file_link_html(path) for path in artifacts) if artifacts else none_text
+    )
     return tr(
         "mission.refs_artifacts_body",
         ref_count=len(references),
@@ -431,6 +432,7 @@ class MissionInspectorWidget(QWidget):
     cancel_requested = Signal()
     rollback_requested = Signal(str)
     attach_reference_requested = Signal()
+    file_preview_requested = Signal(object)
 
     def __init__(self, parent: QWidget | None = None, *, theme: ThemeName = "dark") -> None:
         super().__init__(parent)
@@ -661,6 +663,12 @@ class MissionInspectorWidget(QWidget):
         self._refs_artifacts_label.setObjectName("missionRefsArtifactsLabel")
         self._refs_artifacts_label.setWordWrap(True)
         self._refs_artifacts_label.setProperty("secondary", True)
+        self._refs_artifacts_label.setTextFormat(Qt.TextFormat.RichText)
+        self._refs_artifacts_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextBrowserInteraction
+        )
+        self._refs_artifacts_label.setOpenExternalLinks(False)
+        self._refs_artifacts_label.linkActivated.connect(self._on_reference_link_activated)
         refs_layout.addWidget(self._refs_artifacts_label)
         content_layout.addWidget(refs_card)
 
@@ -954,6 +962,11 @@ class MissionInspectorWidget(QWidget):
             self._checkpoints_list.blockSignals(False)
 
         self._sync_rollback_button()
+
+    def _on_reference_link_activated(self, link: str) -> None:
+        path = local_path_from_link(link)
+        if path:
+            self.file_preview_requested.emit(FilePreviewRequest(path=path))
 
     def _render_refs_artifacts(self, state: WorkflowState) -> None:
         self._refs_artifacts_label.setText(

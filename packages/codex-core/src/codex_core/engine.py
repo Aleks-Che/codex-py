@@ -397,6 +397,32 @@ def _build_tool_item(
         summary = f"Web search: {detail}" if detail else "Web search"
         return item, "mcpToolCall", summary
 
+    if tool_name == "read_file":
+        raw_path = arguments.get("path")
+        path_str = raw_path if isinstance(raw_path, str) and raw_path.strip() else ""
+        raw_start = arguments.get("start_line")
+        raw_end = arguments.get("end_line")
+        start_line = (
+            raw_start
+            if isinstance(raw_start, int) and not isinstance(raw_start, bool) and raw_start > 0
+            else None
+        )
+        end_line = (
+            raw_end
+            if isinstance(raw_end, int) and not isinstance(raw_end, bool) and raw_end > 0
+            else None
+        )
+        item = FunctionCallOutputItem(
+            tool_call_id=tool_call_id,
+            tool_name=tool_name,
+            output="",
+            file_path=path_str or None,
+            start_line=start_line,
+            end_line=end_line,
+            status=ItemStatus.IN_PROGRESS,
+        )
+        return item, "mcpToolCall", f"Read file: {path_str or tool_name}"
+
     item = FunctionCallOutputItem(
         tool_call_id=tool_call_id,
         tool_name=tool_name,
@@ -423,6 +449,7 @@ def _populate_completed_tool_item(
     exec_status: ToolExecutionStatus,
 ) -> None:
     item.status = item_status
+    item.error = result.output if result.is_error else None
     _set_execution_status(item, exec_status)
 
     if isinstance(item, CommandExecutionItem):
@@ -484,6 +511,12 @@ def _populate_completed_tool_item(
         if isinstance(raw_results, list):
             item.results = [r for r in raw_results if isinstance(r, dict)]
         item.output = result.output
+    elif isinstance(item, FunctionCallOutputItem):
+        item.output = result.output
+        if item.tool_name == "read_file":
+            meta_path = result.metadata.get("path")
+            if isinstance(meta_path, str) and meta_path.strip():
+                item.file_path = meta_path.strip()
     else:
         item.output = result.output
 
@@ -2606,6 +2639,7 @@ class CodexEngine:
     ) -> tuple[ToolThreadItem, dict[str, Any]]:
         _set_execution_status(item, ToolExecutionStatus.DECLINED)
         item.status = ItemStatus.DECLINED
+        item.error = message
         if isinstance(item, FunctionCallOutputItem | WebSearchItem):
             item.output = message
         elif isinstance(item, CommandExecutionItem):
@@ -2794,6 +2828,7 @@ class CodexEngine:
             if decision == ApprovalDecision.CANCEL:
                 _set_execution_status(item, ToolExecutionStatus.DECLINED)
                 item.status = ItemStatus.DECLINED
+                item.error = "Tool execution cancelled by approval gate"
                 await self._emit(
                     thread,
                     ItemStatusChangedEvent(
