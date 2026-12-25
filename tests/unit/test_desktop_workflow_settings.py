@@ -8,6 +8,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication, QScrollArea
 
+from codex_core import ProviderProbeResult
 from codex_desktop.widgets.settings_dialog import SettingsDialog
 from codex_protocol import (
     CodexConfig,
@@ -208,41 +209,51 @@ def test_failover_queue_editors_add_reorder_toggle_remove_and_provider_sync() ->
     cfg.model_providers["ollama"].models = [
         ProviderModelConfig(id="qwen2.5-coder:14b"),
     ]
+    cfg.model_providers["lmstudio"].models = [
+        ProviderModelConfig(id="deepseek-r1"),
+    ]
+    cfg.model_providers["lmstudio"].show_in_chat = False
 
     dialog = SettingsDialog(cfg)
     try:
-        # 1. Verify adding a provider & model in Tab 0 refreshes queue editor dropdowns live
+        # 1. Adding a provider/model refreshes the grouped queue picker, not probe-only models.
         new_pid = dialog.add_preset("openrouter")
         dialog.add_provider_model(ProviderModelConfig(id="anthropic/claude-sonnet-4"))
+        dialog.apply_probe_result(
+            ProviderProbeResult(ok=True, models=["anthropic/discovered-only"])
+        )
         dialog.tabs.setCurrentIndex(3)
         app.processEvents()
 
         gen = dialog.general_failover_editor
-        provider_items = [
-            gen.provider_combo.itemText(i) for i in range(gen.provider_combo.count())
-        ]
-        assert new_pid in provider_items
-
-        gen.provider_combo.setCurrentText(new_pid)
-        app.processEvents()
-        model_items = [gen.model_combo.itemText(i) for i in range(gen.model_combo.count())]
-        assert "anthropic/claude-sonnet-4" in model_items
+        assert not hasattr(gen, "provider_combo")
+        assert not hasattr(gen, "model_combo")
+        gen._rebuild_model_picker_menu()
+        provider_action = next(
+            action
+            for action in gen.model_picker_menu.actions()
+            if new_pid in action.text()
+        )
+        provider_menu = provider_action.menu()
+        assert provider_menu is not None
+        model_labels = [action.text() for action in provider_menu.actions()]
+        assert model_labels == ["anthropic/claude-sonnet-4"]
+        model_action = provider_menu.actions()[0]
+        model_action.trigger()
+        assert gen.model_picker_button.text() == "anthropic/claude-sonnet-4"
 
         # 2. General Failover queue: add 3 entries via UI controls, reorder, toggle, remove
-        gen.provider_combo.setCurrentText("openai")
-        gen.model_combo.setCurrentText("gpt-5.3-codex")
+        assert gen.select_provider_model("openai", "gpt-5.3-codex")
         gen.effort_combo.setCurrentIndex(gen.effort_combo.findData(ReasoningEffort.HIGH.value))
         gen.cooldown_spin.setValue(600)
         gen.add_button.click()
 
-        gen.provider_combo.setCurrentText("ollama")
-        gen.model_combo.setCurrentText("qwen2.5-coder:14b")
+        assert gen.select_provider_model("ollama", "qwen2.5-coder:14b")
         gen.effort_combo.setCurrentIndex(0)  # Default (None)
         gen.cooldown_spin.setValue(120)
         gen.add_button.click()
 
-        gen.provider_combo.setCurrentText(new_pid)
-        gen.model_combo.setCurrentText("anthropic/claude-sonnet-4")
+        assert gen.select_provider_model(new_pid, "anthropic/claude-sonnet-4")
         gen.effort_combo.setCurrentIndex(gen.effort_combo.findData(ReasoningEffort.MEDIUM.value))
         gen.cooldown_spin.setValue(300)
         gen.add_button.click()
@@ -272,16 +283,14 @@ def test_failover_queue_editors_add_reorder_toggle_remove_and_provider_sync() ->
 
         # 3. Lead queue: add 2 entries and move #2 up to #1
         lead = dialog.lead_queue_editor
-        lead.provider_combo.setCurrentText("openai")
-        lead.model_combo.setCurrentText("gpt-5.3-codex")
+        assert lead.select_provider_model("openai", "gpt-5.3-codex")
         lead.effort_combo.setCurrentIndex(
             lead.effort_combo.findData(ReasoningEffort.EXTRA_HIGH.value)
         )
         lead.cooldown_spin.setValue(900)
         lead.add_button.click()
 
-        lead.provider_combo.setCurrentText(new_pid)
-        lead.model_combo.setCurrentText("anthropic/claude-sonnet-4")
+        assert lead.select_provider_model(new_pid, "anthropic/claude-sonnet-4")
         lead.effort_combo.setCurrentIndex(lead.effort_combo.findData(ReasoningEffort.HIGH.value))
         lead.cooldown_spin.setValue(400)
         lead.add_button.click()
@@ -290,14 +299,12 @@ def test_failover_queue_editors_add_reorder_toggle_remove_and_provider_sync() ->
 
         # 4. Worker queue: add 2 entries, toggle #1 off, remove #2, add replacement
         worker = dialog.worker_queue_editor
-        worker.provider_combo.setCurrentText("ollama")
-        worker.model_combo.setCurrentText("qwen2.5-coder:14b")
+        assert worker.select_provider_model("ollama", "qwen2.5-coder:14b")
         worker.effort_combo.setCurrentIndex(worker.effort_combo.findData(ReasoningEffort.LOW.value))
         worker.cooldown_spin.setValue(60)
         worker.add_button.click()
 
-        worker.provider_combo.setCurrentText("openai")
-        worker.model_combo.setCurrentText("gpt-4.1-mini")
+        assert worker.select_provider_model("openai", "gpt-4.1-mini")
         worker.effort_combo.setCurrentIndex(0)
         worker.cooldown_spin.setValue(240)
         worker.add_button.click()
@@ -307,16 +314,14 @@ def test_failover_queue_editors_add_reorder_toggle_remove_and_provider_sync() ->
 
         # 5. Evaluator queue: add 2 entries, move #1 down to #2
         evaluator = dialog.evaluator_queue_editor
-        evaluator.provider_combo.setCurrentText("lmstudio")
-        evaluator.model_combo.setCurrentText("deepseek-r1")
+        assert evaluator.select_provider_model("lmstudio", "deepseek-r1")
         evaluator.effort_combo.setCurrentIndex(
             evaluator.effort_combo.findData(ReasoningEffort.HIGH.value)
         )
         evaluator.cooldown_spin.setValue(180)
         evaluator.add_button.click()
 
-        evaluator.provider_combo.setCurrentText("openai")
-        evaluator.model_combo.setCurrentText("gpt-5.3-codex")
+        assert evaluator.select_provider_model("openai", "gpt-5.3-codex")
         evaluator.effort_combo.setCurrentIndex(
             evaluator.effort_combo.findData(ReasoningEffort.MEDIUM.value)
         )

@@ -69,7 +69,7 @@ def _install_fake_keyring(monkeypatch: pytest.MonkeyPatch) -> dict[tuple[str, st
     return store
 
 
-async def test_settings_dialog_add_preset_probe_and_accept(
+async def test_settings_dialog_add_preset_probe_and_save(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """SettingsDialog adds a preset, edits fields, toggles key masking, probes models, and saves."""
@@ -190,9 +190,10 @@ async def test_settings_dialog_add_preset_probe_and_accept(
         app.processEvents()
         assert dialog.max_turn_iterations_spin.isEnabled() is False
 
-        # Accept dialog (Save button).
+        # Save applies edits without accepting/closing the dialog.
         dialog.button_box.accepted.emit()
         app.processEvents()
+        assert dialog.result() != QDialog.DialogCode.Accepted
 
         result_cfg = dialog.result_config()
         assert "openrouter" in result_cfg.model_providers
@@ -343,7 +344,7 @@ async def test_main_window_settings_save_persists_and_live_reloads(
         assert "fake" in combo_items
         assert window.provider_combo.currentText() == "openrouter"
         assert window.model_input.text() == "qwen3-coder:30b"
-        assert "deepseek-r1" in window.available_models
+        assert window.available_models == []
 
         assert controller.config.model_provider == "openrouter"
         assert controller.config.model == "qwen3-coder:30b"
@@ -369,7 +370,7 @@ def test_open_settings_dialog_button_triggers_save_flow(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Clicking the Settings button runs open_settings_dialog and saves accepted edits."""
+    """Save applies edits immediately, keeps Settings open, and supports another tab."""
     app = _ensure_qapp()
     codex_home = tmp_path / "codex_home_sync"
     workspace = tmp_path / "workspace_sync"
@@ -382,6 +383,7 @@ def test_open_settings_dialog_button_triggers_save_flow(
         assert window.settings_button.objectName() == "settingsButton"
 
         def _fake_exec(self: SettingsDialog) -> int:
+            self.show()
             self.add_preset("openrouter")
             self.api_key_edit.setText("sk-or-dialog-flow")
             self.apply_probe_result(
@@ -394,7 +396,22 @@ def test_open_settings_dialog_button_triggers_save_flow(
             self.discovered_models_combo.setCurrentText("deepseek-r1")
             self.use_default_model_button.click()
             self._on_save_clicked()
-            return int(QDialog.DialogCode.Accepted)
+            app.processEvents()
+
+            assert self.isVisible()
+            assert self.result() != QDialog.DialogCode.Accepted
+            assert (codex_home / "config.toml").is_file()
+            assert keyring_store[("codex-py", "OpenRouter")] == "sk-or-dialog-flow"
+
+            self.tabs.setCurrentIndex(1)
+            self.debug_logging_checkbox.setChecked(True)
+            self._on_save_clicked()
+            app.processEvents()
+            assert self.isVisible()
+            assert load_config(cwd=workspace, home=codex_home).config.debug_logging is True
+
+            self.reject()
+            return int(self.result())
 
         monkeypatch.setattr(SettingsDialog, "exec", _fake_exec)
 
@@ -407,7 +424,9 @@ def test_open_settings_dialog_button_triggers_save_flow(
         assert window.model_input.text() == "deepseek-r1"
         assert window.controller.config.model_provider == "openrouter"
         assert window.controller.config.model == "deepseek-r1"
+        assert window.controller.config.debug_logging is True
         assert "openrouter" in window.controller.config.model_providers
+        assert window.available_models == []
     finally:
         window.close()
         app.processEvents()
@@ -570,7 +589,7 @@ async def test_provider_show_in_chat_hides_from_chat_and_model_menu(
         assert "ollama" in combo_items
         assert "lmstudio" not in combo_items
 
-        # Model picker 'Other Providers' submenus also exclude hidden 'lmstudio'
+        # Grouped model picker also excludes hidden 'lmstudio'.
         submenu_titles = [
             act.text()
             for act in window.model_picker_menu.actions()

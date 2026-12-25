@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import Awaitable, Callable, Mapping
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
@@ -25,12 +26,14 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSpinBox,
     QSplitter,
     QTabWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -210,7 +213,9 @@ class _ModelQueueEditorWidget(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._entries: list[ModelQueueEntry] = []
-        self._models_by_provider: dict[str, list[str]] = {}
+        self._providers: dict[str, ModelProviderConfig] = {}
+        self._selected_provider_id = ""
+        self._selected_model_id = ""
 
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
@@ -250,27 +255,20 @@ class _ModelQueueEditorWidget(QWidget):
         list_row.addLayout(btn_col)
         root.addLayout(list_row)
 
-        # Compact add row: provider / model / reasoning effort / cooldown / + Add
+        # Compact add row: grouped saved model / reasoning effort / cooldown / + Add
         add_row = QHBoxLayout()
         add_row.setSpacing(6)
 
-        self.provider_combo = QComboBox(self)
-        self.provider_combo.setObjectName("queueProviderCombo")
-        self.provider_combo.setEditable(True)
-        self.provider_combo.setMinimumWidth(115)
-        provider_edit = self.provider_combo.lineEdit()
-        if provider_edit is not None:
-            provider_edit.setPlaceholderText(tr("settings.queue.provider_placeholder"))
-        add_row.addWidget(self.provider_combo, stretch=2)
-
-        self.model_combo = QComboBox(self)
-        self.model_combo.setObjectName("queueModelCombo")
-        self.model_combo.setEditable(True)
-        self.model_combo.setMinimumWidth(150)
-        model_edit = self.model_combo.lineEdit()
-        if model_edit is not None:
-            model_edit.setPlaceholderText(tr("settings.queue.model_placeholder"))
-        add_row.addWidget(self.model_combo, stretch=3)
+        self.model_picker_button = QToolButton(self)
+        self.model_picker_button.setObjectName("queueModelPickerButton")
+        self.model_picker_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.model_picker_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.model_picker_button.setMinimumWidth(230)
+        self.model_picker_button.setText(tr("settings.queue.model_picker_placeholder"))
+        self.model_picker_menu = QMenu(self.model_picker_button)
+        self.model_picker_menu.aboutToShow.connect(self._rebuild_model_picker_menu)
+        self.model_picker_button.setMenu(self.model_picker_menu)
+        add_row.addWidget(self.model_picker_button, stretch=5)
 
         self.effort_combo = QComboBox(self)
         self.effort_combo.setObjectName("queueEffortCombo")
@@ -294,7 +292,6 @@ class _ModelQueueEditorWidget(QWidget):
 
         root.addLayout(add_row)
 
-        self.provider_combo.currentTextChanged.connect(self._on_provider_text_changed)
         self.add_button.clicked.connect(self._on_add_clicked)
         self.up_button.clicked.connect(self._on_move_up_clicked)
         self.down_button.clicked.connect(self._on_move_down_clicked)
@@ -312,12 +309,8 @@ class _ModelQueueEditorWidget(QWidget):
         self.remove_button.setText(tr("settings.queue.remove_btn"))
         self.add_button.setText(tr("settings.queue.add_btn"))
 
-        provider_edit = self.provider_combo.lineEdit()
-        if provider_edit is not None:
-            provider_edit.setPlaceholderText(tr("settings.queue.provider_placeholder"))
-        model_edit = self.model_combo.lineEdit()
-        if model_edit is not None:
-            model_edit.setPlaceholderText(tr("settings.queue.model_placeholder"))
+        self._refresh_model_picker_label()
+        self._rebuild_model_picker_menu()
 
         self.effort_combo.blockSignals(True)
         try:
@@ -365,53 +358,92 @@ class _ModelQueueEditorWidget(QWidget):
     def refresh_providers(
         self,
         config: CodexConfig | Mapping[str, ModelProviderConfig],
-        *,
-        discovered_models_by_provider: Mapping[str, list[str]] | None = None,
     ) -> None:
-        """Refresh provider and per-provider model dropdowns from ``config``."""
+        """Refresh the grouped picker with manually configured models only."""
         providers = config.model_providers if isinstance(config, CodexConfig) else config
-        models_map: dict[str, list[str]] = {}
-        for pid, pcfg in providers.items():
-            seen: list[str] = []
-            for saved in pcfg.models:
-                mid = saved.id.strip()
-                if mid and mid not in seen:
-                    seen.append(mid)
-            if discovered_models_by_provider:
-                for disc in discovered_models_by_provider.get(pid, []):
-                    mid = disc.strip()
-                    if mid and mid not in seen:
-                        seen.append(mid)
-            models_map[pid] = seen
-        self._models_by_provider = models_map
+        self._providers = {
+            pid: provider.model_copy(deep=True) for pid, provider in providers.items()
+        }
 
-        prev_provider = self.provider_combo.currentText().strip()
-        self.provider_combo.blockSignals(True)
-        try:
-            self.provider_combo.clear()
-            for pid in providers:
-                self.provider_combo.addItem(pid, pid)
-            if prev_provider:
-                existing_idx = self.provider_combo.findData(prev_provider)
-                if existing_idx >= 0:
-                    self.provider_combo.setCurrentIndex(existing_idx)
-                else:
-                    self.provider_combo.setCurrentText(prev_provider)
-            elif self.provider_combo.count() > 0:
-                self.provider_combo.setCurrentIndex(0)
-        finally:
-            self.provider_combo.blockSignals(False)
+        selected = self._providers.get(self._selected_provider_id)
+        if selected is None or selected.find_model(self._selected_model_id) is None:
+            self._selected_provider_id = ""
+            self._selected_model_id = ""
+            for pid, provider in self._providers.items():
+                first_model = next((model for model in provider.models if model.id.strip()), None)
+                if first_model is not None:
+                    self._selected_provider_id = pid
+                    self._selected_model_id = first_model.id.strip()
+                    break
 
-        self._populate_models_for_provider(
-            self.provider_combo.currentText().strip(),
-            preserve_current=True,
+        self._rebuild_model_picker_menu()
+        self._refresh_model_picker_label()
+        self._update_button_states(self.list_widget.currentRow())
+
+    def select_provider_model(
+        self,
+        provider_id: str,
+        model_id: str,
+        _checked: bool = False,
+    ) -> bool:
+        """Select a saved model from a provider group in the picker."""
+        provider = self._providers.get(provider_id.strip())
+        model = provider.find_model(model_id.strip()) if provider is not None else None
+        if provider is None or model is None:
+            return False
+        self._selected_provider_id = provider_id.strip()
+        self._selected_model_id = model.id.strip()
+        self._refresh_model_picker_label()
+        self._rebuild_model_picker_menu()
+        self._update_button_states(self.list_widget.currentRow())
+        return True
+
+    def _rebuild_model_picker_menu(self) -> None:
+        self.model_picker_menu.clear()
+        for pid, provider in self._providers.items():
+            models: list[ProviderModelConfig] = []
+            seen: set[str] = set()
+            for model in provider.models:
+                model_id = model.id.strip()
+                if model_id and model_id not in seen:
+                    models.append(model)
+                    seen.add(model_id)
+            if not models:
+                continue
+            provider_menu = self.model_picker_menu.addMenu(f"{provider.name} ({pid})")
+            for model in models:
+                model_id = model.id.strip()
+                display_name = model.display_name.strip()
+                label = (
+                    f"{display_name} ({model_id})"
+                    if display_name and display_name != model_id
+                    else model_id
+                )
+                action = provider_menu.addAction(label)
+                action.setCheckable(True)
+                action.setChecked(
+                    pid == self._selected_provider_id and model_id == self._selected_model_id
+                )
+                action.triggered.connect(partial(self.select_provider_model, pid, model_id))
+
+    def _refresh_model_picker_label(self) -> None:
+        provider = self._providers.get(self._selected_provider_id)
+        model = provider.find_model(self._selected_model_id) if provider is not None else None
+        if provider is None or model is None:
+            self.model_picker_button.setText(tr("settings.queue.model_picker_placeholder"))
+            self.model_picker_button.setToolTip("")
+            return
+        display_name = model.display_name.strip()
+        self.model_picker_button.setText(display_name or model.id.strip())
+        self.model_picker_button.setToolTip(
+            f"{provider.name} ({self._selected_provider_id})\n{model.id.strip()}"
         )
 
     def add_entry(self, entry: ModelQueueEntry | None = None) -> bool:
         """Append ``entry`` (or build one from the add-row controls) to the queue."""
         if entry is None:
-            provider = self.provider_combo.currentText().strip()
-            model = self.model_combo.currentText().strip()
+            provider = self._selected_provider_id
+            model = self._selected_model_id
             if not provider or not model:
                 return False
             raw_effort = self.effort_combo.currentData()
@@ -468,28 +500,6 @@ class _ModelQueueEditorWidget(QWidget):
         self._rebuild_list(select_row=next_row)
         return True
 
-    def _populate_models_for_provider(
-        self,
-        provider_id: str,
-        *,
-        preserve_current: bool,
-    ) -> None:
-        prev_model = self.model_combo.currentText().strip() if preserve_current else ""
-        models = self._models_by_provider.get(provider_id, [])
-        self.model_combo.blockSignals(True)
-        try:
-            self.model_combo.clear()
-            for mid in models:
-                self.model_combo.addItem(mid, mid)
-            if preserve_current and prev_model:
-                self.model_combo.setCurrentText(prev_model)
-            elif models:
-                self.model_combo.setCurrentIndex(0)
-            else:
-                self.model_combo.setCurrentText("")
-        finally:
-            self.model_combo.blockSignals(False)
-
     def _rebuild_list(self, *, select_row: int = -1) -> None:
         self.list_widget.blockSignals(True)
         try:
@@ -511,9 +521,7 @@ class _ModelQueueEditorWidget(QWidget):
         self.down_button.setEnabled(has_sel and row < count - 1)
         self.toggle_button.setEnabled(has_sel)
         self.remove_button.setEnabled(has_sel)
-
-    def _on_provider_text_changed(self, text: str) -> None:
-        self._populate_models_for_provider(text.strip(), preserve_current=False)
+        self.add_button.setEnabled(bool(self._selected_provider_id and self._selected_model_id))
 
     def _on_add_clicked(self) -> None:
         self.add_entry()
@@ -542,6 +550,7 @@ class SettingsDialog(QDialog):
     """Native PySide6 dialog for managing LLM API providers, keyring secrets, and defaults."""
 
     prune_requested = Signal(object)
+    save_requested = Signal()
 
     def __init__(
         self,
@@ -2903,10 +2912,7 @@ class SettingsDialog(QDialog):
             self._worker_queue_editor,
             self._evaluator_queue_editor,
         ):
-            editor.refresh_providers(
-                snapshot,
-                discovered_models_by_provider=self._discovered_models_by_provider,
-            )
+            editor.refresh_providers(snapshot)
 
     def _on_tab_changed(self, index: int) -> None:
         if self.tabs.widget(index) is self._workflow_tab:
@@ -3714,8 +3720,10 @@ class SettingsDialog(QDialog):
 
     def _on_save_clicked(self) -> None:
         self._commit_current_provider()
-        set_language(self._selected_language())
-        self.accept()
+        saved_language = self._selected_language()
+        set_language(saved_language)
+        self._initial_language = saved_language
+        self.save_requested.emit()
 
     def _cancel_probe_task(self) -> None:
         if self._probe_task is not None and not self._probe_task.done():

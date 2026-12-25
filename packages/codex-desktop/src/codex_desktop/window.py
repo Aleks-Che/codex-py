@@ -21,7 +21,6 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -564,7 +563,13 @@ class CodexMainWindow(QMainWindow):
         self._model_input.setCompleter(self._model_completer)
         resolved_model = model or _DEFAULT_MODELS.get(provider, self._controller.config.model)
         self._model_input.setText(resolved_model)
-        self.set_available_models([resolved_model])
+        provider_cfg = self._controller.config.model_providers.get(provider)
+        saved_models = (
+            [saved.id.strip() for saved in provider_cfg.models if saved.id.strip()]
+            if provider_cfg is not None
+            else []
+        )
+        self.set_available_models(saved_models, provider_id=provider)
         self._refresh_model_picker_label()
         self._rebuild_model_picker_menu()
 
@@ -809,123 +814,31 @@ class CodexMainWindow(QMainWindow):
         self._model_submenus.clear()
 
         cfg = self._controller.config
-        cur_provider = self.selected_provider()
-        cur_model = self.selected_model()
-        prov_cfg = cfg.model_providers.get(cur_provider)
-
-        header_title = (
-            f"{prov_cfg.name} ({cur_provider})" if prov_cfg is not None else cur_provider
-        )
-        header_act = self._model_picker_menu.addAction(header_title)
-        header_act.setEnabled(False)
-
-        listed_ids: set[str] = set()
-        if prov_cfg is not None:
-            for model_cfg in prov_cfg.models:
-                if not model_cfg.id.strip() or model_cfg.id in listed_ids:
+        for provider_id, provider_cfg in cfg.model_providers.items():
+            if not provider_cfg.show_in_chat:
+                continue
+            provider_menu: QMenu | None = None
+            listed_ids: set[str] = set()
+            for model_cfg in provider_cfg.models:
+                model_id = model_cfg.id.strip()
+                if not model_id or model_id in listed_ids:
                     continue
-                listed_ids.add(model_cfg.id)
+                if provider_menu is None:
+                    provider_menu = self._model_picker_menu.addMenu(
+                        f"{provider_cfg.name} ({provider_id})"
+                    )
+                    self._model_submenus.append(provider_menu)
+                listed_ids.add(model_id)
                 self._add_model_menu_entry(
-                    self._model_picker_menu,
-                    provider_id=cur_provider,
-                    model_id=model_cfg.id,
+                    provider_menu,
+                    provider_id=provider_id,
+                    model_id=model_id,
                     display_name=model_cfg.display_name,
-                    context_window=model_cfg.context_window or prov_cfg.context_window,
+                    context_window=model_cfg.context_window or provider_cfg.context_window,
                     reasoning_supported=model_cfg.reasoning_supported,
                     default_effort=model_cfg.default_reasoning_effort,
                     allowed_efforts=list(model_cfg.supported_reasoning_efforts),
                 )
-
-        # Ensure current model and any discovered models for this provider remain selectable.
-        fallback_reasoning = prov_cfg.capabilities.reasoning if prov_cfg is not None else False
-        fallback_ctx = prov_cfg.context_window if prov_cfg is not None else None
-        extra_models: list[str] = []
-        if cur_model and cur_model not in listed_ids:
-            extra_models.append(cur_model)
-        for discovered in self._available_models:
-            if discovered and discovered not in listed_ids and discovered not in extra_models:
-                extra_models.append(discovered)
-        for extra_id in extra_models:
-            listed_ids.add(extra_id)
-            self._add_model_menu_entry(
-                self._model_picker_menu,
-                provider_id=cur_provider,
-                model_id=extra_id,
-                context_window=fallback_ctx,
-                reasoning_supported=fallback_reasoning,
-                default_effort=cfg.model_reasoning_effort,
-            )
-
-        # Other saved providers marked show_in_chat as cascading submenus.
-        other_providers = [
-            (pid, pcfg)
-            for pid, pcfg in cfg.model_providers.items()
-            if pid != cur_provider and pcfg.show_in_chat
-        ]
-        if other_providers:
-            self._model_picker_menu.addSeparator()
-            other_hdr = self._model_picker_menu.addAction(
-                tr("window.model_menu.other_providers")
-            )
-            other_hdr.setEnabled(False)
-            for other_pid, other_cfg in other_providers:
-                prov_submenu = self._model_picker_menu.addMenu(
-                    f"{other_cfg.name} ({other_pid})"
-                )
-                self._model_submenus.append(prov_submenu)
-                if other_cfg.models:
-                    for model_cfg in other_cfg.models:
-                        if not model_cfg.id.strip():
-                            continue
-                        self._add_model_menu_entry(
-                            prov_submenu,
-                            provider_id=other_pid,
-                            model_id=model_cfg.id,
-                            display_name=model_cfg.display_name,
-                            context_window=model_cfg.context_window or other_cfg.context_window,
-                            reasoning_supported=model_cfg.reasoning_supported,
-                            default_effort=model_cfg.default_reasoning_effort,
-                            allowed_efforts=list(model_cfg.supported_reasoning_efforts),
-                        )
-                else:
-                    default_id = _DEFAULT_MODELS.get(other_pid, cfg.model)
-                    self._add_model_menu_entry(
-                        prov_submenu,
-                        provider_id=other_pid,
-                        model_id=default_id,
-                        context_window=other_cfg.context_window,
-                        reasoning_supported=other_cfg.capabilities.reasoning,
-                        default_effort=cfg.model_reasoning_effort,
-                    )
-
-        self._model_picker_menu.addSeparator()
-        custom_act = self._model_picker_menu.addAction(tr("window.model_menu.custom_model"))
-        custom_act.triggered.connect(lambda _checked=False: self._prompt_custom_model())
-        configure_act = self._model_picker_menu.addAction(
-            tr("window.model_menu.configure_models")
-        )
-        configure_act.triggered.connect(
-            lambda _checked=False: self.open_settings_dialog(
-                initial_tab=0,
-                initial_provider=cur_provider,
-            )
-        )
-
-    def _prompt_custom_model(self) -> None:
-        current = self.selected_model()
-        text, accepted = QInputDialog.getText(
-            self,
-            tr("window.custom_model.title"),
-            tr("window.custom_model.prompt", provider=self.selected_provider()),
-            text=current,
-        )
-        cleaned = text.strip()
-        if accepted and cleaned:
-            self.select_provider_model(
-                self.selected_provider(),
-                cleaned,
-                reasoning_effort=self._selected_reasoning_effort,
-            )
 
     def select_provider_model(
         self,
@@ -989,9 +902,11 @@ class CodexMainWindow(QMainWindow):
                 tr("window.status.tokens_count", used=0, window=eff_window)
             )
 
-        available = list(self._available_models_by_provider.get(cleaned_provider, []))
-        if cleaned_model and cleaned_model not in available:
-            available.insert(0, cleaned_model)
+        available = (
+            [model.id.strip() for model in prov_cfg.models if model.id.strip()]
+            if prov_cfg is not None
+            else []
+        )
         self.set_available_models(available, provider_id=cleaned_provider)
         self._refresh_model_picker_label()
         self._rebuild_model_picker_menu()
@@ -1517,22 +1432,10 @@ class CodexMainWindow(QMainWindow):
             else:
                 self._selected_reasoning_effort = config.model_reasoning_effort
 
-        models_by_provider = {
-            pid: list(models) for pid, models in (discovered_models_by_provider or {}).items()
-        }
-        if discovered_models is not None and discovered_models_by_provider is None:
-            models_by_provider[preferred_provider] = [
-                *models_by_provider.get(preferred_provider, []),
-                *discovered_models,
-            ]
+        # Discovery results remain settings-only until explicitly added to provider.models.
         for pid, provider_cfg in config.model_providers.items():
-            candidates = [
-                *([preferred_model] if pid == preferred_provider else []),
-                *(model.id.strip() for model in provider_cfg.models if model.id.strip()),
-                *models_by_provider.get(pid, []),
-                *self._available_models_by_provider.get(pid, []),
-            ]
-            self.set_available_models(candidates, provider_id=pid)
+            saved_models = [model.id.strip() for model in provider_cfg.models if model.id.strip()]
+            self.set_available_models(saved_models, provider_id=pid)
 
         if active_model is not None:
             active_model.context_window = config.effective_context_window(
@@ -1620,7 +1523,7 @@ class CodexMainWindow(QMainWindow):
         initial_tab: int = 0,
         initial_provider: str | None = None,
     ) -> None:
-        """Open the native API Provider & Settings dialog and apply accepted changes live."""
+        """Open Settings and apply every Save immediately without closing the dialog."""
         dialog = SettingsDialog(
             self._controller.config,
             cwd=self._active_workspace_cwd(),
@@ -1628,16 +1531,15 @@ class CodexMainWindow(QMainWindow):
             parent=self,
         )
         dialog.prune_requested.connect(partial(self._on_settings_prune_requested, dialog))
+        dialog.save_requested.connect(partial(self._on_settings_save_requested, dialog))
         if initial_provider:
             dialog.select_provider(initial_provider)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
+        dialog.exec()
 
+    def _on_settings_save_requested(self, dialog: SettingsDialog) -> None:
         new_cfg = dialog.result_config()
         pending_keys = dialog.pending_api_keys()
         cleared_keys = dialog.cleared_api_keys()
-        discovered = dialog.discovered_models()
-        discovered_by_provider = dialog.discovered_models_by_provider()
 
         self._apply_keyring_changes(
             new_cfg,
@@ -1649,25 +1551,11 @@ class CodexMainWindow(QMainWindow):
             asyncio.get_running_loop()
         except RuntimeError:
             updated = asyncio.run(self._controller.update_config(new_cfg, persist=True))
-            self._apply_config_to_ui(
-                updated,
-                discovered_models=discovered,
-                discovered_models_by_provider=discovered_by_provider,
-            )
+            self._apply_config_to_ui(updated)
             return
 
-        self._apply_config_to_ui(
-            new_cfg,
-            discovered_models=discovered,
-            discovered_models_by_provider=discovered_by_provider,
-        )
-        self._schedule_task(
-            self._apply_config_async(
-                new_cfg,
-                discovered_models=discovered,
-                discovered_models_by_provider=discovered_by_provider,
-            )
-        )
+        self._apply_config_to_ui(new_cfg)
+        self._schedule_task(self._apply_config_async(new_cfg))
 
     async def _apply_config_async(
         self,

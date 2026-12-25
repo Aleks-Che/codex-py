@@ -116,6 +116,7 @@ def test_settings_dialog_language_switch_preview_cancel_and_save(tmp_path: Path)
         # 2. Switching to RU and saving returns result_config().ui_language == "ru"
         save_dialog = SettingsDialog(CodexConfig(ui_language="en"), cwd=str(tmp_path))
         try:
+            save_dialog.show()
             ru_idx = save_dialog.language_combo.findData("ru")
             assert ru_idx >= 0
             save_dialog.language_combo.setCurrentIndex(ru_idx)
@@ -127,6 +128,7 @@ def test_settings_dialog_language_switch_preview_cancel_and_save(tmp_path: Path)
             save_btn.click()
             app.processEvents()
 
+            assert save_dialog.isVisible()
             assert get_language() == "ru"
             result_cfg = save_dialog.result_config()
             assert result_cfg.ui_language == "ru"

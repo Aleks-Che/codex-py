@@ -284,9 +284,12 @@ def test_main_window_cascading_provider_model_reasoning_menu(tmp_path: Path) -> 
     assert window.selected_reasoning_effort() == ReasoningEffort.HIGH
     assert "384,000" in window.token_label.text()
 
-    # Inspect top-level cascading QMenu: reasoning model has a hover submenu, non-reasoning doesn't
+    # Provider groups contain models; reasoning models expose their efforts in a nested submenu.
     top_actions = window.model_picker_menu.actions()
-    flash_action = next(a for a in top_actions if "MiniMax Flash" in a.text())
+    minimax_action = next(a for a in top_actions if "MiniMax (minimax)" in a.text())
+    minimax_menu = minimax_action.menu()
+    assert minimax_menu is not None
+    flash_action = next(a for a in minimax_menu.actions() if "MiniMax Flash" in a.text())
     flash_submenu = flash_action.menu()
     assert flash_submenu is not None
     submenu_labels = [a.text() for a in flash_submenu.actions()]
@@ -304,7 +307,10 @@ def test_main_window_cascading_provider_model_reasoning_menu(tmp_path: Path) -> 
 
     # Non-reasoning model is a direct action (no submenu) and updates context window to 64,000
     top_actions = window.model_picker_menu.actions()
-    nothink_action = next(a for a in top_actions if "MiniMax-NoThink" in a.text())
+    minimax_action = next(a for a in top_actions if "MiniMax (minimax)" in a.text())
+    minimax_menu = minimax_action.menu()
+    assert minimax_menu is not None
+    nothink_action = next(a for a in minimax_menu.actions() if "MiniMax-NoThink" in a.text())
     assert nothink_action.menu() is None
     nothink_action.trigger()
     assert window.selected_model() == "MiniMax-NoThink"
@@ -331,32 +337,39 @@ def test_main_window_cascading_provider_model_reasoning_menu(tmp_path: Path) -> 
     window.close()
 
 
-def test_model_picker_never_lists_another_providers_models_at_top_level(
-    tmp_path: Path,
-) -> None:
+def test_model_picker_lists_only_saved_models_in_provider_groups(tmp_path: Path) -> None:
     _ensure_qapp()
-    cfg = CodexConfig(model_provider="ollama", model="local-model")
+    cfg = CodexConfig(model_provider="ollama", model="unlisted-current-model")
     cfg.model_providers["ollama"].models = []
     cfg.model_providers["openai"].models = [
         ProviderModelConfig(id="gpt-from-second-provider", reasoning_supported=False)
     ]
+    cfg.model_providers["lmstudio"].show_in_chat = False
+    cfg.model_providers["lmstudio"].models = [
+        ProviderModelConfig(id="hidden-model", reasoning_supported=False)
+    ]
     controller = DesktopBackendController(config=cfg, persist_state=False)
     window = CodexMainWindow(controller=controller, cwd=str(tmp_path))
     try:
-        window._apply_config_to_ui(cfg)
-        top_level_labels = [action.text() for action in window.model_picker_menu.actions()]
-        assert not any("gpt-from-second-provider" in label for label in top_level_labels)
+        window._apply_config_to_ui(
+            cfg,
+            discovered_models_by_provider={
+                "ollama": ["discovered-local"],
+                "openai": ["discovered-remote"],
+            },
+        )
+        top_actions = window.model_picker_menu.actions()
+        assert [action.text() for action in top_actions] == ["OpenAI (openai)"]
+        assert all(action.menu() is not None for action in top_actions)
+        assert not any(action.isSeparator() for action in top_actions)
 
-        openai_action = next(
-            action
-            for action in window.model_picker_menu.actions()
-            if "OpenAI (openai)" in action.text()
-        )
-        openai_menu = openai_action.menu()
+        openai_menu = top_actions[0].menu()
         assert openai_menu is not None
-        assert any(
-            "gpt-from-second-provider" in action.text() for action in openai_menu.actions()
-        )
+        model_labels = [action.text() for action in openai_menu.actions()]
+        assert len(model_labels) == 1
+        assert model_labels[0].startswith("gpt-from-second-provider")
+        assert window.available_models == []
+        assert window._available_models_by_provider["openai"] == ["gpt-from-second-provider"]
     finally:
         window.close()
 

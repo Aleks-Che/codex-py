@@ -849,8 +849,7 @@ _EN: dict[str, str] = {
     "settings.queue.toggle_btn": "Toggle On/Off",
     "settings.queue.remove_btn": "Remove",
     "settings.queue.add_btn": "+ Add",
-    "settings.queue.provider_placeholder": "Provider ID",
-    "settings.queue.model_placeholder": "Model ID",
+    "settings.queue.model_picker_placeholder": "Select saved model...",
     "settings.queue.effort_tooltip": "Optional reasoning effort override for this target",
     "settings.queue.cooldown_tooltip": (
         "Cooldown seconds after rate-limit / quota exhaustion before retrying this target"
@@ -1698,8 +1697,7 @@ _RU: dict[str, str] = {
     "settings.queue.toggle_btn": "Вкл / Выкл",
     "settings.queue.remove_btn": "Удалить",
     "settings.queue.add_btn": "+ Добавить",
-    "settings.queue.provider_placeholder": "ID провайдера",
-    "settings.queue.model_placeholder": "ID модели",
+    "settings.queue.model_picker_placeholder": "Выберите сохранённую модель...",
     "settings.queue.effort_tooltip": "Необязательный уровень рассуждений для этой цели",
     "settings.queue.cooldown_tooltip": (
         "Пауза в секундах после превышения лимита / квоты перед повторной попыткой"
